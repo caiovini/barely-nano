@@ -795,7 +795,7 @@ Full hardware benchmark and endurance results on the SpacemiT K3 Pico-ITX (`16 G
 | **Pure Validator Setup & Hot-Cache Pre-Scan (`lprof_create_validator_ms`)** | **`387,596.9 BPS`** (`2.58 µs / block`; `373,665.5 BPS` / `2.68 µs` cumulative) |
 | **Pure 14-Rule Consensus Validation Rate (`lprof_validate_ms`)** | **`625,000.0 BPS`** (`1.60 µs / block`; `614,035.1 BPS` / `1.63 µs` cumulative) |
 | **Pure 3-Stripe Parallel B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`420,168.1 BPS`** (`2.38 µs / block`; `340,356.6 BPS` / `2.94 µs` cumulative) |
-| **1-Hour Continuous Endurance (`3,600.3 s`, `256` accounts)** | **`+11,100,000` blocks (`11.36M` total, `0` orphans, `0` drops, `6.27 GB` B-Tree in 12 GB BPM)** |
+| **1-Hour Continuous Endurance (`3,600.3 s`, `256` accounts)** | **`+11,112,000` blocks (`11.57M` total, `0` orphans, `0` drops, `6.40 GB` B-Tree in 12 GB BPM)** |
 
 ### 1. Node Dev Network Setup
 

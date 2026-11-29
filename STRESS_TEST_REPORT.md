@@ -91,59 +91,60 @@ Hardware CSR (`rdtime` @ 24 MHz) counters collected via `GET http://10.10.10.2:7
 
 ---
 
-## 5. Endurance Test Results (1-Hour Continuous Stress Run — `11,100,000` Blocks)
+## 5. Endurance Test Results (1-Hour Continuous Stress Run — `11,112,000` Blocks)
 
-To validate long-term thermal, memory, 12.00 GB High-DRAM Buffer Pool, 64-shard B-Tree page split, and dual-area NVMe WAL checkpoint stability under continuous load, [`tools/nano-stress`](tools/nano-stress) was executed in continuous duration mode (`--duration 3600 --accounts 256 --rate 5000 --batch-size 1000`) for **1 hour (`3,600.3 seconds`)** directly after the initial burst suite (`260,001 → 11,360,001` blocks).
+To validate long-term thermal, memory, 12.00 GB High-DRAM Buffer Pool, 64-shard B-Tree page split, and dual-area NVMe WAL checkpoint stability under continuous load, [`tools/nano-stress`](tools/nano-stress) was executed in continuous duration mode (`--duration 3600 --accounts 256 --rate 5000 --batch-size 1000`) for **1 hour (`3,600.3 seconds`)** directly after the initial burst suite (`460,001 → 11,572,001` blocks).
 
 ### A. 1-Hour Endurance Summary
 
 | Endurance Metric | Start of 1-Hour Run | End of 1-Hour Run | 1-Hour Delta / Rate |
 | :--- | :---: | :---: | :---: |
-| **Elapsed Duration** | `t = 0.0 s` (`uptime = 769 s`) | `t = 3,600.3 s` (`uptime = 4,370 s`) | **`3,600.3 s` (`1.00 hour`)** |
-| **Total Blocks Sent by Host (`nano-stress`)** | `0` | `11,100,000` | **`+11,100,000` blocks (`2.32 GiB` wire data)** |
-| **Ledger Stored Blocks (`blocks_stored`)** | `260,001` | **`11,360,001`** | **`+11,100,000` blocks (`100.000%` committed)** |
+| **Elapsed Duration** | `t = 0.0 s` (`uptime = 1,412 s`) | `t = 3,600.3 s` (`uptime = 5,102 s`) | **`3,600.3 s` (`1.00 hour`)** |
+| **Total Blocks Sent by Host (`nano-stress`)** | `0` | `11,112,000` | **`+11,112,000` blocks (`2.32 GiB` wire data)** |
+| **Ledger Stored Blocks (`blocks_stored`)** | `460,001` | **`11,572,001`** | **`+11,112,000` blocks (`100.000%` committed)** |
 | **Unchecked Orphans / Dropped Blocks** | `0` / `0` | **`0` / `0`** | **`0` orphans, `0` drops, `0` reconnects** |
-| **Sustained Continuous Commit Rate** | `3,085.1 BPS` (`t = 30s`) | `3,083.0 BPS` (`t = 3,589s`) | **`3,083.1 BPS` avg** (host generator-paced; `< 0.3%` variance over 1h) |
-| **Pure 64-Shard B-Tree Ledger Time (`prof_ledger_ms`)** | `2,642 ms` | `190,092 ms` | **`187,450 ms` (`16.89 µs/blk` = `59,215.8 BPS` across `11.1M` blks)** |
-| **`lprof_create_validator_ms` (Pre-Scan + Setup)** | `1,041 ms` | `43,871 ms` | **`42,830 ms` (`3.86 µs / block`)** |
-| **`lprof_validate_ms` (14 Consensus Rules)** | `425 ms` | `20,843 ms` | **`20,418 ms` (`1.84 µs / block` = `543,638.0 BPS`)** |
-| **`lprof_insert_ms` (3-Stripe B-Tree + WAL)** | `1,176 ms` | `125,378 ms` | **`124,202 ms` (`11.19 µs / block` = `89,370.5 BPS`)** |
-| **`prof_post_ms` (Events + Election Scheduler)** | `212 ms` | `7,962 ms` | **`7,750 ms` (`0.70 µs / block`)** |
-| **3-Stripe Parallel Shard Lock Hold (`h5 / h6 / h7`)** | `623 / 719 / 565 ms` | `76,943 / 101,941 / 52,510 ms` | **`76.32 s / 101.22 s / 51.95 s`** parallel B-Tree hold |
-| **Cross-Hart 64-Shard Lock Wait (`h5 / h6 / h7`)** | `2 / 5 / 2 ms` | `402 / 826 / 361 ms` | **`400 / 821 / 359 ms` over `3,600.3 s` (`< 0.023%` wall time)** |
-| **Heap Memory Usage (`3.00 GB` Allocator)** | `332 MB` (`2,739 MB` free) | **`368 MB` (`2,703 MB` free)** | **`+36 MB` across `11.1M` blocks (`0` memory leaks)** |
-| **64-Shard B-Tree Size (`db_kb` / `db_cache_mb`)** | `146,948 KB` (`143 MB`) | **`6,425,156 KB` (`6,274 MB`)** | **`6.13 GiB` B-Tree (`578.8 B/blk` incl. accounts/pending/indices)** |
-| **12.00 GB Buffer Pool / NVMe Read Misses** | `160` reads (`1` BPM miss) | **`160` reads (`1` BPM miss)** | **`0` NVMe read misses over `11,100,000` blocks (`100%` RAM hit)** |
-| **Dual-Area NVMe WAL Checkpoints (`wal_checkpoints`)** | `34` (`111,787` pages) | **`6,161` (`24,532,749` pages)** | **`+6,127` checkpoints (`100%` of `24.53M` pages applied)** |
+| **Sustained Continuous Commit Rate** | `3,082.0 BPS` (`t = 30s`) | **`3,102.8 BPS` (`t = 3,585s`)** | **`3,086.4 BPS` avg** (host generator-paced; zero slowdown at `11.57M` blks) |
+| **Pure 64-Shard B-Tree Ledger Time (`prof_ledger_ms`)** | `3,266 ms` | `178,380 ms` | **`175,114 ms` (`15.76 µs/blk` = `63,455.8 BPS` across `11.11M` blks)** |
+| **`lprof_create_validator_ms` (Pre-Scan + Setup)** | `1,217 ms` | `38,820 ms` | **`37,603 ms` (`3.38 µs / block` = `295,508.3 BPS`)** |
+| **`lprof_validate_ms` (14 Consensus Rules)** | `748 ms` | `21,124 ms` | **`20,376 ms` (`1.83 µs / block` = `545,347.5 BPS`)** |
+| **`lprof_insert_ms` (3-Stripe Sort + B-Tree + WAL)** | `1,301 ms` | `118,436 ms` | **`117,135 ms` (`10.54 µs / block` = `94,864.9 BPS`)** |
+| **`prof_post_ms` (Events + Election Scheduler)** | `403 ms` | `8,729 ms` | **`8,326 ms` (`0.75 µs / block`)** |
+| **3-Stripe Parallel Shard Lock Hold (`h5 / h6 / h7`)** | `925 / 961 / 767 ms` | `78,310 / 102,207 / 52,333 ms` | **`77.39 s / 101.25 s / 51.57 s`** parallel B-Tree hold |
+| **Cross-Hart 64-Shard Lock Wait (`h5 / h6 / h7`)** | `1 / 1 / 1 ms` | `404 / 836 / 374 ms` | **`403 / 835 / 373 ms` over `3,600.3 s` (`< 0.023%` wall time)** |
+| **Heap Memory Usage (`3.00 GB` Allocator)** | `368 MB` (`2,703 MB` free) | **`388 MB` (`2,683 MB` free)** | **`+20 MB` across `11.11M` blocks (`90 MB` slab, `0` leaks)** |
+| **64-Shard B-Tree Size (`db_kb` / `db_cache_mb`)** | `260,692 KB` (`254 MB`) | **`6,551,884 KB` (`6,398 MB`)** | **`6.25 GiB` B-Tree (`579.8 B/blk` incl. accounts/pending/indices)** |
+| **12.00 GB Buffer Pool / NVMe Read Misses** | `173` reads (`1` BPM miss) | **`173` reads (`1` BPM miss)** | **`0` NVMe read misses over `11,112,000` blocks (`100%` RAM hit)** |
+| **Dual-Area NVMe WAL Checkpoints (`wal_checkpoints`)** | `74` (`276,075` pages) | **`6,254` (`24,948,225` pages)** | **`+6,180` checkpoints (`100%` of `24.67M` WAL pages applied)** |
 
 ### B. 1-Hour Throughput Stability Timeline (Sampled Every 5 Minutes)
 
-Across all 120 thirty-second telemetry intervals (`0s → 3,600s`), commit rate remained completely flat with zero degradation as the 64-shard B-Tree grew from **`143 MB` (`260k` blocks)** to **`6.27 GB` (`11.36M` blocks)**:
+Across all 120 thirty-second telemetry intervals (`0s → 3,600s`), commit rate remained completely flat with zero degradation as the 64-shard B-Tree grew from **`254 MB` (`460k` blocks)** to **`6.40 GB` (`11.57M` blocks)**:
 
 | Elapsed Time | Blocks Sent (`total_sent`) | Ledger Stored (`blocks_stored`) | Unchecked Queue | 30s Window Commit Rate | Cumulative Average Rate |
 | :---: | :---: | :---: | :---: | :---: | :---: |
-| `t = 30 s` | `93,000` | `353,001` | `0` | `3,085.1 BPS` | `3,085.1 BPS` |
-| `t = 301 s` (5 min) | `930,000` | `1,190,001` | `0` | `3,078.3 BPS` | `3,085.6 BPS` |
-| `t = 602 s` (10 min) | `1,860,000` | `2,120,001` | `0` | `3,081.6 BPS` | `3,084.5 BPS` |
-| `t = 903 s` (15 min) | `2,790,000` | `3,050,001` | `0` | `3,080.9 BPS` | `3,083.8 BPS` |
-| `t = 1,204 s` (20 min) | `3,720,000` | `3,980,001` | `0` | `3,080.1 BPS` | `3,083.5 BPS` |
-| `t = 1,505 s` (25 min) | `4,650,000` | `4,910,001` | `0` | `3,085.6 BPS` | `3,083.3 BPS` |
-| `t = 1,806 s` (30 min) | `5,580,000` | `5,840,001` | `0` | `3,084.3 BPS` | `3,083.2 BPS` |
-| `t = 2,107 s` (35 min) | `6,510,000` | `6,770,001` | `0` | `3,080.9 BPS` | `3,083.2 BPS` |
-| `t = 2,408 s` (40 min) | `7,440,000` | `7,700,001` | `0` | `3,085.3 BPS` | `3,083.2 BPS` |
-| `t = 2,709 s` (45 min) | `8,370,000` | `8,630,001` | `0` | `3,083.0 BPS` | `3,083.2 BPS` |
-| `t = 3,015 s` (50 min) | `9,300,000` | `9,560,001` | `0` | `3,082.3 BPS` | `3,083.3 BPS` |
-| `t = 3,317 s` (55 min) | `10,230,000` | `10,490,001` | `0` | `3,085.5 BPS` | `3,083.3 BPS` |
-| `t = 3,600.3 s` (60 min) | **`11,100,000`** | **`11,360,001`** | **`0`** | **`3,083.0 BPS`** | **`3,083.1 BPS`** |
+| `t = 30 s` | `93,000` | `553,001` | `0` | `3,082.0 BPS` | `3,082.0 BPS` |
+| `t = 301 s` (5 min) | `930,000` | `1,390,001` | `0` | `3,081.8 BPS` | `3,085.4 BPS` |
+| `t = 602 s` (10 min) | `1,860,000` | `2,320,001` | `0` | `3,081.8 BPS` | `3,085.0 BPS` |
+| `t = 904 s` (15 min) | `2,790,000` | `3,250,001` | `0` | `3,088.8 BPS` | `3,085.9 BPS` |
+| `t = 1,205 s` (20 min) | `3,720,000` | `4,180,001` | `0` | `3,083.0 BPS` | `3,085.8 BPS` |
+| `t = 1,506 s` (25 min) | `4,650,000` | `5,110,001` | `0` | `3,085.3 BPS` | `3,085.9 BPS` |
+| `t = 1,808 s` (30 min) | `5,580,000` | `6,040,001` | `0` | `3,077.7 BPS` | `3,085.6 BPS` |
+| `t = 2,109 s` (35 min) | `6,510,000` | `6,970,001` | `0` | `3,087.3 BPS` | `3,085.5 BPS` |
+| `t = 2,411 s` (40 min) | `7,440,000` | `7,900,001` | `0` | `3,083.8 BPS` | `3,085.3 BPS` |
+| `t = 2,712 s` (45 min) | `8,370,000` | `8,830,001` | `0` | `3,089.0 BPS` | `3,085.5 BPS` |
+| `t = 3,014 s` (50 min) | `9,300,000` | `9,760,001` | `0` | `3,080.2 BPS` | `3,085.5 BPS` |
+| `t = 3,314 s` (55 min) | `10,230,000` | `10,690,001` | `0` | `3,090.7 BPS` | `3,086.0 BPS` |
+| `t = 3,585 s` (59.8 min) | `11,068,000` | `11,528,001` | `0` | **`3,102.8 BPS`** | `3,086.7 BPS` |
+| `t = 3,600.3 s` (60 min) | **`11,112,000`** | **`11,572,001`** | **`0`** | **`3,086.4 BPS`** | **`3,086.4 BPS`** |
 
 ### C. Key Endurance Findings
 
-1. **Zero Packet Loss, Zero Orphans & Zero Memory Leaks Over `11.36 Million` Blocks:**
-   - Every single block of the `11,100,000` blocks streamed during the 1-hour endurance run (`+260,000` prior burst blocks = `11,360,000` blocks total) was verified and committed with `unchecked = 0`, `bpq_len = 0`, and `0` TCP reconnections.
-   - Heap usage in the `3.00 GB` allocator stabilized at **`368 MB` (`2,703 MB` free, `51 MB` slab cache)**—growing by only `+36 MB` while committing `11.1 million` blocks.
-2. **12.00 GB High-DRAM Buffer Pool Scaling to `11.36M` Blocks (`6.27 GB` B-Tree):**
-   - As the 64-shard B-Tree grew to **`6,425,156 KB` (`6.13 GiB`)**, the `12.00 GB` High-DRAM Buffer Pool (`0x1_E000_0000 .. 0x4_F000_0000`) cached all **`1,606,289` allocated 4 KB B-Tree pages** (`6,274 MB`) in LPDDR5 RAM with **`0` NVMe read misses** (`io_read_n = 160` unchanged for the entire hour).
-   - Even at `11.36 million` blocks (`~177,500` blocks per shard), pure 3-core X100 64-shard B-Tree ledger processing sustained **`59,215.8 BPS` (`16.89 µs / block`)** average across the full hour (`3.86 µs/blk` validator setup, `1.84 µs/blk` 14-rule consensus validation, and `11.19 µs/blk` 3-stripe B-Tree + WAL insertion).
+1. **Zero Packet Loss, Zero Orphans & Zero Memory Leaks Over `11.57 Million` Blocks:**
+   - Every single block of the `11,112,000` blocks streamed during the 1-hour endurance run (`+460,000` prior burst blocks = `11,572,000` blocks total) was verified and committed with `unchecked = 0`, `bpq_len = 0`, and `0` TCP reconnections.
+   - Heap usage in the `3.00 GB` allocator stabilized at **`388 MB` (`2,683 MB` free, `90 MB` slab cache)**—growing by only `+20 MB` while committing `11.11 million` blocks.
+2. **12.00 GB High-DRAM Buffer Pool Scaling to `11.57M` Blocks (`6.40 GB` B-Tree):**
+   - As the 64-shard B-Tree grew to **`6,551,884 KB` (`6.25 GiB`)**, the `12.00 GB` High-DRAM Buffer Pool (`0x1_E000_0000 .. 0x4_F000_0000`) cached all **`1,637,971` allocated 4 KB B-Tree pages** (`6,398 MB`) in LPDDR5 RAM with **`0` NVMe read misses** (`io_read_n = 173` unchanged for the entire hour).
+   - Even at `11.57 million` blocks (`~180,800` blocks per shard), pure 3-core X100 64-shard B-Tree ledger processing sustained **`63,455.8 BPS` (`15.76 µs / block`)** average across the full hour (`3.38 µs/blk` validator setup, `1.83 µs/blk` 14-rule consensus validation, and `10.54 µs/blk` 3-stripe parallel sort + B-Tree + WAL insertion).
 3. **Continuous Asynchronous Dual-Area NVMe WAL Integrity:**
-   - Hart 7 completed **`6,127` dual-area WAL checkpoints** during the 1-hour run (`24,532,749` WAL pages = `24,532,749` applied home pages), sustaining **`~1.16 GiB/s` effective NVMe PRP DMA write bandwidth** (`393,152,008` sectors = `187.5 GiB` written in `161.39 s` cumulative device time, with only `384 ms` total I/O wait across the entire hour).
+   - Hart 7 completed **`6,180` dual-area WAL checkpoints** during the 1-hour run (`24,672,150` WAL pages = `24,672,150` applied home pages, `24,948,225` cumulative), sustaining **`~1.15 GiB/s` effective NVMe PRP DMA write bandwidth** (`395,237,440` sectors = `188.5 GiB` written in `163.38 s` cumulative device time, with only `391 ms` total I/O wait across the entire hour).
 
