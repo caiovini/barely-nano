@@ -4,12 +4,12 @@ use kernel_common::storage::btree::KEY_SIZE;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-const HOT_PENDING_WAYS: usize = 4;
-const HOT_PENDING_SETS: usize = 128; // 64 shards * 128 sets * 4 ways = 32,768 hot pending entries (4-way in .bss)
+const HOT_PENDING_WAYS: usize = 8;
+const HOT_PENDING_SETS: usize = 64; // 64 shards * 64 sets * 8 ways = 32,768 hot pending entries (8-way in .bss)
 
 const _: () = assert!(!core::mem::needs_drop::<PendingInfo>());
 
-#[repr(C)]
+#[repr(C, align(64))]
 struct HotPendingSet {
     gens: [u32; HOT_PENDING_WAYS],
     tags: [u32; HOT_PENDING_WAYS],
@@ -40,7 +40,7 @@ fn hot_pending_set(key: &PendingKey) -> (usize, usize, usize, u32) {
     let w = u32::from_ne_bytes([acc_b[1], acc_b[2], acc_b[3], acc_b[4]])
         ^ u32::from_ne_bytes([hash_b[0], hash_b[1], hash_b[2], hash_b[3]]).rotate_left(13);
     let h = w.wrapping_mul(0x9E37_79B9);
-    let set_idx = (h >> 25) as usize & (HOT_PENDING_SETS - 1);
+    let set_idx = (h >> 26) as usize & (HOT_PENDING_SETS - 1);
     let victim_way = ((h >> 23) as usize) & (HOT_PENDING_WAYS - 1);
     (shard, set_idx, victim_way, h)
 }
@@ -49,7 +49,7 @@ fn hot_pending_set(key: &PendingKey) -> (usize, usize, usize, u32) {
 fn hot_pending_prefetch(key: &PendingKey) {
     let (shard, set_idx, _, _) = hot_pending_set(key);
     // SAFETY: `set_idx < HOT_PENDING_SETS`; `prefetch_read` issues a non-faulting Zicbop
-    // `prefetch.r` cache hint for the 32-byte `(gens, tags)` header of `HotPendingSet[set_idx]`.
+    // `prefetch.r` cache hint for the 64-byte `(gens, tags)` header of `HotPendingSet[set_idx]`.
     let ptr = unsafe {
         (&HOT_PENDING[shard] as *const _ as *const HotPendingSet).add(set_idx) as *const u8
     };
@@ -62,11 +62,14 @@ fn hot_pending_get(key: &PendingKey) -> Option<PendingInfo> {
     let (shard, set_idx, _, tag) = hot_pending_set(key);
     let guard = HOT_PENDING[shard].lock();
     let set = &guard[set_idx];
-    for way in 0..HOT_PENDING_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.keys[way] == *key {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.keys[way] == *key {
             // SAFETY: `set.infos[way]` was initialized with a valid `PendingInfo` before `set.gens[way]` was set to `gen > 0`.
             return Some(unsafe { set.infos[way].assume_init_ref().clone() });
         }
+        mask &= mask - 1;
     }
     None
 }
@@ -77,10 +80,13 @@ fn hot_pending_exists(key: &PendingKey) -> bool {
     let (shard, set_idx, _, tag) = hot_pending_set(key);
     let guard = HOT_PENDING[shard].lock();
     let set = &guard[set_idx];
-    for way in 0..HOT_PENDING_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.keys[way] == *key {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.keys[way] == *key {
             return true;
         }
+        mask &= mask - 1;
     }
     false
 }
@@ -94,15 +100,20 @@ fn hot_pending_put_in_shard(
 ) {
     let (_, set_idx, victim_way, tag) = hot_pending_set(key);
     let set = &mut guard[set_idx];
-    let mut target_way = victim_way;
-    for way in 0..HOT_PENDING_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.keys[way] == *key {
+    let (mut hit_mask, free_mask) =
+        kernel_common::storage::match_8way_gen_tag_and_free(&set.gens, &set.tags, gen, tag);
+    let mut target_way = if free_mask != 0 {
+        free_mask.trailing_zeros() as usize
+    } else {
+        victim_way
+    };
+    while hit_mask != 0 {
+        let way = hit_mask.trailing_zeros() as usize;
+        if set.keys[way] == *key {
             target_way = way;
             break;
         }
-        if set.gens[way] != gen {
-            target_way = way;
-        }
+        hit_mask &= hit_mask - 1;
     }
     set.gens[target_way] = gen;
     set.tags[target_way] = tag;
@@ -117,10 +128,13 @@ fn hot_pending_del_in_shard(
 ) {
     let (_, set_idx, _, tag) = hot_pending_set(key);
     let set = &mut guard[set_idx];
-    for way in 0..HOT_PENDING_WAYS {
-        if set.tags[way] == tag && set.keys[way] == *key {
+    let mut mask = kernel_common::storage::match_8way_tag(&set.tags, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.keys[way] == *key {
             set.gens[way] = 0;
         }
+        mask &= mask - 1;
     }
 }
 
@@ -238,6 +252,8 @@ impl BtreePendingStore {
             return;
         }
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key_bytes = [0u8; KEY_SIZE];
+        key_bytes[0] = Self::TABLE_ID;
         let mut val_bytes = [0u8; 64];
         let mut i = 0;
         let n = items.len();
@@ -256,9 +272,8 @@ impl BtreePendingStore {
                 if let Some(btree) = lock.as_mut() {
                     has_db = true;
                     for (key, op) in shard_items {
-                        let mut key_bytes = [0u8; KEY_SIZE];
-                        key_bytes[0] = Self::TABLE_ID;
-                        key_bytes[1..65].copy_from_slice(&key.to_bytes());
+                        key_bytes[1..33].copy_from_slice(key.receiving_account.as_bytes());
+                        key_bytes[33..65].copy_from_slice(key.send_block_hash.as_bytes());
                         match op {
                             Some(info) => {
                                 let mut adapter = MutStreamAdapter::new(&mut val_bytes);

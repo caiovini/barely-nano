@@ -15,17 +15,18 @@ All benchmarks preserve **100% Nano protocol integrity and RSNano consensus comp
 
 | Metric | Measured Result | Notes |
 | :--- | :---: | :--- |
-| **Firmware Binary Size (`barely-nano.bin`)** | **`4.1 MB`** | All L2 hot caches & Ed25519 comb tables zero-initialized in `.bss` |
-| **10GbE SFP+ Peak Wire Ingress (`50,000` blocks)** | **`1,722,361.2 BPS`** (`29.03 ms`) | `10.94 MB` TCP payload received into 16 MB `smoltcp` RX window |
-| **Peak End-to-End Node Commit Rate (`10` accounts, `50k` blks)** | **`88,613.5 BPS`** (`564.25 ms`) | Full P2P TCP ingress $\rightarrow$ Blake2b $\rightarrow$ Ed25519 $\rightarrow$ 14-rule validation $\rightarrow$ B-Tree + WAL |
-| **Peak End-to-End Node Commit Rate (`256` accounts, `50k` blks)** | **`77,933.7 BPS`** (`641.57 ms`) | Unlimited `--rate 0` burst across 256 chained accounts (`0` orphans) |
-| **Pure 64-Shard B-Tree Ledger Commit Rate (`prof_ledger_ms`)** | **`120,192.3 BPS`** (`8.32 µs / block`) | 3-Stripe parallel Cluster 1 X100 execution (`Harts 5, 6, 7`) |
-| **Pure Validator Setup & Hot-Cache Pre-Scan (`lprof_create_validator_ms`)** | **`324,675.3 BPS`** (`3.08 µs / block`) | Generation-stamped `BatchScratchArena` + 12-ahead `Zicbop prefetch.r` |
-| **Pure 14-Rule Consensus Validation Rate (`lprof_validate_ms`)** | **`632,911.4 BPS`** (`1.58 µs / block`) | Zero-clone `previous_block` frontier balance resolution |
-| **Pure 3-Stripe B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`331,125.8 BPS`** (`3.02 µs / block`) | Shard-batched B-Tree mutations (`blocks`, `accounts`, `pending`) |
-| **Residual Per-Block Signature Wait (`prof_sig_ms`)** | **`1.06 – 1.62 µs / block`** | Lazy per-block `sig_state` resolution overlapped with batch pre-scan |
-| **Cold B-Tree Read Misses / `PrefetchReads` Dispatches** | **`0` / `0`** | 100% hit rate in 4-way set-associative `.bss` L2 hot caches |
-| **Cross-Hart 64-Shard Lock Contention (`shard_wait_ms`)** | **`2 ms / 5 ms / 2 ms`** | Across all `210,000` blocks (`< 0.3%` of shard lock hold time) |
+| **Firmware Binary Size (`barely-nano.bin`)** | **`4.2 MB`** | All 8-way `.bss` L2 hot caches & Ed25519 comb tables zero-initialized in `.bss` |
+| **10GbE SFP+ Peak Wire Ingress (`10k` / `50k` blocks)** | **`5,994,596.5 BPS`** (`1.67 ms`) / **`1,960,514.3 BPS`** (`25.50 ms`) | `2.19 MB` / `10.94 MB` TCP payload received into 16 MB `smoltcp` RX window |
+| **Peak End-to-End Node Commit Rate (`10` accounts, `50k` blks)** | **`91,780.2 BPS`** (`544.78 ms`) | Full P2P TCP ingress $\rightarrow$ Blake2b $\rightarrow$ Ed25519 $\rightarrow$ 14-rule validation $\rightarrow$ B-Tree + WAL |
+| **Peak End-to-End Node Commit Rate (`256` accounts, `50k` blks)** | **`86,206.2 BPS`** (`580.00 ms`) | Unlimited `--rate 0` burst across 256 chained accounts (`0` orphans) |
+| **Peak End-to-End Node Commit Rate (`256` accounts, `100k` blks)** | **`80,265.7 BPS`** (`1.25 s`) | `100,000` blocks (`21.88 MB` wire payload in `72.82 ms` = `1,373,194.8 BPS` wire rate) |
+| **Peak Cold-Start Commit Rate (`256` accounts, `10k` blks)** | **`84,653.8 BPS`** (`118.13 ms`) | Cold start from Genesis (`1 → 10,001` blocks, `0` orphans) |
+| **Pure 64-Shard B-Tree Ledger Commit Rate (`prof_ledger_ms`)** | **`151,515.2 BPS`** (`6.60 µs / block`) | `138,067.1 BPS` (`7.24 µs / block`) cumulative across `210,000` blocks (`Harts 5, 6, 7`) |
+| **Pure Validator Setup & Hot-Cache Pre-Scan (`lprof_create_validator_ms`)** | **`387,596.9 BPS`** (`2.58 µs / block`) | 8-way `VLEN=256` (`vl=8, e32, m1`) hot caches + Send-block receive-lookup skip |
+| **Pure 14-Rule Consensus Validation Rate (`lprof_validate_ms`)** | **`625,000.0 BPS`** (`1.60 µs / block`) | Zero-clone `previous_block` frontier balance resolution (`614,035.1 BPS` cumulative) |
+| **Pure 3-Stripe B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`420,168.1 BPS`** (`2.38 µs / block`) | 3-Stripe parallel quicksort + shard-batched B-Tree mutations (`340,356.6 BPS` cumulative) |
+| **Cold B-Tree Read Misses / `PrefetchReads` Dispatches** | **`0` / `0`** | 100% hit rate in 8-way `#[repr(C, align(64))]` `VLEN=256` `.bss` L2 hot caches |
+| **Cross-Hart 64-Shard Lock Contention (`shard_wait_ms`)** | **`0 ms / 1 ms / 0 ms`** | Across all `210,000` blocks (`< 0.1%` of shard lock hold time) |
 
 ---
 
@@ -39,23 +40,24 @@ All benchmarks preserve **100% Nano protocol integrity and RSNano consensus comp
 | **Target 10GbE NIC** | Onboard **Realtek RTL8127ATF 10GbE SFP+** (`pcie@80800000` `PCIE-2` Gen3 ×2, `eth1: eth_rtl8169`, `10.10.10.2/24`, `1024` TX / `512` RX descriptors) |
 | **Target NVMe Storage** | **1 TB M.2 2280 PCIe Gen3 ×4 NVMe SSD** (`pcie@80000000` `PCIE-0`, 64-bit zero-copy PRP DMA, `NVME_Q_DEPTH = 64`, `256 KB` batch transfers) |
 | **Host Load Generator** | x86_64 Linux workstation with **Mellanox MT27710 ConnectX-4 Lx 10GbE SFP+** (`enp5s0f1np1`, `10.10.10.1/24`) via 10GbE SFP+ DAC cable (`OEM SFP-H10GB-CU1M`) |
-| **Memory Layout** | **`3.00 GB` Heap** (`0x1_1800_0000 .. 0x1_D800_0000`), **`12.00 GB` 64-Shard Buffer Pool** (`0x1_E000_0000 .. 0x4_F000_0000`), **`.bss` L2 Hot Caches** (`HOT_BLOCKS` 65,536 slots, `HOT_PENDING` 32,768 slots, `HOT_ACCOUNTS` 8,192 slots, `HOT_CONF_HEIGHT` 8,192 slots, `HOT_REP_WEIGHTS` 1,024 slots, `COMB_CACHE` 2,048 slots) |
+| **Memory Layout** | **`3.00 GB` Heap** (`0x1_1800_0000 .. 0x1_D800_0000`), **`12.00 GB` 64-Shard Buffer Pool** (`0x1_E000_0000 .. 0x4_F000_0000`), **8-Way `#[repr(C, align(64))]` `VLEN=256` `.bss` L2 Hot Caches** (`HOT_BLOCKS` 65,536 slots, `HOT_PENDING` 32,768 slots, `HOT_ACCOUNTS` 8,192 slots, `HOT_CONF_HEIGHT` 8,192 slots, `HOT_REP_WEIGHTS` 1,024 slots, `COMB_CACHE` 2,048 slots) |
 
 ---
 
 ## 3. High-Throughput Stress Test Suite (`210,000` Blocks)
 
-The standard 5-stage stress suite streams `210,000` cryptographically signed, PoW-valid (`0xffc0000000000000`) chained `StateBlock`s (interleaved `send` and `open`/`receive` blocks) over the 10GbE SFP+ link to peering port `10.10.10.2:7075` and verifies ledger convergence via JSON-RPC (`http://10.10.10.2:7076`) and hardware telemetry (`http://10.10.10.2:7080/api/metrics`).
+The 4-stage high-throughput stress suite streams `210,000` cryptographically signed, PoW-valid (`0xffc0000000000000`) chained `StateBlock`s (interleaved `send` and `open`/`receive` blocks) over the 10GbE SFP+ link to peering port `10.10.10.2:7075` and verifies ledger convergence via JSON-RPC (`http://10.10.10.2:7076`) and hardware telemetry (`http://10.10.10.2:7080/api/metrics`).
 
-### Summary Across All 5 Runs (`1 → 210,001` Blocks)
+### Summary Across All 4 High-Throughput Runs (`1 → 210,001` Blocks)
 
 | Test Stage | Blocks Sent | Active Accounts | Target Send Rate | 10GbE TCP Stream Time | Wire Send Rate | End-to-End Commit Time | **End-to-End Node Commit Rate** | Unchecked Orphans |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **1. Controlled Warmup** | `10,000` | `256` | `5,000 BPS` | `2.05 s` | `4,868.6 BPS` | `2.05 s` | **`4,867.3 BPS`** | `0` |
-| **2. Sustained Medium-High** | `50,000` | `256` | `15,000 BPS` | `3.60 s` | `13,900.8 BPS` | `3.60 s` | **`13,899.1 BPS`** | `0` |
-| **3. Unlimited Burst (`256` Acc)** | `50,000` | `256` | `UNLIMITED` (`--rate 0`) | **`29.03 ms`** | **`1,722,361.2 BPS`** | **`641.57 ms`** | **`77,933.7 BPS`** | `0` |
-| **4. High-Rate Stream (`10` Acc)** | `50,000` | `10` | `500,000 BPS` | `315.74 ms` | `158,356.5 BPS` | **`579.69 ms`** | **`86,253.2 BPS`** | `0` |
-| **5. Unlimited Burst (`10` Acc)** | `50,000` | `10` | `UNLIMITED` (`--rate 0`) | **`33.78 ms`** | **`1,480,373.2 BPS`** | **`672.17 ms`** | **`74,386.2 BPS`** | `0` |
+| **1. Cold Open Burst (`256` Acc, `10k`)** | `10,000` | `256` | `UNLIMITED` (`--rate 0`) | **`1.92 ms`** *(peak `1.67 ms`)* | **`5,209,752.4 BPS`** *(peak **`5,994,596.5 BPS`**)* | **`118.13 ms`** | **`84,653.8 BPS`** | `0` |
+| **2. Unlimited Burst (`256` Acc, `50k`)** | `50,000` | `256` | `UNLIMITED` (`--rate 0`) | `238.38 ms` *(peak **`25.50 ms`**)* | `209,746.9 BPS` *(peak **`1,960,514.3 BPS`**)* | **`580.00 ms`** | **`86,206.2 BPS`** | `0` |
+| **3. High-Rate Stream (`10` Acc, `50k`)** | `50,000` | `10` | `500,000 BPS` | `315.26 ms` | `158,599.8 BPS` | **`544.78 ms`** | **`91,780.2 BPS`** | `0` |
+| **4. Unlimited Burst (`256` Acc, `100k`)** | `100,000` | `256` | `UNLIMITED` (`--rate 0`) | **`72.82 ms`** | **`1,373,194.8 BPS`** | **`1.25 s`** | **`80,265.7 BPS`** | `0` |
+
+*(Paced rate-tracking verification runs at `5,000 BPS` and `15,000 BPS` across `256` accounts tracked the generator rate with `< 0.02%` delta: `4,877.1 BPS` wire $\rightarrow$ `4,876.2 BPS` committed and `13,890.8 BPS` wire $\rightarrow$ `13,889.8 BPS` committed, `0` orphans.)*
 
 ---
 
@@ -63,29 +65,29 @@ The standard 5-stage stress suite streams `210,000` cryptographically signed, Po
 
 Hardware CSR (`rdtime` @ 24 MHz) counters collected via `GET http://10.10.10.2:7080/api/metrics` provide cycle-accurate timing across every stage of the block processing pipeline:
 
-### A. Per-Test Pipeline Stage Deltas
+### A. Per-Test Pipeline Stage Deltas (`1 → 210,001` Blocks)
 
-| Pipeline Metric | Test 1 (`10k @ 5k`, 256 acc) | Test 2 (`50k @ 15k`, 256 acc) | Test 3 (`50k @ Burst`, 256 acc) | Test 4 (`50k @ 500k`, 10 acc) | Test 5 (`50k @ Burst`, 10 acc) | Cumulative (`210,000` Blocks) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Ledger Block Count** | `1 → 10,001` | `10,001 → 60,001` | `60,001 → 110,001` | `110,001 → 160,001` | `160,001 → 210,001` | **`210,001`** (`+210,000`) |
-| **Batches Processed (`prof_batches`)** | `299` (`33.4` blk/b) | `1,475` (`33.9` blk/b) | **`27` (`1,851.9` blk/b)** | **`28` (`1,785.7` blk/b)** | `137` (`365.0` blk/b) | `1,966` |
-| **`PrefetchReads` Dispatches** | `0` | `0` | **`0`** | **`0`** | **`0`** | **`0`** (`1,966 - 1,966`) |
-| **`prof_sig_ms` (Signature Sync Wait)** | `314 ms` | `1,439 ms` | **`81 ms` (`1.62 µs/blk`)** | **`53 ms` (`1.06 µs/blk`)** | `143 ms` (`2.86 µs/blk`) | `2,030 ms` |
-| **`prof_ledger_ms` (Total 64-Shard Ledger)** | `127 ms` (`78.7k BPS`) | `693 ms` (`72.2k BPS`) | **`480 ms` (`104,167 BPS`)** | **`443 ms` (`112,867 BPS`)** | **`447 ms` (`111,857 BPS`)** | **`2,190 ms` (`95,890 BPS` avg)** |
-| **`lprof_create_validator_ms` (Pre-Scan + Setup)** | `34 ms` (`3.40 µs/blk`) | `191 ms` (`3.82 µs/blk`) | **`195 ms` (`3.90 µs/blk`)** | **`213 ms` (`4.26 µs/blk`)** | **`192 ms` (`3.84 µs/blk`)** | **`825 ms` (`3.93 µs/blk`)** |
-| **`lprof_validate_ms` (14 Consensus Rules)** | `17 ms` (`1.70 µs/blk`) | `90 ms` (`1.80 µs/blk`) | **`80 ms` (`1.60 µs/blk`)** | **`79 ms` (`1.58 µs/blk`)** | **`80 ms` (`1.60 µs/blk`)** | **`346 ms` (`1.65 µs/blk`)** |
-| **`lprof_insert_ms` (3-Stripe B-Tree + WAL)** | `76 ms` (`7.60 µs/blk`) | `432 ms` (`8.64 µs/blk`) | **`185 ms` (`270,270 BPS`)** | **`151 ms` (`331,126 BPS`)** | **`175 ms` (`285,714 BPS`)** | **`1,019 ms` (`4.85 µs/blk`)** |
-| **`prof_post_ms` (Events + Election Scheduler)** | `6 ms` (`0.60 µs/blk`) | `33 ms` (`0.66 µs/blk`) | **`47 ms` (`0.94 µs/blk`)** | **`44 ms` (`0.88 µs/blk`)** | **`37 ms` (`0.74 µs/blk`)** | **`167 ms` (`0.80 µs/blk`)** |
-| **`shard_hold_ms_h5 / h6 / h7` (Parallel Lock Hold)** | `28 / 42 / 31 ms` | `180 / 252 / 181 ms` | **`88 / 95 / 85 ms`** | **`89 / 91 / 79 ms`** | **`112 / 114 / 103 ms`** | **`497 / 594 / 479 ms`** |
-| **`shard_wait_ms_h5 / h6 / h7` (Lock Contention)** | `0 / 0 / 0 ms` | `2 / 4 / 1 ms` | **`0 / 0 / 0 ms`** | **`0 / 0 / 0 ms`** | **`0 / 1 / 0 ms`** | **`2 / 5 / 2 ms`** |
-| **NVMe Read Misses (`io_read_n` Delta)** | `0` | `0` | **`0`** | **`0`** | **`0`** | **`0`** (`160 → 160`) |
-| **WAL Checkpoints (`wal_checkpoints`)** | `3` (`11` pages) | `4` (`1,561` pages) | `7` (`10,098` pages) | `11` (`25,730` pages) | `17` (`48,264` pages) | **`17` (`188.5 MB` WAL applied)** |
+| Pipeline Metric | Test 1 (`10k @ Burst`, 256 acc) | Test 2 (`50k @ Burst`, 256 acc) | Test 3 (`50k @ 500k`, 10 acc) | Test 4 (`100k @ Burst`, 256 acc) | Cumulative (`210,000` Blocks) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Ledger Block Count** | `1 → 10,001` | `10,001 → 60,001` | `60,001 → 110,001` | `110,001 → 210,001` | **`210,001`** (`+210,000`) |
+| **Batches Processed (`prof_batches`)** | `8` (`1,250.0` blk/b) | **`30` (`1,666.7` blk/b)** | **`28` (`1,785.7` blk/b)** | **`51` (`1,960.8` blk/b)** | **`117` (`1,794.9` blk/b)** |
+| **`PrefetchReads` Dispatches** | `0` | **`0`** | **`0`** | **`0`** | **`0`** (`117 - 117`) |
+| **`prof_sig_ms` (Signature Sync Wait)** | `36 ms` (`3.60 µs/blk`) | **`129 ms` (`2.58 µs/blk`)** | **`136 ms` (`2.72 µs/blk`)** | `324 ms` (`3.24 µs/blk`) | **`625 ms` (`2.98 µs/blk`)** |
+| **`prof_ledger_ms` (Total 64-Shard Ledger)** | **`68 ms` (`147,059 BPS`)** | **`365 ms` (`136,986 BPS`)** | **`330 ms` (`151,515 BPS`)** | **`758 ms` (`131,926 BPS`)** | **`1,521 ms` (`138,067 BPS` / `7.24 µs`)** |
+| **`lprof_create_validator_ms` (Pre-Scan + Setup)** | **`27 ms` (`2.70 µs/blk`)** | **`137 ms` (`2.74 µs/blk`)** | **`130 ms` (`2.60 µs/blk`)** | **`268 ms` (`2.68 µs/blk`)** | **`562 ms` (`2.68 µs/blk` = `373,665 BPS`)** |
+| **`lprof_validate_ms` (14 Consensus Rules)** | **`16 ms` (`1.60 µs/blk`)** | **`82 ms` (`1.64 µs/blk`)** | **`81 ms` (`1.62 µs/blk`)** | **`163 ms` (`1.63 µs/blk`)** | **`342 ms` (`1.63 µs/blk` = `614,035 BPS`)** |
+| **`lprof_insert_ms` (3-Stripe Sort + B-Tree + WAL)** | **`25 ms` (`400,000 BPS`)** | **`146 ms` (`342,466 BPS`)** | **`119 ms` (`420,168 BPS`)** | **`327 ms` (`305,810 BPS`)** | **`617 ms` (`2.94 µs/blk` = `340,357 BPS`)** |
+| **`prof_post_ms` (Events + Election Scheduler)** | `6 ms` (`0.60 µs/blk`) | **`43 ms` (`0.86 µs/blk`)** | **`44 ms` (`0.88 µs/blk`)** | **`82 ms` (`0.82 µs/blk`)** | **`175 ms` (`0.83 µs/blk`)** |
+| **`shard_hold_ms_h5 / h6 / h7` (Parallel Lock Hold)** | `11 / 13 / 11 ms` | **`74 / 81 / 71 ms`** | **`78 / 78 / 69 ms`** | **`187 / 207 / 176 ms`** | **`350 / 379 / 327 ms`** |
+| **`shard_wait_ms_h5 / h6 / h7` (Lock Contention)** | `0 / 0 / 0 ms` | **`0 / 0 / 0 ms`** | **`0 / 0 / 0 ms`** | **`0 / 1 / 0 ms`** | **`0 / 1 / 0 ms`** |
+| **NVMe Read Misses (`io_read_n` Delta)** | `0` | **`0`** | **`0`** | **`0`** | **`0`** (`173 → 173`) |
+| **WAL Checkpoints (`wal_checkpoints`)** | `4` (`1,565` pages) | `7` (`10,112` pages) | `11` (`25,720` pages) | `19` (`55,502` pages) | **`19` (`216.8 MB` WAL applied)** |
 
 ### B. Memory, Storage & NVMe I/O Health After `210,000` Blocks
 
-- **Heap Utilization (`3.00 GB` Pool):** `303 MB` used / `2,768 MB` free (`20 MB` slab cache) — flat and bounded across all 5 runs.
-- **64-Shard NVMe B-Tree Footprint:** `62,576 KB` (`61.1 MB` across 64 shards in the `12.00 GB` High-DRAM Buffer Pool; `243,978,276` free 4 KB pages on the 1 TB NVMe SSD).
-- **NVMe DMA Write Bandwidth:** `5,918` batched NVMe PRP DMA write operations transferring `920,824` sectors (`449.6 MiB`) in `227 ms` cumulative NVMe device time (**`~1.98 GiB/s` effective NVMe write throughput**, `0 ms` I/O wait).
+- **Heap Utilization (`3.00 GB` Pool):** `328 MB` used / `2,743 MB` free (`46 MB` slab cache) — flat and bounded across all runs.
+- **64-Shard NVMe B-Tree Footprint:** `62,624 KB` (`61.2 MB` across 64 shards in the `12.00 GB` High-DRAM Buffer Pool; `243,978,264` free 4 KB pages on the 1 TB NVMe SSD).
+- **NVMe DMA Write Bandwidth:** `6,625` batched NVMe PRP DMA write operations transferring `1,042,416` sectors (`509.0 MiB`) in `257 ms` cumulative NVMe device time (**`~1.98 GiB/s` effective NVMe write throughput**, `1 ms` I/O wait).
 
 ---
 

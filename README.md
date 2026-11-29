@@ -126,7 +126,7 @@ Without an OS filesystem or traditional database (LMDB/RocksDB), `barely-nano` i
    - Priority **`0` (`fetch_page_scan` / `prefetch_contiguous_scan`)**: Sequentially scanned leaf pages during full-table range scans (`FrontierChecker`, `BacklogScan`, `LEDGER_RECOUNT`), ensuring background scans are reclaimed immediately on the Clock hand's first pass without evicting hot point-lookup pages used by Hart 6 (`Ledger-A`).
    - Dirty frames are **never written during eviction**, preventing partial cross-shard updates from reaching disk.
 3. **Asynchronous Dual-Area Write-Ahead Log ([`common/src/storage/wal.rs`](common/src/storage/wal.rs)):** Reserves `256 MB` (`2 × 128 MB` alternating areas) on NVMe. When a checkpoint is triggered (`wal::checkpoint_nonblocking()`), dirty pages across all 64 shards are snapshotted in parallel into staging buffers in RAM while **Hart 7 (`Ledger-C + WAL`)** asynchronously writes `[descriptor pages][data pages][commit page]` with a 64-bit checksum and boot epoch, followed by zero-copy contiguous LBA home-page runs (`apply_sorted_home_runs`). On boot, `wal::recover()` idempotently replays the latest committed batch.
-4. **64-Shard Slotted-Page B-Tree Engine ([`common/src/storage/btree.rs`](common/src/storage/btree.rs)):** Prefix-partitioned across 64 shards by the top 6 bits of `key[1]` (`(key[1] >> 2) as usize`, striped across Hart 6 Shards `0..=20`, Hart 5 Shards `21..=41`, and Hart 7 Shards `42..=63`), featuring RVV 1.0 (`+v,+zvl256b`) 8-wide Structure-of-Arrays (SoA) 32-bit key-head vector searches, 4-way set-associative `.bss` L2 hot caches (`HOT_BLOCKS` 65,536 slots, `HOT_PENDING` 32,768 slots, `HOT_ACCOUNTS` 8,192 slots) plus `HOT_CONF_HEIGHT` (`8,192` slots), `HOT_REP_WEIGHTS` (`1,024` slots), and an exact in-RAM `UNCONFIRMED_ACCOUNTS` index ([`ledger_store/src/account_store.rs`](ledger_store/src/account_store.rs), [`ledger_store/src/confirmation_height_store.rs`](ledger_store/src/confirmation_height_store.rs), [`ledger_store/src/block_store.rs`](ledger_store/src/block_store.rs), [`ledger_store/src/pending_store.rs`](ledger_store/src/pending_store.rs)), branchless 64-bit prefix binary searches, 16-page contiguous sibling read-ahead (`BTree::prefetch_child_run`), proactive-split inserts, sibling borrow/merge deletes with embedded free-list page reclamation, and zero-allocation range iterators (`next_kv_with`).
+4. **64-Shard Slotted-Page B-Tree Engine ([`common/src/storage/btree.rs`](common/src/storage/btree.rs)):** Prefix-partitioned across 64 shards by the top 6 bits of `key[1]` (`(key[1] >> 2) as usize`, striped across Hart 6 Shards `0..=20`, Hart 5 Shards `21..=41`, and Hart 7 Shards `42..=63`), featuring RVV 1.0 (`+v,+zvl256b`) 8-wide Structure-of-Arrays (SoA) 32-bit key-head vector searches, 8-way set-associative `#[repr(C, align(64))]` `VLEN=256` (`vl=8, e32, m1`) `.bss` L2 hot caches (`HOT_BLOCKS` 65,536 slots, `HOT_PENDING` 32,768 slots, `HOT_ACCOUNTS` 8,192 slots) plus `HOT_CONF_HEIGHT` (`8,192` slots), `HOT_REP_WEIGHTS` (`1,024` slots), and an exact in-RAM `UNCONFIRMED_ACCOUNTS` index ([`ledger_store/src/account_store.rs`](ledger_store/src/account_store.rs), [`ledger_store/src/confirmation_height_store.rs`](ledger_store/src/confirmation_height_store.rs), [`ledger_store/src/block_store.rs`](ledger_store/src/block_store.rs), [`ledger_store/src/pending_store.rs`](ledger_store/src/pending_store.rs)), branchless 64-bit prefix binary searches, 16-page contiguous sibling read-ahead (`BTree::prefetch_child_run`), proactive-split inserts, sibling borrow/merge deletes with embedded free-list page reclamation, and zero-allocation range iterators (`next_kv_with`).
 5. **Isolated Wallet B-Tree & Atomic Redo Journal (`WALLET_SHARD` at `WALLET_STORAGE_LBA = 786,432`):** Wallet and representative keys live in a dedicated B-Tree partition at the `384 MB` NVMe mark (`LBA 786,432 .. 819,712`, `16 MB` B-Tree + `256 KB` checksummed redo journal), strictly below `STORAGE_BASE_LBA` (`512 MB`) and enforced by compile-time assertions and runtime LBA bounds guards so wallet mutations can never overwrite or contend with a synced ledger.
 
 ### Why the Bare-Metal NVMe Ledger is ~68–86 GB vs. ~123 GB in LMDB (& Architectural Advantages)
@@ -784,15 +784,17 @@ The repository provides a high-throughput stress testing tool ([`tools/nano-stre
 
 Full hardware benchmark and endurance results on the SpacemiT K3 Pico-ITX (`16 GB LPDDR5`, Realtek RTL8127ATF 10GbE SFP+) are published in [`STRESS_TEST_REPORT.md`](STRESS_TEST_REPORT.md):
 
-| Benchmark Metric (`50,000`-Block Runs & 1-Hour Endurance over 10GbE SFP+) | Measured Result |
+| Benchmark Metric (`10k` / `50k` / `100k`-Block Runs & 1-Hour Endurance over 10GbE SFP+) | Measured Result |
 | :--- | :---: |
-| **10GbE SFP+ Peak Wire Stream Throughput (`50k` blocks)** | **`1,722,361.2 BPS`** (`29.03 ms`) |
-| **Peak End-to-End Node Commit Rate (`10` accounts, `50k` blocks)** | **`88,613.5 BPS`** (`564.25 ms`) |
-| **Peak End-to-End Node Commit Rate (`256` accounts, `50k` blocks)** | **`77,933.7 BPS`** (`641.57 ms`) |
-| **Pure 64-Shard B-Tree Ledger Commit Rate (`prof_ledger_ms`)** | **`120,192.3 BPS`** (`8.32 µs / block`) |
-| **Pure Validator Setup & Hot-Cache Pre-Scan (`lprof_create_validator_ms`)** | **`324,675.3 BPS`** (`3.08 µs / block`) |
-| **Pure 14-Rule Consensus Validation Rate (`lprof_validate_ms`)** | **`632,911.4 BPS`** (`1.58 µs / block`) |
-| **Pure 3-Stripe Parallel B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`331,125.8 BPS`** (`3.02 µs / block`) |
+| **10GbE SFP+ Peak Wire Stream Throughput (`10k` / `50k` blocks)** | **`5,994,596.5 BPS`** (`1.67 ms`) / **`1,960,514.3 BPS`** (`25.50 ms`) |
+| **Peak End-to-End Node Commit Rate (`10` accounts, `50k` blocks)** | **`91,780.2 BPS`** (`544.78 ms`) |
+| **Peak End-to-End Node Commit Rate (`256` accounts, `50k` blocks)** | **`86,206.2 BPS`** (`580.00 ms`) |
+| **Peak End-to-End Node Commit Rate (`256` accounts, `100k` blocks)** | **`80,265.7 BPS`** (`1.25 s`, `1,373,194.8 BPS` wire rate) |
+| **Peak Cold-Start End-to-End Commit Rate (`256` accounts, `10k` blocks)** | **`84,653.8 BPS`** (`118.13 ms`) |
+| **Pure 64-Shard B-Tree Ledger Commit Rate (`prof_ledger_ms`)** | **`151,515.2 BPS`** (`6.60 µs / block`; `138,067.1 BPS` / `7.24 µs` cumulative) |
+| **Pure Validator Setup & Hot-Cache Pre-Scan (`lprof_create_validator_ms`)** | **`387,596.9 BPS`** (`2.58 µs / block`; `373,665.5 BPS` / `2.68 µs` cumulative) |
+| **Pure 14-Rule Consensus Validation Rate (`lprof_validate_ms`)** | **`625,000.0 BPS`** (`1.60 µs / block`; `614,035.1 BPS` / `1.63 µs` cumulative) |
+| **Pure 3-Stripe Parallel B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`420,168.1 BPS`** (`2.38 µs / block`; `340,356.6 BPS` / `2.94 µs` cumulative) |
 | **1-Hour Continuous Endurance (`3,600.3 s`, `256` accounts)** | **`+11,100,000` blocks (`11.36M` total, `0` orphans, `0` drops, `6.27 GB` B-Tree in 12 GB BPM)** |
 
 ### 1. Node Dev Network Setup

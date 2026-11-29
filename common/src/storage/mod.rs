@@ -70,6 +70,146 @@ pub fn prefetch_write(ptr: *const u8) {
     }
 }
 
+/// Compares an 8-way hot-cache set's `gens: &[u32; 8]` and `tags: &[u32; 8]` against `(gen, tag)`
+/// in a single branchless RVV 1.0 (`e32, m1, vl=8`, filling the full 256-bit X100 vector register)
+/// pass and returns an 8-bit mask (`0..=0xFF`) of matching ways.
+#[inline(always)]
+pub fn match_8way_gen_tag(gens: &[u32; 8], tags: &[u32; 8], gen: u32, tag: u32) -> u32 {
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        let mask: usize;
+        // SAFETY: `gens` and `tags` are valid references to 8 `u32` words (32 bytes each).
+        // With `vsetivli zero, 8, e32, m1`, `vle32.v` reads 32 bytes (256 bits) from each pointer,
+        // and `vmseq.vx` + `vmand.mm` produces the 8-bit way match mask in `v0`, copied via `vmv.x.s`.
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 8, e32, m1, ta, ma",
+                "vle32.v v8, ({gens})",
+                "vle32.v v9, ({tags})",
+                "vmseq.vx v0, v8, {gen}",
+                "vmseq.vx v8, v9, {tag}",
+                "vmand.mm v0, v0, v8",
+                "vmv.x.s {out}, v0",
+                gens = in(reg) gens.as_ptr(),
+                tags = in(reg) tags.as_ptr(),
+                gen = in(reg) gen,
+                tag = in(reg) tag,
+                out = lateout(reg) mask,
+                out("v0") _,
+                out("v8") _,
+                out("v9") _,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        (mask as u32) & 0xFF
+    }
+    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    {
+        let mut m = 0u32;
+        for way in 0..8 {
+            if gens[way] == gen && tags[way] == tag {
+                m |= 1u32 << way;
+            }
+        }
+        m
+    }
+}
+
+/// Computes both `(hit_mask, free_mask)` for an 8-way hot-cache set in a single RVV 1.0
+/// (`e32, m1, vl=8`) pass:
+/// - `hit_mask` (`0..=0xFF`): ways where `gens[way] == gen && tags[way] == tag`
+/// - `free_mask` (`0..=0xFF`): ways where `gens[way] != gen`
+#[inline(always)]
+pub fn match_8way_gen_tag_and_free(
+    gens: &[u32; 8],
+    tags: &[u32; 8],
+    gen: u32,
+    tag: u32,
+) -> (u32, u32) {
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        let hit_mask: usize;
+        let free_mask: usize;
+        // SAFETY: `gens` and `tags` are valid references to 8 `u32` words (32 bytes each).
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 8, e32, m1, ta, ma",
+                "vle32.v v8, ({gens})",
+                "vle32.v v9, ({tags})",
+                "vmseq.vx v0, v8, {gen}",
+                "vmsne.vx v10, v8, {gen}",
+                "vmseq.vx v8, v9, {tag}",
+                "vmand.mm v0, v0, v8",
+                "vmv.x.s {hit_out}, v0",
+                "vmv.x.s {free_out}, v10",
+                gens = in(reg) gens.as_ptr(),
+                tags = in(reg) tags.as_ptr(),
+                gen = in(reg) gen,
+                tag = in(reg) tag,
+                hit_out = lateout(reg) hit_mask,
+                free_out = lateout(reg) free_mask,
+                out("v0") _,
+                out("v8") _,
+                out("v9") _,
+                out("v10") _,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        ((hit_mask as u32) & 0xFF, (free_mask as u32) & 0xFF)
+    }
+    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    {
+        let mut hit = 0u32;
+        let mut free = 0u32;
+        for way in 0..8 {
+            if gens[way] == gen {
+                if tags[way] == tag {
+                    hit |= 1u32 << way;
+                }
+            } else {
+                free |= 1u32 << way;
+            }
+        }
+        (hit, free)
+    }
+}
+
+/// Compares an 8-way hot-cache set's `tags: &[u32; 8]` against `tag` in a single RVV 1.0
+/// (`e32, m1, vl=8`) pass and returns an 8-bit mask (`0..=0xFF`) of matching ways.
+#[inline(always)]
+pub fn match_8way_tag(tags: &[u32; 8], tag: u32) -> u32 {
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        let mask: usize;
+        // SAFETY: `tags` is a valid reference to 8 `u32` words (32 bytes).
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 8, e32, m1, ta, ma",
+                "vle32.v v8, ({tags})",
+                "vmseq.vx v0, v8, {tag}",
+                "vmv.x.s {out}, v0",
+                tags = in(reg) tags.as_ptr(),
+                tag = in(reg) tag,
+                out = lateout(reg) mask,
+                out("v0") _,
+                out("v8") _,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        (mask as u32) & 0xFF
+    }
+    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    {
+        let mut m = 0u32;
+        for way in 0..8 {
+            if tags[way] == tag {
+                m |= 1u32 << way;
+            }
+        }
+        m
+    }
+}
+
 /// Per-hart shard-lock statistics (CLINT ticks): time waiting for, and holding, shard locks.
 pub static LOCK_WAIT: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
 pub static LOCK_HOLD: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];

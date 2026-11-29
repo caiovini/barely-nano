@@ -235,12 +235,12 @@ fn account_bloom_may_contain(bytes: &[u8; 32]) -> bool {
         && (ACCOUNT_BLOOM[base + 3].load(Ordering::Relaxed) & m3 == m3)
 }
 
-const HOT_ACCOUNT_WAYS: usize = 4;
-const HOT_ACCOUNT_SETS: usize = 32; // 64 shards * 32 sets * 4 ways = 8,192 hot accounts (4-way in .bss)
+const HOT_ACCOUNT_WAYS: usize = 8;
+const HOT_ACCOUNT_SETS: usize = 16; // 64 shards * 16 sets * 8 ways = 8,192 hot accounts (8-way in .bss)
 
 const _: () = assert!(!core::mem::needs_drop::<AccountInfo>());
 
-#[repr(C)]
+#[repr(C, align(64))]
 struct HotAccountSet {
     gens: [u32; HOT_ACCOUNT_WAYS],
     tags: [u32; HOT_ACCOUNT_WAYS],
@@ -267,7 +267,7 @@ fn hot_account_set(account: &Account) -> (usize, usize, usize, u32) {
     let w = u32::from_ne_bytes([b[1], b[2], b[3], b[4]])
         ^ u32::from_ne_bytes([b[5], b[6], b[7], b[8]]).rotate_left(13);
     let h = w.wrapping_mul(0x9E37_79B9);
-    let set_idx = (h >> 27) as usize & (HOT_ACCOUNT_SETS - 1);
+    let set_idx = (h >> 28) as usize & (HOT_ACCOUNT_SETS - 1);
     let victim_way = ((h >> 25) as usize) & (HOT_ACCOUNT_WAYS - 1);
     (shard, set_idx, victim_way, h)
 }
@@ -276,7 +276,7 @@ fn hot_account_set(account: &Account) -> (usize, usize, usize, u32) {
 fn hot_account_prefetch(account: &Account) {
     let (shard, set_idx, _, _) = hot_account_set(account);
     // SAFETY: `set_idx < HOT_ACCOUNT_SETS`; `prefetch_read` issues a non-faulting Zicbop
-    // `prefetch.r` cache hint for the 32-byte `(gens, tags)` header of `HotAccountSet[set_idx]`.
+    // `prefetch.r` cache hint for the 64-byte `(gens, tags)` header of `HotAccountSet[set_idx]`.
     let ptr = unsafe {
         (&HOT_ACCOUNTS[shard] as *const _ as *const HotAccountSet).add(set_idx) as *const u8
     };
@@ -289,11 +289,14 @@ fn hot_account_get(account: &Account) -> Option<AccountInfo> {
     let (shard, set_idx, _, tag) = hot_account_set(account);
     let guard = HOT_ACCOUNTS[shard].lock();
     let set = &guard[set_idx];
-    for way in 0..HOT_ACCOUNT_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.accounts[way] == *account {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.accounts[way] == *account {
             // SAFETY: `set.infos[way]` was initialized with a valid `AccountInfo` before `set.gens[way]` was set to `gen > 0`.
             return Some(unsafe { set.infos[way].assume_init_ref().clone() });
         }
+        mask &= mask - 1;
     }
     None
 }
@@ -304,10 +307,13 @@ fn hot_account_exists(account: &Account) -> bool {
     let (shard, set_idx, _, tag) = hot_account_set(account);
     let guard = HOT_ACCOUNTS[shard].lock();
     let set = &guard[set_idx];
-    for way in 0..HOT_ACCOUNT_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.accounts[way] == *account {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.accounts[way] == *account {
             return true;
         }
+        mask &= mask - 1;
     }
     false
 }
@@ -321,15 +327,20 @@ fn hot_account_put_in_shard(
 ) {
     let (_, set_idx, victim_way, tag) = hot_account_set(account);
     let set = &mut guard[set_idx];
-    let mut target_way = victim_way;
-    for way in 0..HOT_ACCOUNT_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.accounts[way] == *account {
+    let (mut hit_mask, free_mask) =
+        kernel_common::storage::match_8way_gen_tag_and_free(&set.gens, &set.tags, gen, tag);
+    let mut target_way = if free_mask != 0 {
+        free_mask.trailing_zeros() as usize
+    } else {
+        victim_way
+    };
+    while hit_mask != 0 {
+        let way = hit_mask.trailing_zeros() as usize;
+        if set.accounts[way] == *account {
             target_way = way;
             break;
         }
-        if set.gens[way] != gen {
-            target_way = way;
-        }
+        hit_mask &= hit_mask - 1;
     }
     set.gens[target_way] = gen;
     set.tags[target_way] = tag;
@@ -344,10 +355,13 @@ fn hot_account_del_in_shard(
 ) {
     let (_, set_idx, _, tag) = hot_account_set(account);
     let set = &mut guard[set_idx];
-    for way in 0..HOT_ACCOUNT_WAYS {
-        if set.tags[way] == tag && set.accounts[way] == *account {
+    let mut mask = kernel_common::storage::match_8way_tag(&set.tags, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.accounts[way] == *account {
             set.gens[way] = 0;
         }
+        mask &= mask - 1;
     }
 }
 
@@ -413,6 +427,8 @@ impl BtreeAccountStore {
             return;
         }
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
         let mut buffer = [0u8; 160];
         let mut i = 0;
         let n = items.len();
@@ -430,7 +446,7 @@ impl BtreeAccountStore {
                 if let Some(db) = lock.as_mut() {
                     has_db = true;
                     for (account, (first_old_info, target_info)) in shard_items {
-                        let key = self.make_key(account);
+                        key[1..33].copy_from_slice(account.as_bytes());
                         if !target_info.head.is_zero() {
                             if !first_old_info.head.is_zero()
                                 && first_old_info.epoch != target_info.epoch

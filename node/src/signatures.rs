@@ -328,7 +328,7 @@ impl SignatureChecker {
 
     fn verify_tasks_slice(&self, tasks: &mut [Option<SignatureTask>]) {
         let n_tasks = tasks.len();
-        if n_tasks == 16 || (n_tasks >= 8 && rsnano_sha::blake2b::has_vlen_1024()) {
+        if n_tasks == 16 || (n_tasks >= 2 && rsnano_sha::blake2b::has_vlen_1024()) {
             let mut all_have_account = true;
             let mut accounts = [rsnano_core::Account::zero(); 16];
             for i in 0..n_tasks {

@@ -385,12 +385,12 @@ fn get_block_bloom() -> &'static BlockBloomFilter {
     BLOCK_BLOOM.call_once(BlockBloomFilter::new)
 }
 
-const HOT_BLOCK_WAYS: usize = 4;
-const HOT_BLOCK_SETS: usize = 256; // 64 shards * 256 sets * 4 ways = 65,536 hot blocks (4-way in .bss)
+const HOT_BLOCK_WAYS: usize = 8;
+const HOT_BLOCK_SETS: usize = 128; // 64 shards * 128 sets * 8 ways = 65,536 hot blocks (8-way in .bss)
 
 const _: () = assert!(!core::mem::needs_drop::<SavedBlock>());
 
-#[repr(C)]
+#[repr(C, align(64))]
 struct HotBlockSet {
     gens: [u32; HOT_BLOCK_WAYS],
     tags: [u32; HOT_BLOCK_WAYS],
@@ -421,7 +421,7 @@ fn hot_block_set(hash: &BlockHash) -> (usize, usize, usize, u32) {
     let w = u32::from_ne_bytes([b[1], b[2], b[3], b[4]])
         ^ u32::from_ne_bytes([b[5], b[6], b[7], b[8]]).rotate_left(13);
     let h = w.wrapping_mul(0x9E37_79B9);
-    let set_idx = (h >> 24) as usize & (HOT_BLOCK_SETS - 1);
+    let set_idx = (h >> 25) as usize & (HOT_BLOCK_SETS - 1);
     let victim_way = ((h >> 22) as usize) & (HOT_BLOCK_WAYS - 1);
     (shard, set_idx, victim_way, h)
 }
@@ -430,7 +430,7 @@ fn hot_block_set(hash: &BlockHash) -> (usize, usize, usize, u32) {
 fn hot_block_prefetch(hash: &BlockHash) {
     let (shard, set_idx, _, _) = hot_block_set(hash);
     // SAFETY: `set_idx < HOT_BLOCK_SETS`; `prefetch_read` issues a non-faulting Zicbop
-    // `prefetch.r` cache hint for the 36-byte `(gens, tags, has_successor)` header of `HotBlockSet[set_idx]`.
+    // `prefetch.r` cache hint for the 64-byte `(gens, tags)` header of `HotBlockSet[set_idx]`.
     let ptr = unsafe {
         (&HOT_BLOCKS[shard] as *const _ as *const HotBlockSet).add(set_idx) as *const u8
     };
@@ -443,11 +443,14 @@ fn hot_block_get(hash: &BlockHash) -> Option<SavedBlock> {
     let (shard, set_idx, _, tag) = hot_block_set(hash);
     let guard = HOT_BLOCKS[shard].lock();
     let set = &guard[set_idx];
-    for way in 0..HOT_BLOCK_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.hashes[way] == *hash {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
             // SAFETY: `set.blocks[way]` was initialized with a valid `SavedBlock` before `set.gens[way]` was set to `gen > 0`.
             return Some(unsafe { set.blocks[way].assume_init_ref().clone() });
         }
+        mask &= mask - 1;
     }
     None
 }
@@ -458,10 +461,13 @@ fn hot_block_exists(hash: &BlockHash) -> bool {
     let (shard, set_idx, _, tag) = hot_block_set(hash);
     let guard = HOT_BLOCKS[shard].lock();
     let set = &guard[set_idx];
-    for way in 0..HOT_BLOCK_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.hashes[way] == *hash {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
             return true;
         }
+        mask &= mask - 1;
     }
     false
 }
@@ -472,15 +478,14 @@ pub(crate) fn hot_block_get_successor(hash: &BlockHash) -> Option<Option<BlockHa
     let (shard, set_idx, _, tag) = hot_block_set(hash);
     let guard = HOT_BLOCKS[shard].lock();
     let set = &guard[set_idx];
-    for way in 0..HOT_BLOCK_WAYS {
-        if set.gens[way] == gen
-            && set.tags[way] == tag
-            && set.has_successor[way] != 0
-            && set.hashes[way] == *hash
-        {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.has_successor[way] != 0 && set.hashes[way] == *hash {
             let succ = set.successors[way];
             return Some(if succ.is_zero() { None } else { Some(succ) });
         }
+        mask &= mask - 1;
     }
     None
 }
@@ -491,12 +496,15 @@ pub(crate) fn hot_block_set_successor(hash: &BlockHash, successor: BlockHash) {
     let (shard, set_idx, _, tag) = hot_block_set(hash);
     let mut guard = HOT_BLOCKS[shard].lock();
     let set = &mut guard[set_idx];
-    for way in 0..HOT_BLOCK_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.hashes[way] == *hash {
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
             set.has_successor[way] = 1;
             set.successors[way] = successor;
             return;
         }
+        mask &= mask - 1;
     }
 }
 
@@ -507,12 +515,15 @@ pub(crate) fn hot_block_set_successor_batch(shard_idx: usize, items: &[(BlockHas
     for (hash, successor) in items {
         let (_, set_idx, _, tag) = hot_block_set(hash);
         let set = &mut guard[set_idx];
-        for way in 0..HOT_BLOCK_WAYS {
-            if set.gens[way] == gen && set.tags[way] == tag && set.hashes[way] == *hash {
+        let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+        while mask != 0 {
+            let way = mask.trailing_zeros() as usize;
+            if set.hashes[way] == *hash {
                 set.has_successor[way] = 1;
                 set.successors[way] = *successor;
                 break;
             }
+            mask &= mask - 1;
         }
     }
 }
@@ -527,15 +538,20 @@ fn hot_block_put_in_shard(
 ) {
     let (_, set_idx, victim_way, tag) = hot_block_set(hash);
     let set = &mut guard[set_idx];
-    let mut target_way = victim_way;
-    for way in 0..HOT_BLOCK_WAYS {
-        if set.gens[way] == gen && set.tags[way] == tag && set.hashes[way] == *hash {
+    let (mut hit_mask, free_mask) =
+        kernel_common::storage::match_8way_gen_tag_and_free(&set.gens, &set.tags, gen, tag);
+    let mut target_way = if free_mask != 0 {
+        free_mask.trailing_zeros() as usize
+    } else {
+        victim_way
+    };
+    while hit_mask != 0 {
+        let way = hit_mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
             target_way = way;
             break;
         }
-        if set.gens[way] != gen {
-            target_way = way;
-        }
+        hit_mask &= hit_mask - 1;
     }
     let (has_succ, succ_val) = match successor {
         Some(s) => (1u8, s),
@@ -573,10 +589,13 @@ fn hot_block_del(hash: &BlockHash) {
     let (shard, set_idx, _, tag) = hot_block_set(hash);
     let mut guard = HOT_BLOCKS[shard].lock();
     let set = &mut guard[set_idx];
-    for way in 0..HOT_BLOCK_WAYS {
-        if set.tags[way] == tag && set.hashes[way] == *hash {
+    let mut mask = kernel_common::storage::match_8way_tag(&set.tags, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
             set.gens[way] = 0;
         }
+        mask &= mask - 1;
     }
 }
 
@@ -658,6 +677,8 @@ impl BtreeBlockStore {
         }
         let bloom = get_block_bloom();
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
         let mut buffer = [0u8; 272];
         let mut i = 0;
         let n = items.len();
@@ -675,7 +696,7 @@ impl BtreeBlockStore {
                 if let Some(db) = lock.as_mut() {
                     has_db = true;
                     for (hash, block, successor) in shard_items.iter() {
-                        let key = self.make_key(hash);
+                        key[1..33].copy_from_slice(hash.as_bytes());
                         let total_len = block.serialize_compact(successor, &mut buffer);
                         if db.insert_compact_block(
                             key,

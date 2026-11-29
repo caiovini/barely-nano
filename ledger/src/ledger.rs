@@ -294,10 +294,10 @@ enum LedgerStripeJob {
     },
     FlushWrites {
         store: *const BtreeStore,
-        ext_succ_slice: *const [(BlockHash, BlockHash)],
-        pending_slice: *const [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
-        blocks_slice: *const [(BlockHash, SavedBlock, BlockHash)],
-        accounts_slice: *const [(Account, (AccountInfo, AccountInfo))],
+        ext_succ_slice: *mut [(BlockHash, BlockHash)],
+        pending_slice: *mut [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
+        blocks_slice: *mut [(BlockHash, SavedBlock, BlockHash)],
+        accounts_slice: *mut [(Account, (AccountInfo, AccountInfo))],
     },
     CementPrefetch {
         store: *const BtreeStore,
@@ -393,10 +393,10 @@ unsafe fn execute_stripe_job(job: &LedgerStripeJob) {
         } => {
             flush_shard_range(
                 &*store,
-                &*ext_succ_slice,
-                &*pending_slice,
-                &*blocks_slice,
-                &*accounts_slice,
+                &mut *ext_succ_slice,
+                &mut *pending_slice,
+                &mut *blocks_slice,
+                &mut *accounts_slice,
             );
         }
         LedgerStripeJob::CementPrefetch {
@@ -609,23 +609,63 @@ pub fn set_ledger_c_online(online: bool) {
 }
 
 #[inline]
+fn partition_3_stripes<T, F: Fn(&T) -> usize>(slice: &mut [T], shard_fn: F) -> (usize, usize) {
+    let mut low = 0usize;
+    let mut mid = 0usize;
+    let mut high = slice.len();
+    while mid < high {
+        let s = shard_fn(&slice[mid]);
+        if s < 21 {
+            slice.swap(low, mid);
+            low += 1;
+            mid += 1;
+        } else if s < 42 {
+            mid += 1;
+        } else {
+            high -= 1;
+            slice.swap(mid, high);
+        }
+    }
+    (low, mid)
+}
+
+#[inline]
+fn partition_2_stripes<T, F: Fn(&T) -> usize>(slice: &mut [T], shard_fn: F) -> usize {
+    let mut low = 0usize;
+    let mut high = slice.len();
+    while low < high {
+        if shard_fn(&slice[low]) < 32 {
+            low += 1;
+        } else {
+            high -= 1;
+            slice.swap(low, high);
+        }
+    }
+    low
+}
+
+#[inline]
 fn flush_shard_range(
     store: &BtreeStore,
-    ext_succ_slice: &[(BlockHash, BlockHash)],
-    pending_slice: &[(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
-    blocks_slice: &[(BlockHash, SavedBlock, BlockHash)],
-    accounts_slice: &[(Account, (AccountInfo, AccountInfo))],
+    ext_succ_slice: &mut [(BlockHash, BlockHash)],
+    pending_slice: &mut [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
+    blocks_slice: &mut [(BlockHash, SavedBlock, BlockHash)],
+    accounts_slice: &mut [(Account, (AccountInfo, AccountInfo))],
 ) {
     if !ext_succ_slice.is_empty() {
+        ext_succ_slice.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         store.successors.put_batch(ext_succ_slice);
     }
     if !pending_slice.is_empty() {
+        pending_slice.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         store.pending.flush_batch(pending_slice);
     }
     if !blocks_slice.is_empty() {
+        blocks_slice.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         store.block.put_batch_with_successors(blocks_slice);
     }
     if !accounts_slice.is_empty() {
+        accounts_slice.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         store.account.flush_batch(accounts_slice);
     }
 }
@@ -787,7 +827,7 @@ struct BatchScratchArena {
     deferred_accounts: FastBatchMap<Account, (AccountInfo, AccountInfo)>,
     deferred_pending: FastBatchMap<rsnano_core::PendingKey, DeferredPendingOp>,
     old_tips: FastBatchMap<Account, BlockHash>,
-    seen_accounts: FastBatchMap<Account, (Option<AccountInfo>, Option<Amount>)>,
+    seen_accounts: FastBatchMap<Account, (Option<AccountInfo>, Option<Amount>, BlockHash)>,
     seen_pending: FastBatchMap<rsnano_core::PendingKey, rsnano_core::PendingInfo>,
     produced_in_batch: FastBatchMap<BlockHash, Option<Amount>>,
     raw_hashes: Vec<(BlockHash, u8)>,
@@ -1416,20 +1456,14 @@ impl Ledger {
                 }
 
                 let prev = block.previous();
-                let in_batch_prev_bal = if !prev.is_zero() {
-                    produced_in_batch.get(&prev).copied()
-                } else {
-                    None
-                };
-
                 let acc_opt = block.account_field().filter(|a| !a.is_zero());
                 let mut prev_matches_hot_head = false;
                 let prev_bal_from_acc = if let Some(acc) = acc_opt {
-                    if let Some((hot_info, cached_bal)) = seen_accounts.get_mut(&acc) {
+                    if let Some((hot_info, cached_bal, latest_head)) = seen_accounts.get_mut(&acc) {
                         if !cfg!(test)
-                            && in_batch_prev_bal.is_none()
                             && !prev.is_zero()
-                            && hot_info.as_ref().is_some_and(|a| a.head == prev)
+                            && (*latest_head == prev
+                                || hot_info.as_ref().is_some_and(|a| a.head == prev))
                         {
                             prev_matches_hot_head = true;
                         }
@@ -1437,26 +1471,32 @@ impl Ledger {
                         if let Some(new_b) = block.balance_field() {
                             *cached_bal = Some(new_b);
                         }
+                        *latest_head = h;
                         prev_b
                     } else if cfg!(test) {
                         acct_queries.push(acc);
-                        seen_accounts.insert(acc, (None, block.balance_field()));
+                        seen_accounts.insert(acc, (None, block.balance_field(), h));
                         None
                     } else {
                         let hot_acc = self.store.account.get_hot(&acc);
                         if hot_acc.is_none() && !self.store.account.is_hot_or_absent(&acc) {
                             acct_queries.push(acc);
                         }
-                        if in_batch_prev_bal.is_none()
-                            && !prev.is_zero()
+                        if !prev.is_zero()
                             && hot_acc.as_ref().is_some_and(|a| a.head == prev)
                         {
                             prev_matches_hot_head = true;
                         }
                         let prev_b = hot_acc.as_ref().map(|a| a.balance);
-                        seen_accounts.insert(acc, (hot_acc, block.balance_field().or(prev_b)));
+                        seen_accounts.insert(acc, (hot_acc, block.balance_field().or(prev_b), h));
                         prev_b
                     }
+                } else {
+                    None
+                };
+
+                let in_batch_prev_bal = if !prev.is_zero() && !prev_matches_hot_head {
+                    produced_in_batch.get(&prev).copied()
                 } else {
                     None
                 };
@@ -1471,30 +1511,36 @@ impl Ledger {
                 }
 
                 let src = block.source_or_link();
-                let is_epoch_link = matches!(
-                    block,
-                    Block::State(s) if self.constants.epochs.is_epoch_link(&s.link())
-                );
-                if !src.is_zero() && !is_epoch_link && !produced_in_batch.contains_key(&src) {
-                    if cfg!(test) {
-                        raw_hashes.push((src, PREFETCH_NEED_EXISTS));
-                    }
-                    let prev_bal_opt = in_batch_prev_bal.flatten().or(prev_bal_from_acc);
+                if !src.is_zero() {
+                    let prev_bal_opt = if prev_matches_hot_head {
+                        prev_bal_from_acc
+                    } else {
+                        in_batch_prev_bal.flatten().or(prev_bal_from_acc)
+                    };
                     let known_send = match (block, prev_bal_opt) {
                         (Block::State(s), Some(prev_bal)) => s.balance() < prev_bal,
                         _ => false,
                     };
-                    if !known_send
-                        && (cfg!(test) || has_pruned || self.store.block.may_exist(&src))
-                    {
-                        if let Some(acc) = acc_opt {
-                            let pk = rsnano_core::PendingKey::new(acc, src);
+                    if !known_send {
+                        let is_epoch_link = matches!(
+                            block,
+                            Block::State(s) if self.constants.epochs.is_epoch_link(&s.link())
+                        );
+                        if !is_epoch_link && !produced_in_batch.contains_key(&src) {
                             if cfg!(test) {
-                                pend_queries.push(pk);
-                            } else if let Some(hot_pend) = self.store.pending.get_hot(&pk) {
-                                seen_pending.insert(pk, hot_pend);
-                            } else {
-                                pend_queries.push(pk);
+                                raw_hashes.push((src, PREFETCH_NEED_EXISTS));
+                            }
+                            if cfg!(test) || has_pruned || self.store.block.may_exist(&src) {
+                                if let Some(acc) = acc_opt {
+                                    let pk = rsnano_core::PendingKey::new(acc, src);
+                                    if cfg!(test) {
+                                        pend_queries.push(pk);
+                                    } else if let Some(hot_pend) = self.store.pending.get_hot(&pk) {
+                                        seen_pending.insert(pk, hot_pend);
+                                    } else {
+                                        pend_queries.push(pk);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1728,7 +1774,7 @@ impl Ledger {
                     if !cfg!(test) {
                         seen_accounts
                             .get(&acc)
-                            .map(|(hot_info, _)| hot_info.clone())
+                            .map(|(hot_info, _, _)| hot_info.clone())
                     } else {
                         None
                     }
@@ -1778,8 +1824,26 @@ impl Ledger {
                     .and_then(|acc| deferred_accounts.get(&acc).map(|(_, latest)| latest.clone()))
             };
             let source_hash = block.source_or_link();
+            let known_non_receive = !cfg!(test)
+                && known_account_head_matches_prev
+                && match block {
+                    Block::State(s) => {
+                        let old_bal = in_batch_account
+                            .as_ref()
+                            .map(|i| i.balance)
+                            .or_else(|| {
+                                disk_account
+                                    .as_ref()
+                                    .and_then(|opt| opt.as_ref())
+                                    .map(|i| i.balance)
+                            });
+                        matches!(old_bal, Some(b) if s.balance() < b)
+                    }
+                    _ => false,
+                };
+            let need_source_lookup = !source_hash.is_zero() && !known_non_receive;
             let in_batch_source_exists =
-                !source_hash.is_zero() && deferred_blocks.contains_key(&source_hash);
+                need_source_lookup && deferred_blocks.contains_key(&source_hash);
 
             // If this is an epoch open block (or test mode) that queries `receivable_exists`,
             // flush any deferred pending entries first so B-Tree scan sees them.
@@ -1800,8 +1864,8 @@ impl Ledger {
                 flushed_deferred_pending = true;
             }
 
-            let in_batch_pending = match (candidate_account, source_hash.is_zero()) {
-                (Some(acc), false) => deferred_pending
+            let in_batch_pending = match (candidate_account, need_source_lookup) {
+                (Some(acc), true) => deferred_pending
                     .get(&rsnano_core::PendingKey::new(acc, source_hash))
                     .map(|op| match op {
                         DeferredPendingOp::Insert(info) => Some(info.clone()),
@@ -1859,7 +1923,7 @@ impl Ledger {
                 };
                 let disk_pending = if !flushed_deferred_pending
                     && in_batch_pending.is_none()
-                    && !source_hash.is_zero()
+                    && need_source_lookup
                 {
                     direct_acc.and_then(|acc| {
                         let pk = rsnano_core::PendingKey::new(acc, source_hash);
@@ -1880,7 +1944,7 @@ impl Ledger {
                 } else {
                     None
                 };
-                let disk_source_exists = if !source_hash.is_zero() && !in_batch_source_exists {
+                let disk_source_exists = if need_source_lookup && !in_batch_source_exists {
                     if !cfg!(test) && !has_pruned && !self.store.block.may_exist(&source_hash) {
                         Some(false)
                     } else if hash_queries.is_empty() {
@@ -1994,46 +2058,49 @@ impl Ledger {
         // Shards 21..42 (Hart 5: Ledger-B), and Shards 42..64 (Hart 7: Ledger-C) in parallel.
         if !deferred_blocks.is_empty() {
             let tp3 = kernel_common::clint::mtime();
-            let sorted_blocks = deferred_blocks.entries_mut();
-            sorted_blocks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
             #[cfg(not(test))]
             for (account, (first_old_info, final_new_info)) in deferred_accounts.entries_mut() {
-                let disk_info = if !acct_queries.is_empty() {
+                let cached_ref = if !acct_queries.is_empty() {
                     acct_queries
                         .binary_search(account)
                         .ok()
-                        .and_then(|i| acct_results[i].clone())
+                        .and_then(|i| acct_results[i].as_ref())
                         .or_else(|| {
                             seen_accounts
                                 .get(account)
-                                .and_then(|(hot_info, _)| hot_info.clone())
+                                .and_then(|(hot_info, _, _)| hot_info.as_ref())
                         })
-                        .or_else(|| self.store.account.get_hot(account))
                 } else {
                     seen_accounts
                         .get(account)
-                        .and_then(|(hot_info, _)| hot_info.clone())
-                        .or_else(|| self.store.account.get_hot(account))
+                        .and_then(|(hot_info, _, _)| hot_info.as_ref())
                 };
-                let best_old = match disk_info.as_ref() {
-                    Some(d) if d.block_count > first_old_info.block_count => d.clone(),
-                    _ => first_old_info.clone(),
+                let fallback_hot;
+                let disk_ref = match cached_ref {
+                    Some(r) => Some(r),
+                    None => {
+                        fallback_hot = self.store.account.get_hot(account);
+                        fallback_hot.as_ref()
+                    }
                 };
-                if !best_old.head.is_zero()
-                    && best_old.block_count > final_new_info.block_count
-                    && (sorted_blocks
-                        .binary_search_by(|e| e.0.cmp(&best_old.head))
-                        .is_ok()
-                        || self.store.block.exists(&best_old.head))
+                let best_old_ref = match disk_ref {
+                    Some(d) if d.block_count > first_old_info.block_count => d,
+                    _ => &*first_old_info,
+                };
+                if !best_old_ref.head.is_zero()
+                    && best_old_ref.block_count > final_new_info.block_count
+                    && (deferred_blocks.contains_key(&best_old_ref.head)
+                        || self.store.block.exists(&best_old_ref.head))
                 {
+                    let best_old = best_old_ref.clone();
                     *first_old_info = best_old.clone();
                     *final_new_info = best_old;
                 }
             }
 
+            let sorted_blocks = deferred_blocks.entries_mut();
             let sorted_ext_succ = external_successors.entries_mut();
-            sorted_ext_succ.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
             for (k, op) in deferred_pending.entries() {
                 match op {
@@ -2046,21 +2113,8 @@ impl Ledger {
                     DeferredPendingOp::CancelledInBatch => {}
                 }
             }
-            sorted_pending.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
             let sorted_accounts = deferred_accounts.entries_mut();
-            sorted_accounts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-            let cut1 = sorted_blocks.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 21);
-            let cut2 = sorted_blocks.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 42);
-            let s_cut1 = sorted_ext_succ.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 21);
-            let s_cut2 = sorted_ext_succ.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 42);
-            let p_cut1 = sorted_pending
-                .partition_point(|e| (e.0.receiving_account.as_bytes()[0] >> 2) < 21);
-            let p_cut2 = sorted_pending
-                .partition_point(|e| (e.0.receiving_account.as_bytes()[0] >> 2) < 42);
-            let a_cut1 = sorted_accounts.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 21);
-            let a_cut2 = sorted_accounts.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 42);
 
             let stripe_guard = STRIPE_DISPATCH_LOCK.try_lock();
             let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
@@ -2069,27 +2123,40 @@ impl Ledger {
                 && !kernel_common::storage::wal::is_wal_bg_pending();
 
             if b_online && c_online {
+                let (cut1, cut2) =
+                    partition_3_stripes(sorted_blocks, |e| (e.0.as_bytes()[0] >> 2) as usize);
+                let (s_cut1, s_cut2) =
+                    partition_3_stripes(sorted_ext_succ, |e| (e.0.as_bytes()[0] >> 2) as usize);
+                let (p_cut1, p_cut2) = partition_3_stripes(sorted_pending, |e| {
+                    (e.0.receiving_account.as_bytes()[0] >> 2) as usize
+                });
+                let (a_cut1, a_cut2) =
+                    partition_3_stripes(sorted_accounts, |e| (e.0.as_bytes()[0] >> 2) as usize);
+
+                let (b0, b_rest) = sorted_blocks.split_at_mut(cut1);
+                let (b1, b2) = b_rest.split_at_mut(cut2 - cut1);
+                let (s0, s_rest) = sorted_ext_succ.split_at_mut(s_cut1);
+                let (s1, s2) = s_rest.split_at_mut(s_cut2 - s_cut1);
+                let (p0, p_rest) = sorted_pending.split_at_mut(p_cut1);
+                let (p1, p2) = p_rest.split_at_mut(p_cut2 - p_cut1);
+                let (a0, a_rest) = sorted_accounts.split_at_mut(a_cut1);
+                let (a1, a2) = a_rest.split_at_mut(a_cut2 - a_cut1);
+
                 let job_b = LedgerStripeJob::FlushWrites {
                     store: &self.store as *const BtreeStore,
-                    ext_succ_slice: &sorted_ext_succ[s_cut1..s_cut2]
-                        as *const [(BlockHash, BlockHash)],
-                    pending_slice: &sorted_pending[p_cut1..p_cut2]
-                        as *const [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
-                    blocks_slice: &sorted_blocks[cut1..cut2]
-                        as *const [(BlockHash, SavedBlock, BlockHash)],
-                    accounts_slice: &sorted_accounts[a_cut1..a_cut2]
-                        as *const [(Account, (AccountInfo, AccountInfo))],
+                    ext_succ_slice: s1 as *mut [(BlockHash, BlockHash)],
+                    pending_slice: p1
+                        as *mut [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
+                    blocks_slice: b1 as *mut [(BlockHash, SavedBlock, BlockHash)],
+                    accounts_slice: a1 as *mut [(Account, (AccountInfo, AccountInfo))],
                 };
                 let job_c = LedgerStripeJob::FlushWrites {
                     store: &self.store as *const BtreeStore,
-                    ext_succ_slice: &sorted_ext_succ[s_cut2..]
-                        as *const [(BlockHash, BlockHash)],
-                    pending_slice: &sorted_pending[p_cut2..]
-                        as *const [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
-                    blocks_slice: &sorted_blocks[cut2..]
-                        as *const [(BlockHash, SavedBlock, BlockHash)],
-                    accounts_slice: &sorted_accounts[a_cut2..]
-                        as *const [(Account, (AccountInfo, AccountInfo))],
+                    ext_succ_slice: s2 as *mut [(BlockHash, BlockHash)],
+                    pending_slice: p2
+                        as *mut [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
+                    blocks_slice: b2 as *mut [(BlockHash, SavedBlock, BlockHash)],
+                    accounts_slice: a2 as *mut [(Account, (AccountInfo, AccountInfo))],
                 };
                 let job_b_addr = &job_b as *const LedgerStripeJob as usize;
                 let job_c_addr = &job_c as *const LedgerStripeJob as usize;
@@ -2098,40 +2165,22 @@ impl Ledger {
                 LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
                 LEDGER_C_JOB_PTR.store(job_c_addr, Ordering::Release);
 
-                // Hart 6 (Ledger-A) executes Stripe 0 (Shards 0..21) while Hart 5 (Ledger-B)
-                // executes Stripe 1 (Shards 21..42) and Hart 7 (Ledger-C) executes Stripe 2 (Shards 42..64).
-                flush_shard_range(
-                    &self.store,
-                    &sorted_ext_succ[..s_cut1],
-                    &sorted_pending[..p_cut1],
-                    &sorted_blocks[..cut1],
-                    &sorted_accounts[..a_cut1],
-                );
+                // Hart 6 (Ledger-A) sorts and flushes Stripe 0 (Shards 0..21) while Hart 5 (Ledger-B)
+                // sorts and flushes Stripe 1 (Shards 21..42) and Hart 7 (Ledger-C) sorts and flushes Stripe 2 (Shards 42..64).
+                flush_shard_range(&self.store, s0, p0, b0, a0);
 
                 let stole_b = LEDGER_B_JOB_PTR
                     .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok();
                 if stole_b {
-                    flush_shard_range(
-                        &self.store,
-                        &sorted_ext_succ[s_cut1..s_cut2],
-                        &sorted_pending[p_cut1..p_cut2],
-                        &sorted_blocks[cut1..cut2],
-                        &sorted_accounts[a_cut1..a_cut2],
-                    );
+                    flush_shard_range(&self.store, s1, p1, b1, a1);
                 }
 
                 let stole_c = LEDGER_C_JOB_PTR
                     .compare_exchange(job_c_addr, 0, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok();
                 if stole_c {
-                    flush_shard_range(
-                        &self.store,
-                        &sorted_ext_succ[s_cut2..],
-                        &sorted_pending[p_cut2..],
-                        &sorted_blocks[cut2..],
-                        &sorted_accounts[a_cut2..],
-                    );
+                    flush_shard_range(&self.store, s2, p2, b2, a2);
                 }
 
                 if !stole_b {
@@ -2145,45 +2194,40 @@ impl Ledger {
                     }
                 }
             } else if b_online {
-                let mid = sorted_blocks.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 32);
-                let s_mid = sorted_ext_succ.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 32);
-                let p_mid = sorted_pending
-                    .partition_point(|e| (e.0.receiving_account.as_bytes()[0] >> 2) < 32);
-                let a_mid = sorted_accounts.partition_point(|e| (e.0.as_bytes()[0] >> 2) < 32);
+                let mid =
+                    partition_2_stripes(sorted_blocks, |e| (e.0.as_bytes()[0] >> 2) as usize);
+                let s_mid =
+                    partition_2_stripes(sorted_ext_succ, |e| (e.0.as_bytes()[0] >> 2) as usize);
+                let p_mid = partition_2_stripes(sorted_pending, |e| {
+                    (e.0.receiving_account.as_bytes()[0] >> 2) as usize
+                });
+                let a_mid =
+                    partition_2_stripes(sorted_accounts, |e| (e.0.as_bytes()[0] >> 2) as usize);
+
+                let (b0, b1) = sorted_blocks.split_at_mut(mid);
+                let (s0, s1) = sorted_ext_succ.split_at_mut(s_mid);
+                let (p0, p1) = sorted_pending.split_at_mut(p_mid);
+                let (a0, a1) = sorted_accounts.split_at_mut(a_mid);
+
                 let job_b = LedgerStripeJob::FlushWrites {
                     store: &self.store as *const BtreeStore,
-                    ext_succ_slice: &sorted_ext_succ[s_mid..]
-                        as *const [(BlockHash, BlockHash)],
-                    pending_slice: &sorted_pending[p_mid..]
-                        as *const [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
-                    blocks_slice: &sorted_blocks[mid..]
-                        as *const [(BlockHash, SavedBlock, BlockHash)],
-                    accounts_slice: &sorted_accounts[a_mid..]
-                        as *const [(Account, (AccountInfo, AccountInfo))],
+                    ext_succ_slice: s1 as *mut [(BlockHash, BlockHash)],
+                    pending_slice: p1
+                        as *mut [(rsnano_core::PendingKey, Option<rsnano_core::PendingInfo>)],
+                    blocks_slice: b1 as *mut [(BlockHash, SavedBlock, BlockHash)],
+                    accounts_slice: a1 as *mut [(Account, (AccountInfo, AccountInfo))],
                 };
                 let job_b_addr = &job_b as *const LedgerStripeJob as usize;
                 LEDGER_B_JOB_DONE.store(false, Ordering::Release);
                 LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
 
-                flush_shard_range(
-                    &self.store,
-                    &sorted_ext_succ[..s_mid],
-                    &sorted_pending[..p_mid],
-                    &sorted_blocks[..mid],
-                    &sorted_accounts[..a_mid],
-                );
+                flush_shard_range(&self.store, s0, p0, b0, a0);
 
                 if LEDGER_B_JOB_PTR
                     .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    flush_shard_range(
-                        &self.store,
-                        &sorted_ext_succ[s_mid..],
-                        &sorted_pending[p_mid..],
-                        &sorted_blocks[mid..],
-                        &sorted_accounts[a_mid..],
-                    );
+                    flush_shard_range(&self.store, s1, p1, b1, a1);
                 } else {
                     while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
                         core::hint::spin_loop();

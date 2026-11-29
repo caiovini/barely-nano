@@ -39,6 +39,8 @@ impl BtreeSuccessorStore {
         if items.is_empty() {
             return;
         }
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
         let mut i = 0;
         let n = items.len();
         while i < n {
@@ -54,7 +56,7 @@ impl BtreeSuccessorStore {
                 if let Some(db) = lock.as_mut() {
                     has_db = true;
                     for (hash, successor) in shard_items {
-                        let key = self.make_key(hash);
+                        key[1..33].copy_from_slice(hash.as_bytes());
                         let _ = db.update_compact_successor_32(&key, successor.as_bytes());
                     }
                 }
