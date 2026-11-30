@@ -19,11 +19,21 @@ use super::{BlockContext, BlockSource, LedgerEvent, UncheckedMap};
 use crate::block_processing::ProcessedResult;
 
 /// Profiling counters (CLINT ticks) for process_blocks stages:
-/// [0]=signature wait, [1]=ledger process, [2]=post-processing/unchecked, [3]=batches, [4]=blocks, [5]=blocks needing verification
-pub static PROF: [AtomicU64; 8] = [
+/// [0]=pre-scan + signature wait (legacy aggregate, kept for dashboard compatibility),
+/// [1]=ledger process, [2]=post-processing/unchecked, [3]=batches, [4]=blocks,
+/// [5]=blocks needing verification, [6]=send, [7]=loop,
+/// [8]=batch pre-scan only (gap hints, prefetch, signature dispatch),
+/// [9]=lazy signature wait only (Hart 6 blocked on `sig_state`, incl. self-help),
+/// [10]=ticks Hart 6 spent verifying itself (`help_verify_sync`) inside [9],
+/// [11]=number of blocks for which Hart 6 had to wait on a signature,
+/// [12]=post: result assembly (`ProcessedResult` / `result_meta` build, epoch-open fixups),
+/// [13]=post tail: waiter/callback results + dropping the batch's `BlockContext`s
+///      (not covered by [2]; previously unaccounted Hart 6 time).
+pub static PROF: [AtomicU64; 14] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
 ];
 
 const FAST_HASH_SLOTS: usize = 4096;
@@ -299,6 +309,8 @@ impl BlockBatchProcessor {
         PROF[5].fetch_add(verification_count as u64, Relaxed);
         let t1 = kernel_common::clint::mtime();
         let mut sig_wait_ticks = 0u64;
+        let mut sig_help_ticks = 0u64;
+        let mut sig_wait_blocks = 0u64;
         let need_lazy_wait = !cfg!(test) && (!verification_tasks.is_empty() || any_in_progress);
 
         let mut result = self.ledger.process_batch_with_lazy_verifications(
@@ -324,15 +336,19 @@ impl BlockBatchProcessor {
                         != crate::block_processing::SIG_STATE_DONE
                         && !ctx.block.is_signature_verified()
                     {
-                        if self.signature_checker.sync_len() > 16
-                            && self.signature_checker.help_verify_sync() > 0
-                        {
-                            continue;
+                        if self.signature_checker.sync_len() > 16 {
+                            let th0 = kernel_common::clint::mtime();
+                            let helped = self.signature_checker.help_verify_sync();
+                            if helped > 0 {
+                                sig_help_ticks += kernel_common::clint::mtime() - th0;
+                                continue;
+                            }
                         }
                         core::hint::spin_loop();
                     }
                     waited = kernel_common::clint::mtime() - ts0;
                     sig_wait_ticks += waited;
+                    sig_wait_blocks += 1;
                 }
                 (ctx.block.is_signature_verified(), waited)
             },
@@ -340,6 +356,10 @@ impl BlockBatchProcessor {
         let t2 = kernel_common::clint::mtime();
         PROF[0].fetch_add((t1 - t0) + sig_wait_ticks, Relaxed);
         PROF[1].fetch_add((t2 - t1).saturating_sub(sig_wait_ticks), Relaxed);
+        PROF[8].fetch_add(t1 - t0, Relaxed);
+        PROF[9].fetch_add(sig_wait_ticks, Relaxed);
+        PROF[10].fetch_add(sig_help_ticks, Relaxed);
+        PROF[11].fetch_add(sig_wait_blocks, Relaxed);
 
         assert_eq!(result.processed.len(), batch.len());
         let mut has_gap_previous = false;
@@ -429,6 +449,7 @@ impl BlockBatchProcessor {
         }
 
         let t_send = kernel_common::clint::mtime();
+        PROF[12].fetch_add(t_send - t2, Relaxed);
         if !processed_result.is_empty() {
             // Use try_send to avoid deadlocking Hart 2 if the event consumer is busy.
             // Diagnostic events should never stall the block processor.
@@ -668,6 +689,7 @@ impl BlockBatchProcessor {
 
         PROF[2].fetch_add(kernel_common::clint::mtime() - t2, Relaxed);
         PROF[7].fetch_add(kernel_common::clint::mtime() - t_loop, Relaxed);
+        let t_tail = kernel_common::clint::mtime();
         // Set results for futures when not holding the lock
         for idx in 0..result_meta.len() {
             let res = result_meta[idx].0;
@@ -710,6 +732,10 @@ impl BlockBatchProcessor {
             }
             result_meta[idx].3.set_result(res);
         }
+        // Explicit drops so the `BlockContext` deallocation cost is measured in PROF[13].
+        drop(result_meta);
+        drop(verification_tasks);
+        PROF[13].fetch_add(kernel_common::clint::mtime() - t_tail, Relaxed);
     }
 
     fn roll_back_competitor_blocks(&self, batch: &VecDeque<Arc<BlockContext>>) {

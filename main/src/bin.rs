@@ -1348,8 +1348,11 @@ fn run_a100_crypto_worker_loop(
 
         // 1. Highest priority: synchronous BlockBatchProcessor 16-way Ed25519 tasks
         while node_arc.signature_checker.has_sync_tasks() {
+            let t_sig = kernel_common::clint::mtime();
             let n = node_arc.signature_checker.help_verify();
             if n > 0 {
+                CRYPTO_SIG_TICKS[hart_id].fetch_add(kernel_common::clint::mtime() - t_sig, Ordering::Relaxed);
+                CRYPTO_SIG_N[hart_id].fetch_add(n as u64, Ordering::Relaxed);
                 worked = true;
                 verified_count = verified_count.wrapping_add(n);
             } else {
@@ -1360,8 +1363,10 @@ fn run_a100_crypto_worker_loop(
         // 2. Consensus ConfirmAck 16-way vote hashing & Ed25519 pre-verification for Hart 0
         if node_arc.vote_processor.has_unverified_work() {
             for _ in 0..4 {
+                let t_vote = kernel_common::clint::mtime();
                 let n = node_arc.vote_processor.help_verify();
                 if n > 0 {
+                    CRYPTO_VOTE_TICKS[hart_id].fetch_add(kernel_common::clint::mtime() - t_vote, Ordering::Relaxed);
                     worked = true;
                     vote_verified_count = vote_verified_count.wrapping_add(n);
                 } else {
@@ -1391,8 +1396,11 @@ fn run_a100_crypto_worker_loop(
         // 4. Background block signature pre-verification
         if !node_arc.signature_checker.is_empty_relaxed() {
             for _ in 0..8 {
+                let t_sig = kernel_common::clint::mtime();
                 let n = node_arc.signature_checker.help_verify();
                 if n > 0 {
+                    CRYPTO_SIG_TICKS[hart_id].fetch_add(kernel_common::clint::mtime() - t_sig, Ordering::Relaxed);
+                    CRYPTO_SIG_N[hart_id].fetch_add(n as u64, Ordering::Relaxed);
                     worked = true;
                     verified_count = verified_count.wrapping_add(n);
                 } else {
@@ -1403,7 +1411,9 @@ fn run_a100_crypto_worker_loop(
 
         // 5. Assist Hart 2 with 10GbE inbound MessageProcessor batches (16-way PoW entry check)
         if !node_arc.inbound_message_queue.is_empty_relaxed() {
+            let t_msg = kernel_common::clint::mtime();
             if rsnano_node::transport::MessageProcessor::run_batch(&node_arc.message_processor) {
+                CRYPTO_MSG_TICKS[hart_id].fetch_add(kernel_common::clint::mtime() - t_msg, Ordering::Relaxed);
                 worked = true;
             }
         }
@@ -1811,6 +1821,10 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
     let miss_n_hart = hart_arr(&kernel_common::storage::bpm::MISS_N_HART, false);
     let miss_ms_hart = hart_arr(&kernel_common::storage::bpm::MISS_TICKS_HART, true);
     let shard_hold_ms_hart = hart_arr(&kernel_common::storage::LOCK_HOLD, true);
+    let crypto_sig_ms_hart = hart_arr(&CRYPTO_SIG_TICKS, true);
+    let crypto_sig_n_hart = hart_arr(&CRYPTO_SIG_N, false);
+    let crypto_vote_ms_hart = hart_arr(&CRYPTO_VOTE_TICKS, true);
+    let crypto_msg_ms_hart = hart_arr(&CRYPTO_MSG_TICKS, true);
     let recount_json = match rsnano_ledger::LEDGER_RECOUNT.try_lock() {
         Some(rc) => {
             let end = if rc.done { rc.end_tick } else { kernel_common::clint::mtime() };
@@ -1900,7 +1914,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
 
     let net_cfg = kernel_common::net::get_net_config();
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"prof_prescan_ms\":{},\"prof_sigwait_ms\":{},\"prof_sighelp_ms\":{},\"prof_sigwait_blocks\":{},\"prof_post_build_ms\":{},\"prof_post_send_ms\":{},\"prof_post_unchecked_ms\":{},\"prof_post_tail_ms\":{},\"crypto_sig_ms_hart\":{},\"crypto_sig_n_hart\":{},\"crypto_vote_ms_hart\":{},\"crypto_msg_ms_hart\":{},\"recount\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
@@ -1960,6 +1974,18 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         miss_n_hart,
         miss_ms_hart,
         shard_hold_ms_hart,
+        bp_ms(8),
+        bp_ms(9),
+        bp_ms(10),
+        bp_n(11),
+        bp_ms(12),
+        bp_ms(6),
+        bp_ms(7),
+        bp_ms(13),
+        crypto_sig_ms_hart,
+        crypto_sig_n_hart,
+        crypto_vote_ms_hart,
+        crypto_msg_ms_hart,
         recount_json,
     );
 
@@ -2684,8 +2710,9 @@ fn log_block_prof_debug() {
     let bp_ms = |i: usize| (bp[i].load(Ordering::Relaxed) * 1000 / CLINT_FREQ) as usize;
     let bp_n = |i: usize| bp[i].load(Ordering::Relaxed) as usize;
     tracing::debug!(
-        "[prof] sig_ms={} ledger_ms={} post_ms={} batches={} blocks={} verified={} send_ms={} loop_ms={}",
-        bp_ms(0), bp_ms(1), bp_ms(2), bp_n(3), bp_n(4), bp_n(5), bp_ms(6), bp_ms(7)
+        "[prof] sig_ms={} ledger_ms={} post_ms={} batches={} blocks={} verified={} send_ms={} loop_ms={} prescan_ms={} sigwait_ms={} sighelp_ms={} sigwait_blocks={} post_build_ms={} post_tail_ms={}",
+        bp_ms(0), bp_ms(1), bp_ms(2), bp_n(3), bp_n(4), bp_n(5), bp_ms(6), bp_ms(7),
+        bp_ms(8), bp_ms(9), bp_ms(10), bp_n(11), bp_ms(12), bp_ms(13)
     );
 
     let sp = &kernel_common::storage::bpm::STORAGE_PROF;
@@ -3270,6 +3297,14 @@ fn run_deterministic_block_test(
 
 /// Hart 1 loop section time in CLINT ticks: [net poll + rpc, message processor, sig checker, executor].
 static HART1_PROF: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Per-hart A100 crypto worker busy time (CLINT ticks), indexed by hart id (only 8..=14 used):
+/// block signature verification (sync + background), vote verification, and inbound
+/// message-processing assist. Used to tell whether Ed25519 capacity limits end-to-end BPS.
+static CRYPTO_SIG_TICKS: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+static CRYPTO_SIG_N: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+static CRYPTO_VOTE_TICKS: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+static CRYPTO_MSG_TICKS: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
 
 fn run_maintenance_and_network_loop(
     node_arc: Arc<Node>,

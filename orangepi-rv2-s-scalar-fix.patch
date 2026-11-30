@@ -1,0 +1,163 @@
+diff --git a/nullables/sha/src/ed25519.rs b/nullables/sha/src/ed25519.rs
+index b2dc0b5..327feea 100644
+--- a/nullables/sha/src/ed25519.rs
++++ b/nullables/sha/src/ed25519.rs
+@@ -1409,6 +1409,20 @@ pub const L: [u64; 4] = [
+     0x1000000000000000,
+ ];
+ 
++/// Returns `true` if the signature scalar `S` (little-endian) passes the reference format check
++/// used by RSNano: `ed25519-dalek-blake2b` 1.0.2 with feature `legacy_compatibility`
++/// (`check_scalar`), which matches ed25519-donna used by the C++ node:
++/// - `S` with any of the top 3 bits set (`S >= 2^253`) is rejected;
++/// - any other `S` is used as-is (unreduced; `[S]B == [S mod L]B`), so `S in [L, 2^253)` is accepted.
++///   See `rsnano_core::private_key::tests::regression_validate_weird_signature`.
++///
++/// `S >= 2^253` must be rejected, never reduced: reducing would accept malleated signatures
++/// (`S + k*L`) that RSNano and the C++ node reject (consensus divergence).
++#[inline]
++pub fn s_scalar_accepted(s: &[u8; 32]) -> bool {
++    s[31] & 0xE0 == 0
++}
++
+ impl Scalar {
+     pub fn from_bytes_wide(bytes: &[u8; 64]) -> Self {
+         let red = sc_reduce(bytes);
+@@ -1659,6 +1673,12 @@ pub fn sign_scalar(scalar_bytes: &[u8; 32], message: &[u8]) -> [u8; 64] {
+ }
+ 
+ pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
++    let mut s_le = [0u8; 32];
++    s_le.copy_from_slice(&signature[32..]);
++    if !s_scalar_accepted(&s_le) {
++        return false;
++    }
++
+     let comb = Point::get_or_create_comb(public_key);
+     let neg_table = if comb.is_none() {
+         match Point::get_or_create_neg_table(public_key) {
+@@ -1676,11 +1696,6 @@ pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bo
+     let k_hash = hasher.finalize();
+     let k_bytes = sc_reduce(&k_hash);
+ 
+-    let mut s_le = [0u8; 32];
+-    s_le.copy_from_slice(&signature[32..]);
+-    if (s_le[31] & 0xE0) != 0 {
+-        s_le = Scalar::from_bytes_wide_32(&s_le).to_bytes();
+-    }
+ 
+     let sb_minus_ka = if let Some(c) = comb {
+         Point::double_scalar_mul_comb(&s_le, c, &k_bytes)
+@@ -1743,13 +1758,17 @@ pub fn verify_batch_4(
+         let k_hashes = blake2b::hash64_batch_4(payload_refs);
+ 
+         let mut sb_minus_ka = [ProjectivePoint::IDENTITY; 4];
++        let mut s_ok = [true; 4];
+         for i in 0..4 {
+             let k_bytes = sc_reduce(&k_hashes[i]);
+ 
+             let mut s_le = [0u8; 32];
+             s_le.copy_from_slice(&signatures[i][32..]);
+-            if (s_le[31] & 0xE0) != 0 {
+-                s_le = Scalar::from_bytes_wide_32(&s_le).to_bytes();
++            if !s_scalar_accepted(&s_le) {
++                // Rejected lane: result is forced to `false` below; use a zero scalar so the
++                // shared batch arithmetic stays well-defined.
++                s_ok[i] = false;
++                s_le = [0u8; 32];
+             }
+ 
+             sb_minus_ka[i] = if let Some(c) = combs[i] {
+@@ -1771,7 +1790,8 @@ pub fn verify_batch_4(
+         ]);
+ 
+         for i in 0..4 {
+-            results[i] = sb_minus_ka[i].to_bytes_with_z_inv(&z_invs[i]) == signatures[i][..32];
++            results[i] = s_ok[i]
++                && sb_minus_ka[i].to_bytes_with_z_inv(&z_invs[i]) == signatures[i][..32];
+         }
+     } else {
+         // Safe sequential fallback
+@@ -1789,6 +1809,82 @@ mod tests {
+     use super::*;
+     use core::{assert, assert_eq};
+ 
++    /// Returns `sig` with `S` replaced by `S + k*L` (no reduction).
++    fn malleate_s(sig: &[u8; 64], k: u64) -> [u8; 64] {
++        let mut out = *sig;
++        for _ in 0..k {
++            let mut carry = 0u128;
++            for limb in 0..4 {
++                let mut w = [0u8; 8];
++                w.copy_from_slice(&out[32 + limb * 8..32 + limb * 8 + 8]);
++                let sum = u64::from_le_bytes(w) as u128 + L[limb] as u128 + carry;
++                out[32 + limb * 8..32 + limb * 8 + 8].copy_from_slice(&(sum as u64).to_le_bytes());
++                carry = sum >> 64;
++            }
++            assert_eq!(carry, 0);
++        }
++        out
++    }
++
++    fn hex32(s: &str) -> [u8; 32] {
++        core::array::from_fn(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
++    }
++
++    fn hex64(s: &str) -> [u8; 64] {
++        core::array::from_fn(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
++    }
++
++    #[test]
++    fn test_s_scalar_accepted_boundaries() {
++        let mut l_bytes = [0u8; 32];
++        for limb in 0..4 {
++            l_bytes[limb * 8..limb * 8 + 8].copy_from_slice(&L[limb].to_le_bytes());
++        }
++        assert!(s_scalar_accepted(&l_bytes));
++        let mut max_ok = [0xFFu8; 32];
++        max_ok[31] = 0x1F;
++        assert!(s_scalar_accepted(&max_ok), "S = 2^253 - 1 must be accepted");
++        let mut top = [0u8; 32];
++        top[31] = 0x20;
++        assert!(!s_scalar_accepted(&top), "S = 2^253 must be rejected");
++        top[31] = 0x80;
++        assert!(!s_scalar_accepted(&top), "top bit set must be rejected");
++    }
++
++    /// RSNano regression signature (`S >= L`, top 3 bits clear) that requires
++    /// `legacy_compatibility` semantics: must be accepted by every verify path.
++    #[test]
++    fn test_weird_signature_all_paths() {
++        let pk = hex32("49FEC0594D6E7F7040312E400F5F5285CB51FAF5DD8EB10CADBB02915058CCF7");
++        let msg = hex32("E03D646E37DAE61E4D21281054418EF733CCFB9943B424B36B203ED063340A88");
++        let sig = hex64("3C14AF3E82BFC7DFD04EDF1639CDBF3580C02450CED478F269A4169A941617097D73A77721B62847558659371DBC3F6830724A7A55117750E5743562D1CF671E");
++        assert!(verify(&pk, &msg, &sig));
++        assert_eq!(verify_batch_4([&pk; 4], [&msg[..]; 4], [&sig; 4]), [true; 4]);
++    }
++
++    #[test]
++    fn test_reject_malleated_s() {
++        let priv_key = hex32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
++        let pub_key = derive_public_key(&priv_key);
++        let msg = b"hello riscv";
++        let sig = sign(&priv_key, msg);
++        assert!(verify(&pub_key, msg, &sig));
++
++        // S + L (< 2^253 for this signature) is accepted by RSNano's legacy check as well.
++        let plus_l = malleate_s(&sig, 1);
++        assert_eq!(plus_l[63] & 0xE0, 0);
++        assert!(verify(&pub_key, msg, &plus_l), "unreduced S < 2^253 must be accepted");
++
++        // S + k*L for k >= 2 is always >= 2^253 and must be rejected (previously reduced).
++        for k in [2u64, 8, 14] {
++            let bad = malleate_s(&sig, k);
++            assert_ne!(bad[63] & 0xE0, 0);
++            assert!(!verify(&pub_key, msg, &bad), "S + {}*L must be rejected", k);
++            let r4 = verify_batch_4([&pub_key; 4], [&msg[..]; 4], [&sig, &bad, &sig, &bad]);
++            assert_eq!(r4, [true, false, true, false]);
++        }
++    }
++
+     #[test]
+     fn test_field_invert() {
+         let one = FieldElement::ONE;
