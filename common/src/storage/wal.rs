@@ -32,6 +32,7 @@ static WAL_B_JOB_PTR: AtomicUsize = AtomicUsize::new(0);
 static WAL_B_JOB_DONE: AtomicBool = AtomicBool::new(false);
 static WAL_BG_ONLINE: AtomicBool = AtomicBool::new(false);
 static WAL_BG_PENDING: AtomicBool = AtomicBool::new(false);
+static WAL_MORE_DIRTY: AtomicBool = AtomicBool::new(false);
 
 enum WalBJob {
     Snapshot {
@@ -61,6 +62,13 @@ pub fn set_wal_bg_online(online: bool) {
 #[inline]
 pub fn is_wal_bg_pending() -> bool {
     WAL_BG_PENDING.load(Ordering::Acquire)
+}
+
+/// Returns `true` if the last non-blocking checkpoint reached `MAX_CHECKPOINT_PAGES` and left
+/// cleanable dirty pages in upper shards to drain once the block-processor burst subsides.
+#[inline]
+pub fn has_more_dirty() -> bool {
+    WAL_MORE_DIRTY.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -587,6 +595,7 @@ pub fn checkpoint_nonblocking() -> bool {
         hook();
     }
     super::bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+    WAL_MORE_DIRTY.store(false, Ordering::Relaxed);
 
     let mut entries_a = core::mem::take(&mut st.entries_a);
     let mut data_a = core::mem::take(&mut st.data_a);
@@ -603,9 +612,7 @@ pub fn checkpoint_nonblocking() -> bool {
         &mut data_b,
         &mut scratch_b,
     );
-    if more_dirty {
-        super::bpm::NEED_CHECKPOINT.store(true, Ordering::Relaxed);
-    }
+    WAL_MORE_DIRTY.store(more_dirty, Ordering::Relaxed);
 
     let has_dirty = !entries_a.is_empty() || !entries_b.is_empty();
     st.entries_a = entries_a;
@@ -714,6 +721,7 @@ pub fn checkpoint() -> Result<usize, StorageError> {
         hook();
     }
     super::bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+    WAL_MORE_DIRTY.store(false, Ordering::Relaxed);
 
     loop {
         let more_dirty = snapshot_dirty_shards(

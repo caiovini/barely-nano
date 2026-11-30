@@ -155,6 +155,28 @@ fn hot_pending_del(key: &PendingKey) {
 
 pub struct BtreePendingStore {}
 
+/// Compact 16-byte handle for partitioning and sorting deferred pending mutations without
+/// cloning or swapping 120-byte `(PendingKey, Option<PendingInfo>)` tuples.
+#[derive(Clone, Copy)]
+pub struct PendingSortEntry {
+    pub key_hi: u64,
+    pub idx: u32,
+}
+
+impl PendingSortEntry {
+    #[inline]
+    pub fn new(key: &PendingKey, idx: u32) -> Self {
+        let b = key.receiving_account.as_bytes();
+        let key_hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        Self { key_hi, idx }
+    }
+
+    #[inline]
+    pub fn shard(self) -> usize {
+        (self.key_hi >> 58) as usize
+    }
+}
+
 impl BtreePendingStore {
     pub const TABLE_ID: u8 = 7;
 
@@ -291,6 +313,82 @@ impl BtreePendingStore {
             if has_db && !cfg!(test) {
                 let mut hot_guard = HOT_PENDING[shard_idx].lock();
                 for (key, op) in shard_items {
+                    match op {
+                        Some(info) => hot_pending_put_in_shard(&mut hot_guard, gen, key, info),
+                        None => hot_pending_del_in_shard(&mut hot_guard, key),
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+
+    /// Applies key-sorted `PendingSortEntry` handles directly from a read-only batch arena slice
+    /// without cloning `PendingKey` or `PendingInfo`.
+    pub fn flush_batch_indexed<'a, F>(&self, sorted_indices: &[PendingSortEntry], get_item: F)
+    where
+        F: Fn(usize) -> (&'a PendingKey, Option<&'a PendingInfo>),
+    {
+        if sorted_indices.is_empty() {
+            return;
+        }
+        let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key_bytes = [0u8; KEY_SIZE];
+        key_bytes[0] = Self::TABLE_ID;
+        let mut val_bytes = [0u8; 64];
+        let mut i = 0;
+        let n = sorted_indices.len();
+        while i < n {
+            let shard_idx = sorted_indices[i].shard();
+            let mut j = i + 1;
+            while j < n && sorted_indices[j].shard() == shard_idx {
+                j += 1;
+            }
+            let shard_indices = &sorted_indices[i..j];
+            let mut has_db = false;
+            {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(btree) = lock.as_mut() {
+                    has_db = true;
+                    let sn = shard_indices.len();
+                    for (k, entry) in shard_indices.iter().enumerate() {
+                        if !cfg!(test) && k + 4 < sn {
+                            let (ahead_k, _) = get_item(shard_indices[k + 4].idx as usize);
+                            kernel_common::storage::prefetch_read(
+                                ahead_k as *const PendingKey as *const u8,
+                            );
+                        }
+                        let (key, op) = get_item(entry.idx as usize);
+                        key_bytes[1..33].copy_from_slice(key.receiving_account.as_bytes());
+                        key_bytes[33..65].copy_from_slice(key.send_block_hash.as_bytes());
+                        match op {
+                            Some(info) => {
+                                let mut adapter = MutStreamAdapter::new(&mut val_bytes);
+                                info.serialize(&mut adapter);
+                                let len = adapter.bytes_written();
+                                btree.insert(key_bytes, &val_bytes[0..len]);
+                            }
+                            None => {
+                                btree.delete(key_bytes);
+                            }
+                        }
+                    }
+                }
+            }
+            if has_db && !cfg!(test) {
+                let mut hot_guard = HOT_PENDING[shard_idx].lock();
+                let sn = shard_indices.len();
+                for (k, entry) in shard_indices.iter().enumerate() {
+                    if k + 3 < sn {
+                        let (ahead_k, _) = get_item(shard_indices[k + 3].idx as usize);
+                        let (_, ahead_set, _, _) = hot_pending_set(ahead_k);
+                        // SAFETY: `ahead_set < HOT_PENDING_SETS` within `hot_guard`.
+                        let set_ptr = unsafe {
+                            (hot_guard.as_ptr()).add(ahead_set) as *const u8
+                        };
+                        kernel_common::storage::prefetch_read(set_ptr);
+                    }
+                    let (key, op) = get_item(entry.idx as usize);
                     match op {
                         Some(info) => hot_pending_put_in_shard(&mut hot_guard, gen, key, info),
                         None => hot_pending_del_in_shard(&mut hot_guard, key),

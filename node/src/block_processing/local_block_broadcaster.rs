@@ -316,7 +316,7 @@ impl LocalBlockBroadcaster {
             if result.status.is_ok() && result.source == BlockSource::Local {
                 let mut guard = self.mutex.lock();
                 guard.local_blocks.push_back(LocalEntry {
-                    block: Arc::new(result.block.clone()),
+                    block: Arc::new(result.block().clone()),
                     last_broadcast: None,
                     next_broadcast: self.clock.now(),
                     rebroadcasts: 0,

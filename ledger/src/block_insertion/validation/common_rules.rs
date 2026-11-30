@@ -87,13 +87,27 @@ impl<'a> BlockValidator<'a> {
         if self.is_genesis {
             return Ok(());
         }
-        let details = self.block_details();
-        if !cfg!(test)
-            && self.block.is_pow_base_verified()
-            && !matches!(details.epoch, rsnano_core::Epoch::Invalid)
-        {
-            return Ok(());
+        if !cfg!(test) && self.block.is_pow_base_verified() {
+            let valid_epoch = match self.block {
+                rsnano_core::Block::State(s) => {
+                    if self.has_epoch_link(s) && self.previous_balance() == s.balance() {
+                        !matches!(
+                            self.epochs
+                                .epoch(&s.link())
+                                .unwrap_or(rsnano_core::Epoch::Invalid),
+                            rsnano_core::Epoch::Invalid
+                        )
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            };
+            if valid_epoch {
+                return Ok(());
+            }
         }
+        let details = self.block_details();
         if !self.work.is_valid_pow(self.block, &details) {
             Err(BlockError::InsufficientWork)
         } else {

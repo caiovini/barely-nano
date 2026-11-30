@@ -172,13 +172,14 @@ impl Executor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        // Hart 0 is dedicated to VoteProc (VoteProcessor, VoteCacheProcessor, VoteRebroadcaster),
-        // Hart 1 is dedicated to Network/RPC polling, Hart 2 is dedicated to MessageProcessor,
-        // and Harts 5 & 6 are dedicated to Sharded Ledger Commit (Ledger-B / Ledger-A),
-        // so schedule async tasks across worker harts [3, 4, 7].
-        const WORKER_HARTS: [u8; 3] = [3, 4, 7];
-        let idx = (self.next_spawn_hart.fetch_add(1, Ordering::Relaxed) as usize) % WORKER_HARTS.len();
-        let hart_id = WORKER_HARTS[idx];
+        // Hart 0, Hart 3 (Cluster 0, co-located in shared 2 MB L2 with Hart 1 NIC/smoltcp and
+        // Hart 2 MessageProcessor), and Hart 4 (Cluster 1) drive `Executor::run_once`.
+        // Hart 7 is dedicated to Ledger-C + WAL DMA and Hart 15 is dedicated to HDMI + A100 crypto;
+        // spawning onto Cluster 0 harts [0, 3] keeps TCP socket reads local to Cluster 0 L2 while
+        // allowing [0, 3, 4] to work-steal across all active executor queues.
+        const SPAWN_HARTS: [u8; 2] = [0, 3];
+        let idx = (self.next_spawn_hart.fetch_add(1, Ordering::Relaxed) as usize) % SPAWN_HARTS.len();
+        let hart_id = SPAWN_HARTS[idx];
         
         let task = Arc::new(Task {
             future: Mutex::new(Some(Box::pin(future))),
@@ -255,8 +256,8 @@ impl Executor {
             return Some(task);
         }
 
-        // 3. Work Stealing: Try other worker queues
-        const WORKER_HARTS: [usize; 3] = [3, 4, 7];
+        // 3. Work Stealing: Try other active executor worker queues ([0, 3, 4])
+        const WORKER_HARTS: [usize; 3] = [0, 3, 4];
         for &victim_id in &WORKER_HARTS {
             if victim_id == hart_id {
                 continue;

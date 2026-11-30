@@ -38,11 +38,33 @@ pub fn set_log_level(level: &str) {
         3
     };
     MAX_LOG_LEVEL.store(code, Ordering::Relaxed);
+    tracing::callsite::rebuild_interest_cache();
 }
 
 pub struct UartSubscriber;
 
 impl Subscriber for UartSubscriber {
+    #[inline]
+    fn register_callsite(&self, metadata: &'static Metadata<'static>) -> tracing::subscriber::Interest {
+        if level_to_u8(metadata.level()) <= MAX_LOG_LEVEL.load(Ordering::Relaxed) {
+            tracing::subscriber::Interest::always()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    #[inline]
+    fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
+        match MAX_LOG_LEVEL.load(Ordering::Relaxed) {
+            0 => Some(tracing::metadata::LevelFilter::OFF),
+            1 => Some(tracing::metadata::LevelFilter::ERROR),
+            2 => Some(tracing::metadata::LevelFilter::WARN),
+            3 => Some(tracing::metadata::LevelFilter::INFO),
+            4 => Some(tracing::metadata::LevelFilter::DEBUG),
+            _ => Some(tracing::metadata::LevelFilter::TRACE),
+        }
+    }
+
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         level_to_u8(metadata.level()) <= MAX_LOG_LEVEL.load(Ordering::Relaxed)
     }
@@ -98,4 +120,5 @@ impl tracing::field::Visit for UartVisitor {
 
 pub fn init() {
     let _ = tracing::subscriber::set_global_default(UartSubscriber);
+    tracing::callsite::rebuild_interest_cache();
 }

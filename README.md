@@ -45,7 +45,7 @@ It establishes a self-contained operating environment on top of OpenSBI and U-Bo
   - [1. How Sparse-Shard Snapshot Streaming & WAL Replay Works](#1-how-sparse-shard-snapshot-streaming--wal-replay-works)
   - [2. `BNSNAPV1` Raw Snapshot File Layout](#2-bnsnapv1-raw-snapshot-file-layout)
   - [3. Step-by-Step Usage (`tools/nvme_snapshot.sh`)](#3-step-by-step-usage-toolsnvme_snapshotsh)
-- [Network Stress Testing (`tools/nano-stress`) & 10GbE Benchmark Report (`STRESS_TEST_REPORT.md`)](#network-stress-testing-toolsnano-stress)
+- [Network Stress Testing (`tools/nano-stress`) & 10GbE Benchmark Report (`STRESS_TEST_REPORT.md`)](#network-stress-testing-toolsnano-stress--10gbe-benchmark-report-stress_test_reportmd)
 - [Workspace Structure](#workspace-structure)
 - [Authors & Credits](#authors--credits)
 
@@ -74,9 +74,9 @@ The kernel runs in **Supervisor Mode (S-mode)** launched from U-Boot on top of O
 ### 5. Hardware Accelerated Cryptography & Optimizations
 To achieve maximum transaction throughput across the hybrid 16-core silicon, the node compiles with the SpacemiT K3 RVA23 extension set (`+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zicond,+zihintpause,+zvbb,+zvbc,+zvkb`):
 - **Vector Crypto Bit-Manipulation (`Zvkb`, `Zvbb`, `Zvbc`):** Single-instruction native vector rotates (`vror.vi v, v, 32/24/16/63`) in [`nullables/sha/src/blake2b.rs`](nullables/sha/src/blake2b.rs), replacing multi-instruction shift-and-XOR sequences across every Blake2b G-mixing round.
-- **Hybrid `VLEN=256` (4-Way) & `VLEN=1024` (16-Way) RVV 1.0 Batching:**
-  - **X100 Harts `0..7` (`VLEN=256`):** Execute zero-spill `LMUL=1` 4-way Blake2b (`compress_four_blocks`, `hash_batch_4`, `hash64_batch_4`) and 4-way Ed25519 signature verification (`verify_batch_4`).
-  - **A100 Harts `8..14` (`VLEN=1024`):** Runtime `csrr vlenb` (`>= 128`) detection in [`has_vlen_1024()`](nullables/sha/src/blake2b.rs) and [`SignatureChecker::help_verify()`](node/src/signatures.rs) automatically dispatches **16-way lockstep SIMD** Blake2b (`compress_16_blocks`, `hash_batch_16`, `hash64_batch_16`) and 16-way batch Montgomery inversion Ed25519 verification (`verify_batch_16`), verifying 16 blocks per call on each of the 7 A100 crypto harts.
+- **Hybrid `VLEN=256` (4-Way) & `VLEN=1024` (16-Way) RVV 1.0 Batching & FIFO Priority Queue:**
+  - **X100 Harts `0..4` (`VLEN=256`):** Execute zero-spill `LMUL=1` 4-way Blake2b (`compress_four_blocks`, `hash_batch_4`, `hash64_batch_4`), canonicalized 4-limb `Fe51` base-16 comb verification, and 4-way Ed25519 signature verification (`verify_batch_4`) at **`57.5 – 68.9 µs / sig`** ([`nullables/sha/src/curve25519.rs`](nullables/sha/src/curve25519.rs), [`nullables/sha/src/ed25519.rs`](nullables/sha/src/ed25519.rs)).
+  - **A100 Harts `8..=15` (`VLEN=1024`):** Runtime `csrr vlenb` (`>= 128`) detection in [`has_vlen_1024()`](nullables/sha/src/blake2b.rs) and [`SignatureChecker::help_verify()`](node/src/signatures.rs) automatically dispatches **16-way lockstep SIMD** Blake2b (`compress_16_blocks`, `hash_batch_16`, `hash64_batch_16`) and fused `Fe51x16` 16-way batch Montgomery inversion Ed25519 verification (`verify_batch_16`) at **`81.6 – 85.6 µs / sig`** (`2.8×` faster than unfused vector code) across all 8 L1-hot A100 crypto harts, prioritized via FIFO [`SignatureChecker::push_batch_front`](node/src/signatures.rs) so active `BlockBatchProcessor` batches never stall behind queued background entries.
 - **Scalar Bit-Manipulation & Conditional Ops (`Zba`, `Zbb`, `Zbs`, `Zbc`, `Zicond`):** Single-cycle shifted address generation (`sh1add`, `sh2add`, `sh3add`), branchless conditional moves (`czero.eqz`/`czero.nez`), and scalar `rori` rotations.
 - **B-Tree Prefix Search & `Zicbop` Prefetch:** Branchless 8-byte big-endian `u64` prefix comparisons ([`page_lower_bound`](common/src/storage/btree.rs#L312-L378)) plus architectural `prefetch.r` / `prefetch.w` helpers ([`common/src/storage/mod.rs`](common/src/storage/mod.rs#L31-L65)) during B-Tree binary search, child page descent, and leaf mutation.
 - **Cache-Block Zero & Management (`Zicboz`, `Zicbom`, `Zihintpause`):** Fast 64-byte cache-line zeroing (`cbo.zero`), explicit cross-cluster cache maintenance (`cbo.clean`, `cbo.inval`), and adaptive `pause` spinloop backoff.
@@ -94,25 +94,25 @@ To achieve maximum transaction throughput across the hybrid 16-core silicon, the
     - `GET /api/recount_start` & `GET /api/recount_repair`: Incremental chunked merge-join verification and self-healing of `TABLE_ACCOUNTS` and `TABLE_CONFIRMATION_HEIGHT` ([`ledger/src/ledger_recount.rs`](ledger/src/ledger_recount.rs)).
 
 ### 7. 16-Hart Hybrid SMP Architecture (`8× X100` + `8× A100`)
-All 16 harts on the SpacemiT K3 are awakened via OpenSBI HSM (`sbi::hart_start`) and pinned by physical CPU cluster in [`main/src/bin.rs`](main/src/bin.rs):
+All 16 harts on the SpacemiT K3 are awakened via OpenSBI HSM (`sbi::hart_start`) and pinned by physical CPU cluster in [`main/src/bin.rs`](main/src/bin.rs#L994-L1008) and [`common/src/async_rt.rs`](common/src/async_rt.rs#L175-L186):
 
-- **Cluster 0 — X100 Harts `0..=3` (`2.4 GHz`, 4-issue OoO, `VLEN=256`, `Zvkb` — Ingress, Network, TCP Drain & Unchecked/Bootstrap):**
-  - **Hart 0 (`VoteProc`):** Runs `vote_cache_processor`, `vote_processor`, cooperative Ed25519 signature verification (`signature_checker.help_verify()`), and async executor tasks (`WORKER_HARTS`).
-  - **Hart 1 (`Maint+Net`):** Boot initialization, GbE/10GbE `smoltcp` network polling (`16 MB` peering socket RX window), HTTP JSON-RPC (`7076`), WebSocket (`7078`), Live Web Dashboard (`7080`), cooperative Ed25519 verification during post-burst `!net_active` windows, gateway ICMP keepalive, and offline link recovery.
-  - **Hart 2 (`Crypto+Helper`):** Dedicated 4-way `VLEN=256` (`Zvkb`) Ed25519 signature verification worker (`signature_checker.help_verify()`).
-  - **Hart 3 (`TcpDrain+Unchecked+Boot`):** Drains `256 KB` TCP chunks from `smoltcp` into `NanoDataReceiver` (`TcpNetworkAdapter::readable()`), drains the `unchecked` dependency queue, and serves `bootstrap_server` responses.
-- **Cluster 1 — X100 Harts `4..=7` (`2.4 GHz`, 4-issue OoO, `VLEN=256`, `Zvkb` — Deserialization, Consensus & 3-Stripe Parallel 64-Shard Ledger Storage):**
-  - **Hart 4 (`MsgProc+Consensus`):** Executes 16-way vectorized `Publish(StateBlock)` wire deserialization (`MessageDeserializer::next_publish_state_batch_16` + `StateBlock::finish_batch_16`) and `MessageProcessor::run_batch()` (`512` messages/call), drives `aec_voter` and `aec_ticker` (300 ms ticks), `election_schedulers`, `backlog_scan`, and cooperative async executor tasks (`WORKER_HARTS`).
-  - **Hart 5 (`Ledger-B`):** Parallel **Shards `21..=41`** (`[21, 42)`, 21 shards) B-Tree mutations ([`Ledger::try_run_ledger_b_job`](ledger/src/ledger.rs)), cooperative Ed25519 signature verification when idle, and `unchecked` dependency queue drain.
-  - **Hart 6 (`Ledger-A`):** Primary `block_processor` batch coordinator (`batch_size = 2048`, `FAST_BATCH_SLOTS = 4096`) with lazy per-block `sig_state` synchronization ([`Ledger::process_batch_with_lazy_verifications`](ledger/src/ledger.rs)), parallel **Shards `0..=20`** (`[0, 21)`, 21 shards) B-Tree mutations, WAL checkpoint initiation, and `confirming_set` cementation.
-  - **Hart 7 (`Ledger-C + Storage`):** Parallel **Shards `42..=63`** (`[42, 64)`, 22 shards) B-Tree mutations ([`Ledger::try_run_ledger_c_job`](ledger/src/ledger.rs)), asynchronous dual-area NVMe WAL writer (`wal::try_run_background_flush()`), online weight calculation, NVMe Free-List GC/reclamation (`ledger_pruning`), and cooperative signature verification.
-- **Clusters 2 & 3 — A100 Harts `8..=15` (`2.0 GHz`, `VLEN=1024`, `Zvkb` — HDMI Telemetry & 16-Way Wide-Vector Crypto):**
-  - **Hart `8` (`HDMI+Mon`):** Drives the 2-second Waveshare 5-inch HDMI SimpleFB graphical dashboard ([`common/src/hdmi_fb.rs`](common/src/hdmi_fb.rs)) and 15-second hardware telemetry/lock-contention reports.
-  - **Harts `9..=15` (`Crypto-A100`):** 7 dedicated **16-way `VLEN=1024` SIMD** Ed25519 signature verification (`verify_batch_16`) + Blake2b (`compress_16_blocks`) workers.
+- **Cluster 0 — X100 Harts `0..=3` (`2.4 GHz` max, 4-issue OoO, `VLEN=256`, `Zvkb` — 10GbE Ingress, Wire Deserialization, Unchecked & Votes):**
+  - **Hart 0 (`VoteProc + TCP Ingress`):** Drains `256 KB` peering TCP socket chunks (`SPAWN_HARTS = [0, 3]`, `WORKER_HARTS = [0, 3, 4]`), runs `vote_cache_processor` and `vote_processor`, executes cooperative 4-way Ed25519 verification (`timed_help_verify`), and drains off-Hart-6 deferred batch drops.
+  - **Hart 1 (`Maint+Net`):** Boot initialization, Realtek RTL8127ATF 10GbE / RGMII GbE `smoltcp` network polling (`16 MB` peering socket RX window), HTTP JSON-RPC (`7076`), WebSocket (`7078`), Live Web Dashboard (`7080`), cooperative Ed25519 verification outside `300 µs` wire-active windows, gateway ICMP keepalive, and offline link recovery.
+  - **Hart 2 (`MsgProc`):** Dedicated 16-way vectorized `Publish(StateBlock)` wire deserialization (`MessageDeserializer::next_publish_state_batch_16` + `StateBlock::finish_batch_16`), priority `MessageProcessor::run_batch()` (`512` messages/call into `BlockProcessorQueue`), `bg_tasks` execution, and opportunistic 4-way Ed25519 verification when `inbound_message_queue` is empty.
+  - **Hart 3 (`Unchecked+Boot + TCP Ingress`):** Shares Cluster 0 L2 peering TCP socket draining (`SPAWN_HARTS = [0, 3]`), drains the `unchecked` dependency queue, serves `bootstrap_server` responses, runs cooperative 4-way Ed25519 verification, and drains deferred batch drops.
+- **Cluster 1 — X100 Harts `4..=7` (`2.4 GHz` max, 4-issue OoO, `VLEN=256`, `Zvkb` — Consensus & 3-Stripe Parallel 64-Shard Ledger Validation/Storage):**
+  - **Hart 4 (`Consensus`):** Drives `LEDGER_RECOUNT`, `aec_voter` and `aec_ticker` (300 ms ticks), `election_schedulers`, `backlog_scan`, `request_aggregator`, `vote_generators`, cooperative async executor tasks (`WORKER_HARTS = [0, 3, 4]`), 4-way Ed25519 verification, and deferred batch drops.
+  - **Hart 5 (`Ledger-B`):** Dedicated Cluster 1 stripe worker for **Shards `21..=41`** (`[21, 42)`, 21 shards) executing parallel `PrefetchReads`, DAG-ordered lock-free 14-rule `ValidateStripe`, and `FlushWrites` B-Tree mutations ([`Ledger::try_run_ledger_b_job`](ledger/src/ledger.rs)).
+  - **Hart 6 (`Ledger-A`):** Primary `block_processor` batch coordinator (`batch_size = 2048`, `FAST_BATCH_SLOTS = 4096`) with FIFO priority signature submission + active self-help ([`Ledger::process_batch_with_lazy_verifications`](ledger/src/ledger.rs)), parallel **Shards `0..=20`** (`[0, 21)`, 21 shards) `PrefetchReads` / `ValidateStripe` / `FlushWrites` B-Tree mutations, `500 ms` burst-hysteresis WAL checkpoint initiation, and `confirming_set` cementation.
+  - **Hart 7 (`Ledger-C + WAL`):** Dedicated Cluster 1 stripe worker for **Shards `42..=63`** (`[42, 64)`, 22 shards) executing parallel `PrefetchReads`, DAG-ordered lock-free 14-rule `ValidateStripe`, and `FlushWrites` B-Tree mutations ([`Ledger::try_run_ledger_c_job`](ledger/src/ledger.rs)), asynchronous dual-area NVMe WAL writer ([`wal::try_run_wal_bg_flush`](common/src/storage/wal.rs#L634-L667)), and NVMe Free-List GC/reclamation (`ledger_pruning`).
+- **Clusters 2 & 3 — A100 Harts `8..=15` (`2.0 GHz` max, `VLEN=1024`, `Zvkb` — 8× L1-Hot 16-Way Wide-Vector Crypto & HDMI Telemetry):**
+  - **Harts `8..=14` (`Crypto-A100`):** 7 dedicated L1-cache-hot **16-way `VLEN=1024` SIMD** Ed25519 signature verification (`verify_batch_16`) + Blake2b (`compress_16_blocks`) workers.
+  - **Hart `15` (`Crypto-A100 + HDMI+Mon`):** Executes full-speed **16-way `VLEN=1024` SIMD** Ed25519 signature verification alongside 1-second Waveshare 5-inch HDMI SimpleFB dashboard updates ([`common/src/hdmi_fb.rs`](common/src/hdmi_fb.rs)), online weight calculation, and 15-second hardware telemetry/lock-contention reports.
 
 ### 8. Waveshare 5-Inch HDMI SimpleFB Display (`common/src/hdmi_fb.rs`)
-- **Zero-Allocation `no_std` Framebuffer Driver:** Automatically discovers the `simple-framebuffer` (`simplefb`) region initialized by U-Boot's HDMI driver from the Flattened Device Tree (`0x1_1F00_0000`) or U-Boot Jump Table (`video_get_fb`, `video_get_xsize`, `video_get_ysize`, `video_sync_all` at indices `49..55`), supporting both `r5g6b5` (`RGB565`, 16 bpp) and `x8r8g8b8` / `a8r8g8b8` (`XRGB8888`, 32 bpp) panels (`800×480` Waveshare 5-inch HDMI LCD).
-- **Live Graphical Dashboard on Hart 15:** Renders node header, connected peer count, cemented/total block counts, live BPS rate, active elections (`AEC`), 64-shard NVMe DB footprint, and 12 GB High-DRAM Buffer Pool utilization every 2 seconds on Hart 15, flushing dirty cache lines via `cbo.clean` + `video_sync_all`.
+- **Zero-Allocation `no_std` Framebuffer Driver:** Automatically queries the `simple-framebuffer` (`simplefb`) region initialized by U-Boot's HDMI driver via the U-Boot Standalone Jump Table (`video_get_fb`, `video_get_xsize`, `video_get_ysize`, `video_sync_all` at indices `49..55`), rendering 32-bpp `XRGB8888` graphics on the `800×480` Waveshare 5-inch HDMI LCD.
+- **Live Graphical Dashboard on Hart 15:** Renders node header, connected peer count, cemented/total block counts, live BPS rate, active elections (`AEC`), 64-shard NVMe DB footprint, and 12 GB High-DRAM Buffer Pool utilization every 1 second on Hart 15 (`uboot::video_sync_all`), while running `VLEN=1024` 16-way Ed25519 signature verification at full speed between frame updates.
 
 ## Storage Architecture: Bare-Metal 64-Shard NVMe B-Tree + 12 GB Buffer Pool + WAL Engine
 
@@ -125,7 +125,7 @@ Without an OS filesystem or traditional database (LMDB/RocksDB), `barely-nano` i
    - Priority **`1`**: Cold `Block/Successor (2)` leaf pages.
    - Priority **`0` (`fetch_page_scan` / `prefetch_contiguous_scan`)**: Sequentially scanned leaf pages during full-table range scans (`FrontierChecker`, `BacklogScan`, `LEDGER_RECOUNT`), ensuring background scans are reclaimed immediately on the Clock hand's first pass without evicting hot point-lookup pages used by Hart 6 (`Ledger-A`).
    - Dirty frames are **never written during eviction**, preventing partial cross-shard updates from reaching disk.
-3. **Asynchronous Dual-Area Write-Ahead Log ([`common/src/storage/wal.rs`](common/src/storage/wal.rs)):** Reserves `256 MB` (`2 × 128 MB` alternating areas) on NVMe. When a checkpoint is triggered (`wal::checkpoint_nonblocking()`), dirty pages across all 64 shards are snapshotted in parallel into staging buffers in RAM while **Hart 7 (`Ledger-C + WAL`)** asynchronously writes `[descriptor pages][data pages][commit page]` with a 64-bit checksum and boot epoch, followed by zero-copy contiguous LBA home-page runs (`apply_sorted_home_runs`). On boot, `wal::recover()` idempotently replays the latest committed batch.
+3. **Asynchronous Dual-Area Write-Ahead Log ([`common/src/storage/wal.rs`](common/src/storage/wal.rs)):** Reserves `256 MB` (`2 × 128 MB` alternating areas) on NVMe. When a checkpoint is triggered (`wal::checkpoint_nonblocking()`, gated by `bpm::NEED_CHECKPOINT` or `500 ms` post-burst wire-quiet hysteresis on `WAL_MORE_DIRTY`), dirty pages across all 64 shards are snapshotted in parallel into staging buffers in RAM while **Hart 7 (`Ledger-C + WAL`)** asynchronously writes `[descriptor pages][data pages][commit page]` (`wal::try_run_wal_bg_flush`) with a 64-bit checksum and boot epoch, followed by zero-copy contiguous LBA home-page runs (`apply_sorted_home_runs`). On boot, `wal::recover()` idempotently replays the latest committed batch.
 4. **64-Shard Slotted-Page B-Tree Engine ([`common/src/storage/btree.rs`](common/src/storage/btree.rs)):** Prefix-partitioned across 64 shards by the top 6 bits of `key[1]` (`(key[1] >> 2) as usize`, striped across Hart 6 Shards `0..=20`, Hart 5 Shards `21..=41`, and Hart 7 Shards `42..=63`), featuring RVV 1.0 (`+v,+zvl256b`) 8-wide Structure-of-Arrays (SoA) 32-bit key-head vector searches, 8-way set-associative `#[repr(C, align(64))]` `VLEN=256` (`vl=8, e32, m1`) `.bss` L2 hot caches (`HOT_BLOCKS` 65,536 slots, `HOT_PENDING` 32,768 slots, `HOT_ACCOUNTS` 8,192 slots) plus `HOT_CONF_HEIGHT` (`8,192` slots), `HOT_REP_WEIGHTS` (`1,024` slots), and an exact in-RAM `UNCONFIRMED_ACCOUNTS` index ([`ledger_store/src/account_store.rs`](ledger_store/src/account_store.rs), [`ledger_store/src/confirmation_height_store.rs`](ledger_store/src/confirmation_height_store.rs), [`ledger_store/src/block_store.rs`](ledger_store/src/block_store.rs), [`ledger_store/src/pending_store.rs`](ledger_store/src/pending_store.rs)), branchless 64-bit prefix binary searches, 16-page contiguous sibling read-ahead (`BTree::prefetch_child_run`), proactive-split inserts, sibling borrow/merge deletes with embedded free-list page reclamation, and zero-allocation range iterators (`next_kv_with`).
 5. **Isolated Wallet B-Tree & Atomic Redo Journal (`WALLET_SHARD` at `WALLET_STORAGE_LBA = 786,432`):** Wallet and representative keys live in a dedicated B-Tree partition at the `384 MB` NVMe mark (`LBA 786,432 .. 819,712`, `16 MB` B-Tree + `256 KB` checksummed redo journal), strictly below `STORAGE_BASE_LBA` (`512 MB`) and enforced by compile-time assertions and runtime LBA bounds guards so wallet mutations can never overwrite or contend with a synced ledger.
 
@@ -144,7 +144,7 @@ On the exact same unpruned Nano mainnet ledger (**220.89M blocks**, **37.44M acc
 | **SSD Write Amplification & Filesystem Overhead** | High (every commit writes COW leaf-to-root path + ext4/XFS journal + `msync`) | **Minimal** (dirty pages stay in 12 GB High-DRAM Buffer Pool; flushed in LBA-sorted 256 KB zero-copy PRP DMA batches) | Drastically lower NVMe wear and higher sustained IOPS |
 | **RAM & Cache Predictability (16 GB Board)** | Unbounded `mmap` RSS + OS page-cache thrashing + Linux OOM risk | **Fixed `12.00 GB` High-DRAM Sector Cache (`64 shards × 192 MB`) + `3.00 GB` Heap** | Zero OS page faults, zero swap, deterministic memory ceiling |
 | **Negative Block Lookup Cost** | Full B+Tree root-to-leaf traversal (`3–4` page reads per check) | **$O(1)$ in-RAM `64 MB` `BlockBloom` filter** (persisted on NVMe) | Instant duplicate/existence filtering before touching B-Tree shards |
-| **CPU Scheduling & Execution Model** | Linux CFS thread migration, syscalls, interrupts, and multi-thread DB lock contention | **Hard-pinned 16-Hart Hybrid SMP** (X100 `MsgProc` + `Unchecked/Boot` + 7× A100 16-way `VLEN=1024` Crypto harts, 3-Stripe Parallel 64-Shard Ledger harts on Cluster 1) | Zero context-switch or syscall overhead; 16-way `VLEN=1024` SIMD + 3-stripe 64-shard B-Tree parallelism |
+| **CPU Scheduling & Execution Model** | Linux CFS thread migration, syscalls, interrupts, and multi-thread DB lock contention | **Hard-pinned 16-Hart Hybrid SMP** (X100 `MsgProc` + Cluster 0 TCP/Unchecked + 8× A100 16-way `VLEN=1024` Crypto harts, 3-Stripe Parallel 64-Shard Validation & Ledger harts on Cluster 1) | Zero context-switch or syscall overhead; 16-way `VLEN=1024` SIMD + 3-stripe 64-shard validation & B-Tree parallelism |
 
 #### Why the Storage Size Difference Occurs
 1. **Self-Contained Bit-Packed Compact Block Encoding & Top-256 Representative Table (~22 GiB saved):**
@@ -215,7 +215,7 @@ For Point-of-Sale (POS) terminals and merchant appliances, `barely-nano` impleme
   $$c_i = \text{Blake2b-512}\bigl(\text{DomainTag} \parallel v \parallel i_{\text{be}}\bigr) \bmod L$$
   and derives a one-time receiving account $P_i = S + c_i \cdot B$ using precomputed Radix-16 basepoint tables (`RADIX16_PRECOMP`). To the customer's wallet and the Nano network, $P_i$ is a standard `nano_1...` address.
 - **$O(1)$ Memory & NVMe Storage (`"stateless": "true"`):** Passing `"stateless": "true"` to `account_create` updates **only** the 4-byte `deterministic_index` counter in [`PersistedWalletMeta`](ledger_store/src/wallet_store.rs#L33-L47) (`WALLET_SHARD`) without inserting per-invoice entries into `Wallet::keys` (`HashMap`) or allocating new NVMe pages—allowing millions of dynamic invoice QR codes in strictly $O(1)$ RAM and disk space.
-- **Cold Vault Scalar Reconstruction:** An air-gapped Cold Vault holding both the Master Spend Private Key $s$ and Scan Key $v$ reconstructs the canonical one-time Ed25519 scalar key $p_i = (s_{\text{clamped}} + c_i) \pmod L$ via [`PrivateKey::from_stealth`](core/src/private_key.rs#L95-L102) / [`Wallets::insert_stealth_key_at`](node/src/wallets/wallets.rs#L635-L665) and signs standard Nano `StateBlock`s via [`sign_scalar`](nullables/sha/src/ed25519.rs#L1648-L1678).
+- **Cold Vault Scalar Reconstruction:** An air-gapped Cold Vault holding both the Master Spend Private Key $s$ and Scan Key $v$ reconstructs the canonical one-time Ed25519 scalar key $p_i = (s_{\text{clamped}} + c_i) \pmod L$ via [`PrivateKey::from_stealth`](core/src/private_key.rs#L95-L102) / [`Wallets::insert_stealth_key_at`](node/src/wallets/wallets.rs#L635-L665) and signs standard Nano `StateBlock`s via [`sign_scalar`](nullables/sha/src/ed25519.rs#L1668-L1698).
 
 #### Step 1: Provision the Watch-Only POS Sentinel Wallet
 Configure a wallet on the SpacemiT K3 Pico-ITX with the Scan Key $v$ (`seed`) and the Cold Vault's Spend Public Key $S$ (`spend_public_key`):
@@ -272,7 +272,7 @@ curl -s -d '{
 
 | Accessory | Specification | Purpose |
 | :--- | :--- | :--- |
-| **HDMI Status Display** | **Waveshare 5-Inch HDMI LCD (`800×480`, SimpleFB)** | Driven natively by Hart 15 ([`common/src/hdmi_fb.rs`](common/src/hdmi_fb.rs)) via U-Boot `simplefb` (`RGB565`/`XRGB8888`) to display real-time peers, blocks, confirmed height, BPS, active elections, and 12 GB Buffer Pool status |
+| **HDMI Status Display** | **Waveshare 5-Inch HDMI LCD (`800×480`, SimpleFB)** | Driven natively by Hart 15 ([`common/src/hdmi_fb.rs`](common/src/hdmi_fb.rs)) via U-Boot Jump Table `simplefb` (`XRGB8888`, 1 Hz refresh) to display real-time peers, blocks, confirmed height, BPS, active elections, and 12 GB Buffer Pool status |
 | **Active Heatsink / Fan** | **Pico-ITX PWM Fan / Heatsink** | Keeps the 16-core SpacemiT K3 SoC, RTL8127 10GbE, and PCIe Gen3 ×4 NVMe SSD cool during continuous 24/7 operation |
 
 #### Debug UART Wiring (DSD TECH SH-U09C5 → SpacemiT K3 Debug UART0)
@@ -471,7 +471,7 @@ Once custom U-Boot (`u-boot.itb`) is flashed to `/dev/mtd6`, you **never need to
   make build
   ./stage_k3.sh
   ```
-  [`stage_k3.sh`](stage_k3.sh) compresses `barely-nano.bin` (`~2 MiB`), stages custom U-Boot + `barely-nano.bin.gz` + `boot.scr` over USB Type-C in `< 7s`, writes the updated `barely-nano.bin` and `boot.scr` onto `nvme 0:1` automatically, and boots `barely-nano`.
+  [`stage_k3.sh`](stage_k3.sh) compresses `barely-nano.bin` (`4.1 MB` raw $\rightarrow$ `~1.5 MiB` `.gz`), stages custom U-Boot + `barely-nano.bin.gz` + `boot.scr` over USB Type-C in `< 7s`, writes the updated `barely-nano.bin` and `boot.scr` onto `nvme 0:1` automatically, and boots `barely-nano`.
 - **Option B — Update Files on a USB Drive (`usb 0:1`) or `NANO_NODE` (`nvme 0:1`):**
   Because `boot.scr` checks `usb 0:1` before `nvme 0:1`, plugging in a FAT32 USB flash drive containing `barely-nano.bin`, `boot.scr`, and/or `config.toml` overrides `nvme 0:1` immediately on boot (or copy them directly onto `/media/$USER/NANO_NODE/`):
   ```bash
@@ -492,7 +492,8 @@ Once custom U-Boot (`u-boot.itb`) is flashed to `/dev/mtd6`, you **never need to
 
 | Target | Feature flag | Purpose |
 |---|---|---|
-| `make build` / `make build-smode` | `simd` | **Production build (SpacemiT K3 Pico-ITX 16 GB LPDDR5)** — builds `barely-nano.bin` and `boot.scr` (16 harts, 64 shards, 12.00 GB High-DRAM Buffer Pool) |
+| `make build` / `make build-smode` | `simd` | **Production build (SpacemiT K3 Pico-ITX 16 GB LPDDR5)** — builds `boot.scr`, `nano_stress_wasm.wasm.gz`, and `barely-nano.bin` (`4.1 MB`, 16 harts, 64 shards, 12.00 GB High-DRAM Buffer Pool) |
+| `make build-stress-wasm` | `simd128` (`wasm32`) | Compiles and gzips `tools/nano-stress/wasm` (`nano_stress_wasm.wasm.gz`) embedded into the port `7080` Live Web Dashboard |
 | `make fastboot-stage` | `simd` | Builds `barely-nano.bin` and stages it directly to the board's DRAM over USB Fastboot (`fastboot stage barely-nano.bin`) |
 | `make build-block-test` / `make build-spammer` | `block-test,simd` | **Deterministic hardware benchmark** — measures single-block and batch pipeline latency and BPS on hardware |
 | `make run-tests` | — | Runs all host-side unit test suites (`crypto`, `core`, `ledger_store`, `ledger`, `messages`, `network`, `work`, `node`, `rpc_messages`, `rpc_handler`, `websocket_messages`, `websocket_client`, `websocket_server`) |
@@ -786,16 +787,18 @@ Full hardware benchmark and endurance results on the SpacemiT K3 Pico-ITX (`16 G
 
 | Benchmark Metric (`10k` / `50k` / `100k`-Block Runs & 1-Hour Endurance over 10GbE SFP+) | Measured Result |
 | :--- | :---: |
-| **10GbE SFP+ Peak Wire Stream Throughput (`10k` / `50k` blocks)** | **`5,994,596.5 BPS`** (`1.67 ms`) / **`1,960,514.3 BPS`** (`25.50 ms`) |
-| **Peak End-to-End Node Commit Rate (`10` accounts, `50k` blocks)** | **`91,780.2 BPS`** (`544.78 ms`) |
-| **Peak End-to-End Node Commit Rate (`256` accounts, `50k` blocks)** | **`86,206.2 BPS`** (`580.00 ms`) |
-| **Peak End-to-End Node Commit Rate (`256` accounts, `100k` blocks)** | **`80,265.7 BPS`** (`1.25 s`, `1,373,194.8 BPS` wire rate) |
-| **Peak Cold-Start End-to-End Commit Rate (`256` accounts, `10k` blocks)** | **`84,653.8 BPS`** (`118.13 ms`) |
-| **Pure 64-Shard B-Tree Ledger Commit Rate (`prof_ledger_ms`)** | **`151,515.2 BPS`** (`6.60 µs / block`; `138,067.1 BPS` / `7.24 µs` cumulative) |
-| **Pure Validator Setup & Hot-Cache Pre-Scan (`lprof_create_validator_ms`)** | **`387,596.9 BPS`** (`2.58 µs / block`; `373,665.5 BPS` / `2.68 µs` cumulative) |
-| **Pure 14-Rule Consensus Validation Rate (`lprof_validate_ms`)** | **`625,000.0 BPS`** (`1.60 µs / block`; `614,035.1 BPS` / `1.63 µs` cumulative) |
-| **Pure 3-Stripe Parallel B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`420,168.1 BPS`** (`2.38 µs / block`; `340,356.6 BPS` / `2.94 µs` cumulative) |
-| **1-Hour Continuous Endurance (`3,600.3 s`, `256` accounts)** | **`+11,112,000` blocks (`11.57M` total, `0` orphans, `0` drops, `6.40 GB` B-Tree in 12 GB BPM)** |
+| **10GbE SFP+ Peak Wire Ingress (`10k` / `50k` / `100k` blocks)** | **`8,220,263.6 BPS`** (`1.22 ms`) / **`3,207,659.8 BPS`** (`15.59 ms`) / **`2,736,495.7 BPS`** (`36.54 ms`) |
+| **Peak End-to-End Node Commit Rate (`256` accounts, `100k` blocks)** | **`155,227.6 BPS`** (`644.22 ms`, `0` orphans, `0` mid-burst WAL ckpts) |
+| **Peak End-to-End Node Commit Rate (`256` accounts, `50k` blocks)** | **`154,135.5 BPS`** (`324.39 ms`, `0` orphans, `0` mid-burst WAL ckpts) |
+| **Peak End-to-End Node Commit Rate (`10` accounts, `50k` blocks)** | **`147,732.3 BPS`** (`338.45 ms`, `suite13`) / **`142,452.5 BPS`** (`350.99 ms`, `suite16`) |
+| **Peak Cold-Start End-to-End Commit Rate (`256` accounts, `10k` blocks)** | **`124,139.8 BPS`** (`80.55 ms`, `1 → 10,001` blocks from Genesis) |
+| **Sustained `200k` Steady-State / `210k` Full-Suite Commit Rate** | **`151,561.1 BPS`** (`1,319.60 ms`) / **`149,983.9 BPS`** (`1,400.15 ms`) |
+| **Heterogeneous Ed25519 Batch Verification (`X100` 4-way / `A100` 16-way)** | **`57.5 – 68.9 µs / sig`** (`X100`) / **`81.6 – 85.6 µs / sig`** (`A100` `VLEN=1024` `Fe51x16`) |
+| **Pure Hart 6 Core Throughput (`ledger + post`, `210k` blocks)** | **`223,642 BPS`** (`4.47 µs / block` @ `2.07 GHz`; **`237,687 – 246,908 BPS`** @ `2.20 GHz`) |
+| **Pure Validator Pre-Scan + Parallel Inserter (`cre + insr`)** | **`734,265.7 BPS`** (`1.36 µs / block`) |
+| **Pure 14-Rule 3-Stripe Consensus Validation (`lprof_validate_ms`)** | **`1,590,909.1 BPS`** (`0.63 µs / block` across Harts 6, 5 & 7) |
+| **Pure 3-Stripe Parallel B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`477,272.7 BPS`** (`2.10 µs / block`, `0 ms` cross-hart lock wait) |
+| **1-Hour Continuous Endurance (`3,600.4 s`, `256` accounts)** | **`+10,947,000` blocks (`1 → 10,947,001`, `100.000%` committed, `0` orphans, `0` drops, `322 MB` heap, `6.04 GB` B-Tree in 12 GB BPM, `-30.0%` NVMe writes)** |
 
 ### 1. Node Dev Network Setup
 
@@ -849,8 +852,7 @@ make run-stress ARGS="--duration 3600 --rate 5000 --accounts 256 --batch-size 10
 > Do **not** pass `--zero-pow` when streaming to the node. The node validates block entry thresholds against dev network rules (`0xffc0000000000000`). Dev PoW calculation takes only ~100 µs on x86_64, ensuring all blocks pass ledger entry criteria.
 
 ## Workspace Structure
-- [`STRESS_TEST_REPORT.md`](STRESS_TEST_REPORT.md) — Hardware 10GbE SFP+ stress test & 1-hour endurance benchmark report on the SpacemiT K3 Pico-ITX (`16 GB LPDDR5`).
-- [`spacemit_k3_migration.md`](spacemit_k3_migration.md) — SpacemiT K3 Pico-ITX (`16 GB LPDDR5`) 16-hart, 64-shard bare-metal architecture reference.
+- [`STRESS_TEST_REPORT.md`](STRESS_TEST_REPORT.md) — Hardware 10GbE SFP+ stress test (`155,227.6 BPS` peak commit) & 1-hour endurance (`+10,947,000` blocks) benchmark report on the SpacemiT K3 Pico-ITX (`16 GB LPDDR5`).
 - [`config.toml`](config.toml) — Declarative TOML configuration for bare-metal network, node, bootstrap, queues, RPC, and WebSocket server.
 - [`main/`](main) — Main bare-metal binary entry point (`entry.S`, `bin.rs`) and 16-hart SMP loops.
 - [`common/`](common) — Core kernel library: S-mode trap handler, UART/SBI/U-Boot wrappers, Waveshare 5-inch HDMI SimpleFB driver (`hdmi_fb.rs`), 64-shard B-Tree + 12 GB High-DRAM BPM + atomic WAL storage engine, cooperative async executor, and `smoltcp` networking stack.

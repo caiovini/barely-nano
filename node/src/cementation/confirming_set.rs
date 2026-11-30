@@ -198,16 +198,25 @@ impl ConfirmingSet {
 
     /// Requeue blocks that failed to cement immediately due to missing ledger blocks
     pub fn requeue_blocks(&self, batch: &[ProcessedResult]) {
+        if batch.is_empty() {
+            return;
+        }
         let mut should_notify = false;
         {
             let mut guard = self.thread.mutex.lock();
+            if guard.deferred.is_empty() {
+                return;
+            }
             for result in batch {
-                if let Some(entry) = guard.deferred.remove(&result.block.hash()) {
+                if let Some(entry) = guard.deferred.remove(&result.block().hash()) {
                     self.thread
                         .stats
                         .inc(StatType::ConfirmingSet, DetailType::Requeued);
                     guard.set.push_back(entry);
                     should_notify = true;
+                    if guard.deferred.is_empty() {
+                        break;
+                    }
                 }
             }
         }

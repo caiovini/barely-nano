@@ -298,7 +298,7 @@ impl BlockProcessorQueue {
         self.push(ctx.clone());
 
         match waiter.wait_result() {
-            Some(Ok(())) => Ok(Ok(ctx.saved_block.lock().clone().unwrap())),
+            Some(Ok(())) => Ok(Ok(ctx.saved_block.lock().as_deref().cloned().unwrap())),
             Some(Err(e)) => Ok(Err(e)),
             None => {
                 self.queue.lock().timeout += 1;

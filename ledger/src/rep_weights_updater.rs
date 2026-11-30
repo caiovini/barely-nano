@@ -82,6 +82,18 @@ impl RepWeightsUpdater {
         }
     }
 
+    /// Updates the in-memory `RepWeightCache` for a batch of `(representative, new_weight)` pairs
+    /// under a single `RwLock::write()` acquisition after parallel shard B-Tree persistence.
+    pub fn put_cache_batch(&self, items: &[(PublicKey, Amount)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut guard = self.weight_cache.write();
+        for &(rep, new_weight) in items {
+            self.put_cache(&mut guard, rep, new_weight);
+        }
+    }
+
     /// Only use this method when loading rep weights from the database table!
     pub fn representation_put(&self, representative: PublicKey, weight: Amount) {
         let mut guard = self.weight_cache.write();

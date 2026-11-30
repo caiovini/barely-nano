@@ -604,6 +604,28 @@ pub struct BtreeBlockStore {
     cache: Arc<LedgerCache>,
 }
 
+/// Compact 16-byte sort/partition handle for deferred batch block insertions so neither
+/// stripe partitioning nor per-stripe quicksort ever moves ~288-byte `SavedBlock` tuples.
+#[derive(Clone, Copy)]
+pub struct BlockSortEntry {
+    pub key_hi: u64,
+    pub idx: u32,
+}
+
+impl BlockSortEntry {
+    #[inline]
+    pub fn new(hash: &BlockHash, idx: u32) -> Self {
+        let b = hash.as_bytes();
+        let key_hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        Self { key_hi, idx }
+    }
+
+    #[inline]
+    pub fn shard(self) -> usize {
+        (self.key_hi >> 58) as usize
+    }
+}
+
 impl BtreeBlockStore {
     pub const TABLE_ID: u8 = 2;
 
@@ -718,6 +740,116 @@ impl BtreeBlockStore {
             if has_db && !cfg!(test) {
                 let mut hot_guard = HOT_BLOCKS[shard_idx].lock();
                 for (hash, block, successor) in shard_items {
+                    hot_block_put_in_shard(&mut hot_guard, gen, hash, block, Some(*successor));
+                }
+            }
+            i = j;
+        }
+    }
+
+    /// Inserts blocks referenced by `sorted_indices` (already sorted by full `BlockHash`)
+    /// directly from `blocks_raw` without moving any `SavedBlock` tuples in memory.
+    #[inline]
+    pub fn put_batch_indexed(
+        &self,
+        blocks_raw: &[(BlockHash, SavedBlock, BlockHash)],
+        sorted_indices: &[BlockSortEntry],
+    ) {
+        self.put_batch_indexed_multi([blocks_raw, &[], &[]], sorted_indices);
+    }
+
+    /// Multi-stripe variant of `put_batch_indexed` where `entry.idx` packs `(stripe << 24) | local_idx`
+    /// (`stripe in 0..3`), flushing directly from per-stripe `deferred_blocks` without copying `SavedBlock`s.
+    pub fn put_batch_indexed_multi(
+        &self,
+        blocks_slices: [&[(BlockHash, SavedBlock, BlockHash)]; 3],
+        sorted_indices: &[BlockSortEntry],
+    ) {
+        if sorted_indices.is_empty() {
+            return;
+        }
+        #[inline(always)]
+        fn get_entry<'a>(
+            slices: &[&'a [(BlockHash, SavedBlock, BlockHash)]; 3],
+            packed_idx: u32,
+        ) -> &'a (BlockHash, SavedBlock, BlockHash) {
+            &slices[(packed_idx >> 24) as usize][(packed_idx & 0x00FF_FFFF) as usize]
+        }
+
+        let bloom = get_block_bloom();
+        let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
+        let mut buffer = [0u8; 272];
+        let mut i = 0;
+        let n = sorted_indices.len();
+        while i < n {
+            let shard_idx = sorted_indices[i].shard();
+            let mut j = i + 1;
+            while j < n && sorted_indices[j].shard() == shard_idx {
+                j += 1;
+            }
+            let shard_indices = &sorted_indices[i..j];
+            let mut new_in_shard = 0u64;
+            let mut has_db = false;
+            {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    has_db = true;
+                    let sn = shard_indices.len();
+                    for (k, entry) in shard_indices.iter().enumerate() {
+                        if !cfg!(test) && k + 3 < sn {
+                            let p = get_entry(&blocks_slices, shard_indices[k + 3].idx) as *const _
+                                as *const u8;
+                            // SAFETY: `p`..`p + 256` lies within the valid 360-byte `(BlockHash, SavedBlock, BlockHash)` tuple.
+                            unsafe {
+                                kernel_common::storage::prefetch_read(p);
+                                kernel_common::storage::prefetch_read(p.add(64));
+                                kernel_common::storage::prefetch_read(p.add(128));
+                                kernel_common::storage::prefetch_read(p.add(192));
+                                kernel_common::storage::prefetch_read(p.add(256));
+                            }
+                        }
+                        let (hash, block, successor) = get_entry(&blocks_slices, entry.idx);
+                        key[1..33].copy_from_slice(hash.as_bytes());
+                        let total_len = block.serialize_compact(successor, &mut buffer);
+                        if db.insert_compact_block(
+                            key,
+                            &buffer[0..total_len],
+                            successor.is_zero(),
+                        ) {
+                            new_in_shard += 1;
+                        }
+                    }
+                }
+            }
+            {
+                let sn = shard_indices.len();
+                for (k, entry) in shard_indices.iter().enumerate() {
+                    if !cfg!(test) && k + 4 < sn {
+                        bloom.prefetch(get_entry(&blocks_slices, shard_indices[k + 4].idx).0.as_bytes());
+                    }
+                    bloom.insert(get_entry(&blocks_slices, entry.idx).0.as_bytes());
+                }
+            }
+            if new_in_shard > 0 {
+                BLOCK_COUNT.fetch_add(new_in_shard, Ordering::Relaxed);
+                self.cache.block_count.fetch_add(new_in_shard, Ordering::Relaxed);
+            }
+            if has_db && !cfg!(test) {
+                let mut hot_guard = HOT_BLOCKS[shard_idx].lock();
+                let sn = shard_indices.len();
+                for (k, entry) in shard_indices.iter().enumerate() {
+                    if k + 3 < sn {
+                        let ahead_hash = &get_entry(&blocks_slices, shard_indices[k + 3].idx).0;
+                        let (_, ahead_set, _, _) = hot_block_set(ahead_hash);
+                        // SAFETY: `ahead_set < HOT_BLOCK_SETS` within `hot_guard`.
+                        let set_ptr = unsafe {
+                            (hot_guard.as_ptr()).add(ahead_set) as *const u8
+                        };
+                        kernel_common::storage::prefetch_read(set_ptr);
+                    }
+                    let (hash, block, successor) = get_entry(&blocks_slices, entry.idx);
                     hot_block_put_in_shard(&mut hot_guard, gen, hash, block, Some(*successor));
                 }
             }

@@ -528,10 +528,32 @@ impl BtreeAccountStore {
     #[inline]
     pub fn get_hot(&self, account: &Account) -> Option<AccountInfo> {
         if !cfg!(test) {
+            if ACCOUNT_BLOOM_READY.load(Ordering::Acquire)
+                && !account_bloom_may_contain(account.as_bytes())
+            {
+                return None;
+            }
             hot_account_get(account)
         } else {
             None
         }
+    }
+
+    /// Resolves `account` in RAM with at most one spinlock acquisition:
+    /// - `Some(None)` if `ACCOUNT_BLOOM` proves the account does not exist on disk (zero locks),
+    /// - `Some(Some(info))` if cached in `HOT_ACCOUNTS` (one lock),
+    /// - `None` on a cold B-Tree miss that requires a disk/B-Tree prefetch.
+    #[inline]
+    pub fn probe_hot(&self, account: &Account) -> Option<Option<AccountInfo>> {
+        if cfg!(test) {
+            return None;
+        }
+        if ACCOUNT_BLOOM_READY.load(Ordering::Acquire)
+            && !account_bloom_may_contain(account.as_bytes())
+        {
+            return Some(None);
+        }
+        hot_account_get(account).map(Some)
     }
 
     /// Returns `true` if `account` can be resolved immediately in RAM without a B-Tree read

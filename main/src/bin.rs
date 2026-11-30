@@ -20,7 +20,10 @@ use rsnano_node::Node;
 use rsnano_rpc_handler::RpcCommandHandler;
 use rsnano_rpc_server::bare_metal::BareMetalRpcServer;
 
-static SLAB_FREE: [spin::Mutex<(usize, usize)>; 16] = [const { spin::Mutex::new((0, 0)) }; 16];
+#[repr(align(64))]
+struct SlabSlot(spin::Mutex<(usize, usize)>);
+
+static SLAB_FREE: [SlabSlot; 16] = [const { SlabSlot(spin::Mutex::new((0, 0))) }; 16];
 
 struct InterruptSafeAllocator(LockedHeap);
 
@@ -44,7 +47,7 @@ impl InterruptSafeAllocator {
     fn slab_cached_bytes() -> usize {
         let mut total = 0usize;
         for c in 0..SLAB_FREE.len() {
-            total += SLAB_FREE[c].lock().1 * (64usize << c);
+            total += SLAB_FREE[c].0.lock().1 * (64usize << c);
         }
         total
     }
@@ -84,7 +87,7 @@ impl InterruptSafeAllocator {
         // so adjacent small blocks can coalesce into large contiguous spans.
         for c in 0..SLAB_FREE.len() {
             let slab_layout = core::alloc::Layout::from_size_align_unchecked(64 << c, 64);
-            let mut slot = SLAB_FREE[c].lock();
+            let mut slot = SLAB_FREE[c].0.lock();
             let mut cur = slot.0;
             slot.0 = 0;
             slot.1 = 0;
@@ -104,7 +107,7 @@ impl InterruptSafeAllocator {
         let _intr = kernel_common::uart::InterruptGuard::new();
         if let Some(c) = Self::slab_class(layout) {
             {
-                let mut slot = SLAB_FREE[c].lock();
+                let mut slot = SLAB_FREE[c].0.lock();
                 if slot.0 != 0 {
                     let ptr = slot.0 as *mut usize;
                     slot.0 = *ptr;
@@ -139,7 +142,7 @@ impl InterruptSafeAllocator {
         use core::alloc::GlobalAlloc as _;
         let _intr = kernel_common::uart::InterruptGuard::new();
         if let Some(c) = Self::slab_class(layout) {
-            let mut slot = SLAB_FREE[c].lock();
+            let mut slot = SLAB_FREE[c].0.lock();
             *(ptr as *mut usize) = slot.0;
             slot.0 = ptr as usize;
             slot.1 += 1;
@@ -750,9 +753,9 @@ fn boot_hart_main(hart_id: usize) {
             // Poll the newly spawned `WebsocketListener` task once on the boot hart so
             // `ctx.tcp_handle` transitions to `State::Listen` before `clean_cache_range`
             // flushes the heap/executor queues to DRAM for secondary worker harts.
+            let _ = exec.run_once(0);
             let _ = exec.run_once(3);
             let _ = exec.run_once(4);
-            let _ = exec.run_once(7);
             tracing::info!(
                 "[boot] websocket server started on port {}",
                 ws.listening_port()
@@ -928,11 +931,66 @@ fn secondary_hart_main(hart_id: usize) -> ! {
     dispatch_hart_task(hart_id, node_arc, exec);
 }
 
+/// Estimated core clock per hart (MHz), measured once at dispatch with a dependent integer
+/// add chain timed against the 24 MHz CLINT `mtime`. Read-only diagnostic: no clock, CSR or
+/// peripheral configuration is touched. A dependent `add` chain retires at most one add per
+/// cycle on both in-order and out-of-order cores, so adds/us approximates MHz (lower bound).
+static HART_MHZ: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
+
+fn measure_hart_mhz() -> u64 {
+    const ITERS: usize = 100_000;
+    const ADDS_PER_ITER: u64 = 32;
+    let t0 = kernel_common::clint::mtime();
+    let mut acc: u64 = 1;
+    let mut n = ITERS;
+    // SAFETY: pure register arithmetic; no memory access, no CSR writes.
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}", "add {a}, {a}, {a}",
+            "addi {n}, {n}, -1",
+            "bnez {n}, 2b",
+            a = inout(reg) acc,
+            n = inout(reg) n,
+            options(nomem, nostack),
+        );
+    }
+    let _ = (acc, n);
+    let ticks = kernel_common::clint::mtime().saturating_sub(t0).max(1);
+    // adds / us = (ITERS * ADDS) / (ticks / CLINT_FREQ * 1e6)
+    (ITERS as u64 * ADDS_PER_ITER) * CLINT_FREQ / (ticks * 1_000_000)
+}
+
+/// Opportunistic block-signature verification on an idle X100 hart, with per-hart accounting
+/// in the same `CRYPTO_SIG_*` counters as the A100 workers.
+#[inline]
+fn timed_help_verify(node_arc: &Arc<Node>, hart_id: usize, sync_only: bool) -> usize {
+    let t = kernel_common::clint::mtime();
+    let n = if sync_only {
+        node_arc.signature_checker.help_verify_sync()
+    } else {
+        node_arc.signature_checker.help_verify()
+    };
+    if n > 0 {
+        CRYPTO_SIG_TICKS[hart_id].fetch_add(kernel_common::clint::mtime() - t, Ordering::Relaxed);
+        CRYPTO_SIG_N[hart_id].fetch_add(n as u64, Ordering::Relaxed);
+    }
+    n
+}
+
 fn dispatch_hart_task(
     hart_id: usize,
     node_arc: Arc<Node>,
     exec: kernel_common::async_rt::Executor,
 ) -> ! {
+    HART_MHZ[hart_id].store(measure_hart_mhz(), Ordering::Relaxed);
     match hart_id {
         // CLUSTER 0 (X100 @ 2.4 GHz, VLEN=256, 2 MB Shared L2 - 10GbE Ingress, Message Decoding, Bootstrap & Votes)
         0 => run_vote_processor_loop(node_arc, exec, hart_id),
@@ -1092,9 +1150,12 @@ fn run_consensus_and_elections_loop(
             }
         }
         if !node_arc.signature_checker.is_empty_relaxed() {
-            if node_arc.signature_checker.help_verify() > 0 {
+            if timed_help_verify(&node_arc, hart_id, false) > 0 {
                 worked = true;
             }
+        }
+        if rsnano_node::block_processing::try_drop_deferred_batch() {
+            worked = true;
         }
 
         adaptive_pause_backoff(worked, &mut idle_spins);
@@ -1108,6 +1169,12 @@ fn run_vote_processor_loop(
     hart_id: usize,
 ) -> ! {
     tracing::debug!("[boot] Hart 0: Vote Processor & Async Executor loop enter");
+    let ed4_fail = rsnano_sha::ed25519::self_test_4();
+    if ed4_fail == 0 {
+        tracing::info!("[boot] Hart 0 (X100 VLEN=256): 4-way Fe51x4 Ed25519 self-test OK");
+    } else {
+        tracing::error!("[boot] Hart 0 (X100): Fe51x4 Ed25519 self-test FAILED ({:#x})", ed4_fail);
+    }
     let mut last_heartbeat = kernel_common::clint::mtime();
     let mut last_watchdog = kernel_common::clint::mtime();
     let mut iterations = 0;
@@ -1151,10 +1218,15 @@ fn run_vote_processor_loop(
                 break;
             }
         }
-        if !worked && !node_arc.signature_checker.is_empty_relaxed() {
-            if node_arc.signature_checker.help_verify() > 0 {
+        // Help verify one 4-lane batch (~0.3 ms) per loop pass even when votes/executor tasks ran,
+        // so Hart 0's spare capacity is not lost to light executor traffic (e.g. RPC polling).
+        if !node_arc.signature_checker.is_empty_relaxed() {
+            if timed_help_verify(&node_arc, hart_id, false) > 0 {
                 worked = true;
             }
+        }
+        if !worked && rsnano_node::block_processing::try_drop_deferred_batch() {
+            worked = true;
         }
         adaptive_pause_backoff(worked, &mut idle_spins);
         iterations += 1;
@@ -1191,10 +1263,12 @@ fn run_message_processor_loop(
 
         let mut worked = false;
 
-        // 1. Drain inbound 10GbE network messages into BlockProcessorQueue & bg_tasks
+        // 1. Drain inbound 10GbE network messages into BlockProcessorQueue & bg_tasks first so
+        // wire bursts keep BlockProcessorQueue at full 2,048-block batch size and keep all A100
+        // crypto workers saturated without smoltcp TCP receive-window stalls.
         if !node_arc.inbound_message_queue.is_empty_relaxed() {
             let hp1 = kernel_common::clint::mtime();
-            for _ in 0..8 {
+            for _ in 0..16 {
                 if rsnano_node::transport::MessageProcessor::run_batch(&node_arc.message_processor) {
                     worked = true;
                 } else {
@@ -1204,21 +1278,20 @@ fn run_message_processor_loop(
             HART1_PROF[1].fetch_add(kernel_common::clint::mtime() - hp1, Ordering::Relaxed);
         }
 
-        // 2. Assist with synchronous & background batch signature tasks
-        while node_arc.signature_checker.has_sync_tasks() {
-            let n = node_arc.signature_checker.help_verify_sync();
-            if n > 0 {
-                worked = true;
-                verified_count = verified_count.wrapping_add(n);
-            } else {
-                break;
-            }
-        }
-        if !worked && !node_arc.signature_checker.is_empty_relaxed() {
-            let n = node_arc.signature_checker.help_verify();
-            if n > 0 {
-                worked = true;
-                verified_count = verified_count.wrapping_add(n);
+        // 2. Once wire deserialization has drained, assist with synchronous & background signatures
+        if node_arc.inbound_message_queue.is_empty_relaxed() {
+            if node_arc.signature_checker.has_sync_tasks() {
+                let n = timed_help_verify(&node_arc, hart_id, true);
+                if n > 0 {
+                    worked = true;
+                    verified_count = verified_count.wrapping_add(n);
+                }
+            } else if !node_arc.signature_checker.is_empty_relaxed() {
+                let n = timed_help_verify(&node_arc, hart_id, false);
+                if n > 0 {
+                    worked = true;
+                    verified_count = verified_count.wrapping_add(n);
+                }
             }
         }
 
@@ -1280,11 +1353,20 @@ fn run_unchecked_and_bootstrap_loop(
             }
         }
 
-        // 4. Assist with synchronous signature tasks if Hart 6 is waiting
+        // 4. Assist with signature verification: synchronous tasks first (Hart 6 is waiting),
+        // otherwise pre-verify queued background tasks. One 4-lane batch (~0.3 ms) per loop pass
+        // keeps unchecked draining / bootstrap serving responsive.
         if node_arc.signature_checker.has_sync_tasks() {
-            if node_arc.signature_checker.help_verify_sync() > 0 {
+            if timed_help_verify(&node_arc, hart_id, true) > 0 {
                 worked = true;
             }
+        } else if !node_arc.signature_checker.is_empty_relaxed() {
+            if timed_help_verify(&node_arc, hart_id, false) > 0 {
+                worked = true;
+            }
+        }
+        if !worked && rsnano_node::block_processing::try_drop_deferred_batch() {
+            worked = true;
         }
 
         adaptive_pause_backoff(worked, &mut idle_spins);
@@ -1409,15 +1491,6 @@ fn run_a100_crypto_worker_loop(
             }
         }
 
-        // 5. Assist Hart 2 with 10GbE inbound MessageProcessor batches (16-way PoW entry check)
-        if !node_arc.inbound_message_queue.is_empty_relaxed() {
-            let t_msg = kernel_common::clint::mtime();
-            if rsnano_node::transport::MessageProcessor::run_batch(&node_arc.message_processor) {
-                CRYPTO_MSG_TICKS[hart_id].fetch_add(kernel_common::clint::mtime() - t_msg, Ordering::Relaxed);
-                worked = true;
-            }
-        }
-
         let _ = &exec;
         adaptive_pause_backoff(worked, &mut idle_spins);
         iterations += 1;
@@ -1427,7 +1500,7 @@ fn run_a100_crypto_worker_loop(
 fn run_ledger_b_loop(
     node_arc: Arc<Node>,
     _exec: kernel_common::async_rt::Executor,
-    _hart_id: usize,
+    hart_id: usize,
 ) -> ! {
     tracing::debug!("[boot] Hart 5: Ledger-B (Stripe 1 Shards 21..42 & WAL 32..64) loop enter");
     rsnano_ledger::set_ledger_b_online(true);
@@ -1466,7 +1539,7 @@ fn run_ledger_b_loop(
             worked = true;
         }
 
-        let _ = &node_arc;
+        let _ = (&node_arc, hart_id);
         kernel_common::uboot::eth_check_tx_stall();
         if worked {
             idle_spins = 1;
@@ -1914,7 +1987,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
 
     let net_cfg = kernel_common::net::get_net_config();
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"prof_prescan_ms\":{},\"prof_sigwait_ms\":{},\"prof_sighelp_ms\":{},\"prof_sigwait_blocks\":{},\"prof_post_build_ms\":{},\"prof_post_send_ms\":{},\"prof_post_unchecked_ms\":{},\"prof_post_tail_ms\":{},\"crypto_sig_ms_hart\":{},\"crypto_sig_n_hart\":{},\"crypto_vote_ms_hart\":{},\"crypto_msg_ms_hart\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_create_validator_ms\":{},\"lprof_loop1_ms\":{},\"lprof_loop2_ms\":{},\"lprof_inserter_ms\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"prof_prescan_ms\":{},\"prof_sigwait_ms\":{},\"prof_sighelp_ms\":{},\"prof_sigwait_blocks\":{},\"prof_post_build_ms\":{},\"prof_post_send_ms\":{},\"prof_post_unchecked_ms\":{},\"prof_post_tail_ms\":{},\"crypto_sig_ms_hart\":{},\"crypto_sig_n_hart\":{},\"crypto_vote_ms_hart\":{},\"crypto_msg_ms_hart\":{},\"verify16_calls\":{},\"verify16_lanes\":{},\"verify4_calls\":{},\"verify_scalar_n\":{},\"verify16_enabled\":{},\"hart_mhz\":{},\"insert_prof_ms\":{},\"insert_steals\":{},\"recount\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
@@ -1969,6 +2042,10 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         tick_ms(&kernel_common::storage::LOCK_HOLD[7]),
         rsnano_ledger::LEDGER_B_JOBS_COMPLETED.load(Ordering::Relaxed),
         rsnano_ledger::LEDGER_C_JOBS_COMPLETED.load(Ordering::Relaxed),
+        tick_ms(&rsnano_ledger::LEDGER_PROF[0]),
+        tick_ms(&rsnano_ledger::LEDGER_PROF[3]),
+        tick_ms(&rsnano_ledger::LEDGER_PROF[4]),
+        tick_ms(&rsnano_ledger::LEDGER_PROF[5]),
         tick_ms(&rsnano_ledger::LEDGER_PROF[1]),
         tick_ms(&rsnano_ledger::LEDGER_PROF[2]),
         miss_n_hart,
@@ -1986,6 +2063,27 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         crypto_sig_n_hart,
         crypto_vote_ms_hart,
         crypto_msg_ms_hart,
+        rsnano_node::signatures::VERIFY_PROF[0].load(Ordering::Relaxed),
+        rsnano_node::signatures::VERIFY_PROF[1].load(Ordering::Relaxed),
+        rsnano_node::signatures::VERIFY_PROF[2].load(Ordering::Relaxed),
+        rsnano_node::signatures::VERIFY_PROF[3].load(Ordering::Relaxed),
+        rsnano_node::signatures::USE_VERIFY16.load(Ordering::Relaxed),
+        hart_arr(&HART_MHZ, false),
+        {
+            let ip = &rsnano_ledger::INSERT_PROF;
+            let mut out = alloc::string::String::from("[");
+            for i in 0..12 {
+                if i > 0 {
+                    out.push(',');
+                }
+                let v = ip[i].load(Ordering::Relaxed);
+                let v = if i == 6 { v } else { v * 1000 / CLINT_FREQ };
+                out.push_str(&alloc::format!("{}", v));
+            }
+            out.push(']');
+            out
+        },
+        rsnano_ledger::INSERT_PROF[6].load(Ordering::Relaxed),
         recount_json,
     );
 
@@ -2288,6 +2386,24 @@ fn handle_dashboard_server(ctx: &mut kernel_common::net::NetworkContext, node: A
                         body
                     );
                     let _ = socket.send_slice(resp.as_bytes());
+                } else if first_line.starts_with("GET /api/verify16") {
+                    // A/B switch for the A100 16-lane Ed25519 path (diagnostics only; both paths
+                    // have identical verification semantics).
+                    if first_line.contains("on=0") {
+                        rsnano_node::signatures::USE_VERIFY16.store(false, Ordering::Relaxed);
+                    } else if first_line.contains("on=1") {
+                        rsnano_node::signatures::USE_VERIFY16.store(true, Ordering::Relaxed);
+                    }
+                    let body = alloc::format!(
+                        "{{\"verify16_enabled\":{}}}",
+                        rsnano_node::signatures::USE_VERIFY16.load(Ordering::Relaxed)
+                    );
+                    let resp = alloc::format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.send_slice(resp.as_bytes());
                 } else if first_line.starts_with("GET /api/metrics") {
                     let resp = format_dashboard_metrics_json(&node);
                     let _ = socket.send_slice(resp.as_bytes());
@@ -2402,6 +2518,7 @@ fn run_hdmi_display_and_monitor_loop(
         MON_SLAB_MB.store(InterruptSafeAllocator::slab_cached_bytes() / 1024 / 1024, Ordering::Relaxed);
     }
     let mut iterations = 0;
+    let mut idle_spins = 1u32;
 
     // Initial HDMI status render right after boot completes
     {
@@ -2649,30 +2766,18 @@ fn run_hdmi_display_and_monitor_loop(
             last_tick = mtime;
         }
 
-        let mut worked_exec = false;
-        for _ in 0..32 {
-            if exec.run_once(hart_id) {
-                worked_exec = true;
-            } else {
-                break;
-            }
-        }
-
-        if !worked_exec {
-            if !node_mon.signature_checker.is_empty_relaxed()
-                && node_mon.signature_checker.help_verify() > 0
-            {
-                iterations += 1;
-                continue;
-            }
-            // Aggressive throttle when completely idle to free up system bus
-            for _ in 0..2000 {
-                if kernel_common::storage::wal::is_wal_bg_pending() {
+        let _ = &exec;
+        let mut worked = false;
+        if !node_mon.signature_checker.is_empty_relaxed() {
+            for _ in 0..4 {
+                if timed_help_verify(&node_mon, hart_id, false) > 0 {
+                    worked = true;
+                } else {
                     break;
                 }
-                core::hint::spin_loop();
             }
         }
+        adaptive_pause_backoff(worked, &mut idle_spins);
         iterations += 1;
     }
 }
@@ -2778,6 +2883,7 @@ fn run_ledger_a_loop(
     let mut last_watchdog = kernel_common::clint::mtime();
     let mut last_node_tick = kernel_common::clint::mtime();
     let mut last_checkpoint = kernel_common::clint::mtime();
+    let mut last_bpq_busy = 0u64;
     let mut iterations = 0;
     let mut idle_spins = 1u32;
     loop {
@@ -2800,6 +2906,7 @@ fn run_ledger_a_loop(
         }
 
         let mut worked = false;
+        let mut worked_blocks = false;
 
         // 1. Block validation + Stripe 0 (Shards 0..21) B-Tree mutations (while Hart 5 executes
         // Stripe 1 Shards 21..42 and Hart 7 executes Stripe 2 Shards 42..64 in parallel). Throttle
@@ -2810,6 +2917,7 @@ fn run_ledger_a_loop(
                 if node_arc.block_processor.total_queue_len() > 0 {
                     node_arc.block_processor.run_once();
                     worked = true;
+                    worked_blocks = true;
                     batch_worked = true;
                 }
                 if node_arc.confirming_set.len() >= 128 {
@@ -2829,13 +2937,22 @@ fn run_ledger_a_loop(
 
         // 2. Atomic WAL checkpoint at a transaction boundary (snapshotting Shards 0..32 on Hart 6
         // in parallel with Shards 32..64 on Hart 5, then offloading synchronous NVMe DMA writes to
-        // Hart 7). Defer periodic timer checkpoints up to 30s while the block processor queue is
-        // actively draining a burst to avoid redundant NVMe writes.
-        let bpq_busy = node_arc.block_processor.total_queue_len() > 0
+        // Hart 7). Defer periodic timer checkpoints up to 30s while a burst is active (with 500ms
+        // trailing hysteresis so brief inter-packet queue dips never trigger premature mid-burst
+        // checkpoints) to avoid redundant NVMe writes.
+        let now_after = kernel_common::clint::mtime();
+        let bpq_busy = worked_blocks
+            || node_arc.block_processor.total_queue_len() > 0
             || !node_arc.inbound_message_queue.is_empty_relaxed();
-        let checkpoint_interval = if bpq_busy { seconds(30) } else { seconds(10) };
-        if mtime - last_checkpoint > checkpoint_interval
+        if bpq_busy {
+            last_bpq_busy = now_after;
+        }
+        let burst_active = bpq_busy
+            || (last_bpq_busy > 0 && now_after.saturating_sub(last_bpq_busy) < millis(500));
+        let checkpoint_interval = if burst_active { seconds(30) } else { seconds(10) };
+        if now_after - last_checkpoint > checkpoint_interval
             || kernel_common::storage::bpm::NEED_CHECKPOINT.load(Ordering::Relaxed)
+            || (!burst_active && kernel_common::storage::wal::has_more_dirty())
         {
             if kernel_common::storage::wal::checkpoint_nonblocking() {
                 last_checkpoint = kernel_common::clint::mtime();
@@ -3317,6 +3434,7 @@ fn run_maintenance_and_network_loop(
     let mut iterations = 0;
 
     let mut last_ping = kernel_common::clint::mtime();
+    let mut last_net_active = 0u64;
     loop {
         let mtime = kernel_common::clint::mtime();
 
@@ -3411,12 +3529,24 @@ fn run_maintenance_and_network_loop(
         // arriving (`net_active`), keep Hart 1 dedicated to NIC RX/TX polling with a short
         // ~15 us window; once the wire burst has drained into the node queues (`!net_active`),
         // help verify queued Ed25519 signatures on Hart 1's 2.4 GHz X100 core.
-        if !net_active && !node_arc.signature_checker.is_empty_relaxed() {
+        if net_active {
+            last_net_active = mtime;
+        }
+        // 300 us trailing window keeps Hart 1 polling NIC RX at 15 us cadence across multi-Gbps
+        // TCP bursts (inter-batch gap ~11-60 us) without getting locked out by 5 ms RPC polls.
+        let wire_busy = net_active
+            || (last_net_active > 0 && mtime.saturating_sub(last_net_active) < CLINT_FREQ / 3_333);
+        if !wire_busy && !node_arc.signature_checker.is_empty_relaxed() {
             let hs = kernel_common::clint::mtime();
-            let _ = node_arc.signature_checker.help_verify();
-            HART1_PROF[2].fetch_add(kernel_common::clint::mtime() - hs, Ordering::Relaxed);
+            let n = node_arc.signature_checker.help_verify();
+            let dt = kernel_common::clint::mtime() - hs;
+            HART1_PROF[2].fetch_add(dt, Ordering::Relaxed);
+            if n > 0 {
+                CRYPTO_SIG_TICKS[1].fetch_add(dt, Ordering::Relaxed);
+                CRYPTO_SIG_N[1].fetch_add(n as u64, Ordering::Relaxed);
+            }
         } else {
-            let pause_ticks = if net_active {
+            let pause_ticks = if wire_busy {
                 CLINT_FREQ / 64_000
             } else {
                 CLINT_FREQ / 5_000

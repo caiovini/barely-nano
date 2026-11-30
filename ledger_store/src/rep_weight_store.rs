@@ -125,6 +125,117 @@ impl BtreeRepWeightStore {
         None
     }
 
+    /// Applies a key-sorted, deduplicated slice of `(PublicKey, delta)` in shard-grouped batches,
+    /// locking each B-Tree shard and `HOT_REP_WEIGHTS` shard at most once and overwriting `delta`
+    /// with the resulting `new_weight` in-place so the caller can update `RepWeightCache` under a
+    /// single lock acquisition.
+    pub fn add_batch_in_place(&self, items: &mut [(PublicKey, Amount)]) {
+        if items.is_empty() {
+            return;
+        }
+        let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
+        let mut buffer = [0u8; 32];
+
+        let mut i = 0;
+        let n = items.len();
+        while i < n {
+            let shard_idx = (items[i].0.as_bytes()[0] >> 2) as usize;
+            let mut j = i + 1;
+            while j < n && ((items[j].0.as_bytes()[0] >> 2) as usize) == shard_idx {
+                j += 1;
+            }
+            let shard_items = &mut items[i..j];
+
+            // Probe hot cache once under the shard lock when small enough for a stack mask.
+            let mut hot_prev: [Option<Option<Amount>>; 32] = [None; 32];
+            if !cfg!(test) && shard_items.len() <= 32 {
+                let hot_guard = HOT_REP_WEIGHTS[shard_idx].lock();
+                for (k, (pub_key, _)) in shard_items.iter().enumerate() {
+                    let (_, slot) = hot_rep_slot(pub_key);
+                    let entry = &hot_guard[slot];
+                    if entry.gen == gen && entry.rep == *pub_key {
+                        hot_prev[k] = Some(if entry.present != 0 {
+                            Some(entry.amount)
+                        } else {
+                            None
+                        });
+                    }
+                }
+            }
+
+            let mut has_db = false;
+            let mut present_mask = 0u32;
+            {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    has_db = true;
+                    for (k, (pub_key, delta)) in shard_items.iter_mut().enumerate() {
+                        key[1..33].copy_from_slice(pub_key.as_bytes());
+                        let cached = if !cfg!(test) {
+                            if k < 32 {
+                                hot_prev[k]
+                            } else {
+                                hot_rep_get(pub_key)
+                            }
+                        } else {
+                            None
+                        };
+                        let prev_opt = match cached {
+                            Some(v) => v,
+                            None => db
+                                .get_with(&key, |value| {
+                                    let mut reader = BufferReader::new(value);
+                                    Amount::deserialize(&mut reader).ok()
+                                })
+                                .flatten(),
+                        };
+                        let previous_weight = prev_opt.unwrap_or_default();
+                        let new_weight = previous_weight.wrapping_add(*delta);
+                        let should_write = !new_weight.is_zero() || !previous_weight.is_zero();
+                        if should_write {
+                            let mut adapter = MutStreamAdapter::new(&mut buffer);
+                            new_weight.serialize(&mut adapter);
+                            let len = adapter.bytes_written();
+                            db.insert(key, &buffer[0..len]);
+                            if k < 32 {
+                                present_mask |= 1u32 << k;
+                            }
+                        } else if prev_opt.is_some() && k < 32 {
+                            present_mask |= 1u32 << k;
+                        }
+                        *delta = new_weight;
+                    }
+                } else {
+                    for (_, delta) in shard_items.iter_mut() {
+                        *delta = Amount::zero().wrapping_add(*delta);
+                    }
+                }
+            }
+
+            if has_db && !cfg!(test) {
+                let mut hot_guard = HOT_REP_WEIGHTS[shard_idx].lock();
+                for (k, (pub_key, new_weight)) in shard_items.iter().enumerate() {
+                    let (_, slot) = hot_rep_slot(pub_key);
+                    let present = if k < 32 {
+                        u32::from((present_mask & (1u32 << k)) != 0)
+                    } else {
+                        1u32
+                    };
+                    hot_guard[slot] = HotRepEntry {
+                        gen,
+                        present,
+                        rep: *pub_key,
+                        amount: *new_weight,
+                    };
+                }
+            }
+
+            i = j;
+        }
+    }
+
     pub fn for_each<F>(&self, mut f: F)
     where
         F: FnMut(PublicKey, Amount),

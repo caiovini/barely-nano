@@ -1,5 +1,5 @@
 use crate::blake2b;
-use crate::curve25519::{Fe51x16, FieldElement};
+use crate::curve25519::{Fe51x4, Fe51x16, FieldElement};
 use core::convert::TryInto;
 use core::iter::Iterator;
 use core::option::Option::{self, None, Some};
@@ -92,9 +92,9 @@ pub fn init_radix16_precomp() {
             for i in 0..15 {
                 let pt = &RADIX16_B[j][i];
                 RADIX16_PRECOMP[j][i] = PrecomputedPoint {
-                    yplusx: pt.y.add(&pt.x),
-                    yminusx: pt.y.sub(&pt.x),
-                    xy2d: pt.t.mul(&D_TIMES_TWO),
+                    yplusx: pt.y.add(&pt.x).reduce(),
+                    yminusx: pt.y.sub(&pt.x).reduce(),
+                    xy2d: pt.t.mul(&D_TIMES_TWO).reduce(),
                 };
             }
         }
@@ -671,9 +671,9 @@ impl Point {
             let ax = proj_table[i].x.mul(&z_invs[i]);
             let ay = proj_table[i].y.mul(&z_invs[i]);
             precomp_table[i] = PrecomputedPoint {
-                yplusx: ay.add(&ax),
-                yminusx: ay.sub(&ax),
-                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO),
+                yplusx: ay.add(&ax).reduce(),
+                yminusx: ay.sub(&ax).reduce(),
+                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO).reduce(),
             };
         }
 
@@ -847,9 +847,9 @@ impl Point {
                 let ax = proj[m][j].x.mul(&z_inv);
                 let ay = proj[m][j].y.mul(&z_inv);
                 out[m][j] = PrecomputedPoint {
-                    yplusx: ay.add(&ax),
-                    yminusx: ay.sub(&ax),
-                    xy2d: ax.mul(&ay).mul(&D_TIMES_TWO),
+                    yplusx: ay.add(&ax).reduce(),
+                    yminusx: ay.sub(&ax).reduce(),
+                    xy2d: ax.mul(&ay).mul(&D_TIMES_TWO).reduce(),
                 };
             }
         }
@@ -1121,9 +1121,9 @@ impl Point {
             let ax = table_a[i].x.mul(&z_invs[i]);
             let ay = table_a[i].y.mul(&z_invs[i]);
             precomp_table[i] = PrecomputedPoint {
-                yplusx: ay.add(&ax),
-                yminusx: ay.sub(&ax),
-                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO),
+                yplusx: ay.add(&ax).reduce(),
+                yminusx: ay.sub(&ax).reduce(),
+                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO).reduce(),
             };
         }
         Self::double_scalar_mul_base_and_point_with_table(s, &precomp_table, k)
@@ -1729,6 +1729,761 @@ pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bo
     sb_minus_ka.equals_signature_r((&signature[..32]).try_into().unwrap())
 }
 
+#[repr(C, align(32))]
+struct RawPrecomp4(core::mem::MaybeUninit<[[u64; 4]; 12]>);
+
+impl RawPrecomp4 {
+    #[inline]
+    fn uninit() -> Self {
+        Self(core::mem::MaybeUninit::uninit())
+    }
+}
+
+struct Scratch51x4 {
+    t0: core::mem::MaybeUninit<Fe51x4>,
+    t1: core::mem::MaybeUninit<Fe51x4>,
+    t2: core::mem::MaybeUninit<Fe51x4>,
+    t3: core::mem::MaybeUninit<Fe51x4>,
+    t4: core::mem::MaybeUninit<Fe51x4>,
+    t5: core::mem::MaybeUninit<Fe51x4>,
+}
+
+impl Scratch51x4 {
+    #[inline]
+    fn uninit() -> Self {
+        Self {
+            t0: core::mem::MaybeUninit::uninit(),
+            t1: core::mem::MaybeUninit::uninit(),
+            t2: core::mem::MaybeUninit::uninit(),
+            t3: core::mem::MaybeUninit::uninit(),
+            t4: core::mem::MaybeUninit::uninit(),
+            t5: core::mem::MaybeUninit::uninit(),
+        }
+    }
+}
+
+struct Precomp51x4 {
+    ypx: Fe51x4,
+    ymx: Fe51x4,
+    xy2d: Fe51x4,
+}
+
+impl Precomp51x4 {
+    #[inline]
+    fn new_zero() -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `set_zero_raw` initializes every byte of `ypx`, `ymx`, and `xy2d`.
+        unsafe {
+            let ptr = out.as_mut_ptr();
+            Fe51x4::set_zero_raw(core::ptr::addr_of_mut!((*ptr).ypx));
+            Fe51x4::set_zero_raw(core::ptr::addr_of_mut!((*ptr).ymx));
+            Fe51x4::set_zero_raw(core::ptr::addr_of_mut!((*ptr).xy2d));
+            out.assume_init()
+        }
+    }
+
+    /// Gathers 4 reduced `PrecomputedPoint` references into `raw` and unpacks `4x64 -> 5x51`
+    /// limbs across all 4 lanes in RVV (`vsetivli zero, 4, e64, m1`), swapping `(ypx <-> ymx)`
+    /// and negating `xy2d` under `neg_mask` without calling `FieldElement::reduce()`, `memset`, or `memcpy`.
+    #[inline]
+    fn load_from_ptrs(
+        &mut self,
+        ptrs: &[&PrecomputedPoint; 4],
+        neg_mask: u8,
+        raw: &mut RawPrecomp4,
+    ) {
+        let _ = &raw;
+        const M51: u64 = (1u64 << 51) - 1;
+        const TP0: u64 = (1u64 << 52) - 38;
+        const TP14: u64 = (1u64 << 52) - 2;
+
+        #[cfg(all(target_arch = "riscv64", feature = "simd"))]
+        {
+            let raw_ptr = raw.0.as_mut_ptr() as *mut u64;
+            // SAFETY: `raw.0` is a `[[u64; 4]; 12]` buffer (`48` contiguous `u64`s).
+            unsafe {
+                for l in 0..4 {
+                    let p = ptrs[l];
+                    *raw_ptr.add(l) = p.yplusx.0[0];
+                    *raw_ptr.add(4 + l) = p.yplusx.0[1];
+                    *raw_ptr.add(8 + l) = p.yplusx.0[2];
+                    *raw_ptr.add(12 + l) = p.yplusx.0[3];
+                    *raw_ptr.add(16 + l) = p.yminusx.0[0];
+                    *raw_ptr.add(20 + l) = p.yminusx.0[1];
+                    *raw_ptr.add(24 + l) = p.yminusx.0[2];
+                    *raw_ptr.add(28 + l) = p.yminusx.0[3];
+                    *raw_ptr.add(32 + l) = p.xy2d.0[0];
+                    *raw_ptr.add(36 + l) = p.xy2d.0[1];
+                    *raw_ptr.add(40 + l) = p.xy2d.0[2];
+                    *raw_ptr.add(44 + l) = p.xy2d.0[3];
+                }
+            }
+
+            // SAFETY: Target enables `+v,+zvl256b` (`VLMAX >= 4` for `e64, m1`). `raw_ptr` holds
+            // `12 * 32` initialized bytes and `self.{ypx, ymx, xy2d}` are valid `5 * 32`-byte
+            // `Fe51x4` buffers. Every table entry was reduced `< p < 2^255` at construction time.
+            unsafe {
+                if neg_mask == 0 {
+                    core::arch::asm!(
+                        "vsetivli zero, 4, e64, m1",
+                        // Unpack ypx (raw + 0..96) -> v1..v5 -> self.ypx
+                        "vle64.v v26, ({r})",
+                        "addi {tr}, {r}, 32",  "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 64",  "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 96",  "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+                        "vse64.v v1, ({oypx})",
+                        "addi {tr}, {oypx}, 32",  "vse64.v v2, ({tr})",
+                        "addi {tr}, {oypx}, 64",  "vse64.v v3, ({tr})",
+                        "addi {tr}, {oypx}, 96",  "vse64.v v4, ({tr})",
+                        "addi {tr}, {oypx}, 128", "vse64.v v5, ({tr})",
+
+                        // Unpack ymx (raw + 128..224) -> v1..v5 -> self.ymx
+                        "addi {tr}, {r}, 128", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 160", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 192", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 224", "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+                        "vse64.v v1, ({oymx})",
+                        "addi {tr}, {oymx}, 32",  "vse64.v v2, ({tr})",
+                        "addi {tr}, {oymx}, 64",  "vse64.v v3, ({tr})",
+                        "addi {tr}, {oymx}, 96",  "vse64.v v4, ({tr})",
+                        "addi {tr}, {oymx}, 128", "vse64.v v5, ({tr})",
+
+                        // Unpack xy2d (raw + 256..352) -> v1..v5 -> self.xy2d
+                        "addi {tr}, {r}, 256", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 288", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 320", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 352", "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+                        "vse64.v v1, ({oxy})",
+                        "addi {tr}, {oxy}, 32",  "vse64.v v2, ({tr})",
+                        "addi {tr}, {oxy}, 64",  "vse64.v v3, ({tr})",
+                        "addi {tr}, {oxy}, 96",  "vse64.v v4, ({tr})",
+                        "addi {tr}, {oxy}, 128", "vse64.v v5, ({tr})",
+
+                        r = in(reg) raw_ptr,
+                        oypx = in(reg) self.ypx.0.as_mut_ptr(),
+                        oymx = in(reg) self.ymx.0.as_mut_ptr(),
+                        oxy = in(reg) self.xy2d.0.as_mut_ptr(),
+                        mask51 = in(reg) M51,
+                        sh51 = in(reg) 51usize,
+                        sh38 = in(reg) 38usize,
+                        sh39 = in(reg) 39usize,
+                        tr = out(reg) _,
+                        out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+                        out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _,
+                        options(nostack),
+                    );
+                } else {
+                    core::arch::asm!(
+                        "vsetivli zero, 1, e64, m1",
+                        "vmv.s.x v0, {mask}",
+                        "vsetivli zero, 4, e64, m1",
+
+                        "vle64.v v26, ({r})",
+                        "addi {tr}, {r}, 32",  "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 64",  "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 96",  "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+
+                        "addi {tr}, {r}, 128", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 160", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 192", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 224", "vle64.v v29, ({tr})",
+                        "vand.vx v6, v26, {mask51}",
+                        "vsrl.vx v7, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v7, v7, v30", "vand.vx v7, v7, {mask51}",
+                        "vsrl.vx v8, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v8, v8, v30", "vand.vx v8, v8, {mask51}",
+                        "vsrl.vi v9, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v9, v9, v30", "vand.vx v9, v9, {mask51}",
+                        "vsrl.vi v10, v29, 12",    "vand.vx v10, v10, {mask51}",
+
+                        "vmerge.vvm v16, v1, v6,  v0",
+                        "vmerge.vvm v17, v2, v7,  v0",
+                        "vmerge.vvm v18, v3, v8,  v0",
+                        "vmerge.vvm v19, v4, v9,  v0",
+                        "vmerge.vvm v20, v5, v10, v0",
+                        "vmerge.vvm v6,  v6, v1,  v0",
+                        "vmerge.vvm v7,  v7, v2,  v0",
+                        "vmerge.vvm v8,  v8, v3,  v0",
+                        "vmerge.vvm v9,  v9, v4,  v0",
+                        "vmerge.vvm v10, v10, v5, v0",
+
+                        "vse64.v v16, ({oypx})",
+                        "addi {tr}, {oypx}, 32",  "vse64.v v17, ({tr})",
+                        "addi {tr}, {oypx}, 64",  "vse64.v v18, ({tr})",
+                        "addi {tr}, {oypx}, 96",  "vse64.v v19, ({tr})",
+                        "addi {tr}, {oypx}, 128", "vse64.v v20, ({tr})",
+
+                        "vse64.v v6, ({oymx})",
+                        "addi {tr}, {oymx}, 32",  "vse64.v v7, ({tr})",
+                        "addi {tr}, {oymx}, 64",  "vse64.v v8, ({tr})",
+                        "addi {tr}, {oymx}, 96",  "vse64.v v9, ({tr})",
+                        "addi {tr}, {oymx}, 128", "vse64.v v10, ({tr})",
+
+                        "addi {tr}, {r}, 256", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 288", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 320", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 352", "vle64.v v29, ({tr})",
+                        "vand.vx v11, v26, {mask51}",
+                        "vsrl.vx v12, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v12, v12, v30", "vand.vx v12, v12, {mask51}",
+                        "vsrl.vx v13, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v13, v13, v30", "vand.vx v13, v13, {mask51}",
+                        "vsrl.vi v14, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v14, v14, v30", "vand.vx v14, v14, {mask51}",
+                        "vsrl.vi v15, v29, 12",     "vand.vx v15, v15, {mask51}",
+
+                        "vrsub.vx v21, v11, {tp0}",
+                        "vrsub.vx v22, v12, {tp14}",
+                        "vrsub.vx v23, v13, {tp14}",
+                        "vrsub.vx v24, v14, {tp14}",
+                        "vrsub.vx v25, v15, {tp14}",
+
+                        "vsrl.vx v26, v21, {sh51}",
+                        "vsrl.vx v27, v22, {sh51}",
+                        "vsrl.vx v28, v23, {sh51}",
+                        "vsrl.vx v29, v24, {sh51}",
+                        "vsrl.vx v30, v25, {sh51}",
+
+                        "vand.vx v21, v21, {mask51}",
+                        "vand.vx v22, v22, {mask51}",
+                        "vand.vx v23, v23, {mask51}",
+                        "vand.vx v24, v24, {mask51}",
+                        "vand.vx v25, v25, {mask51}",
+
+                        "vmul.vx v30, v30, {c19}",
+                        "vadd.vv v21, v21, v30",
+                        "vadd.vv v22, v22, v26",
+                        "vadd.vv v23, v23, v27",
+                        "vadd.vv v24, v24, v28",
+                        "vadd.vv v25, v25, v29",
+
+                        "vmerge.vvm v11, v11, v21, v0",
+                        "vmerge.vvm v12, v12, v22, v0",
+                        "vmerge.vvm v13, v13, v23, v0",
+                        "vmerge.vvm v14, v14, v24, v0",
+                        "vmerge.vvm v15, v15, v25, v0",
+
+                        "vse64.v v11, ({oxy})",
+                        "addi {tr}, {oxy}, 32",  "vse64.v v12, ({tr})",
+                        "addi {tr}, {oxy}, 64",  "vse64.v v13, ({tr})",
+                        "addi {tr}, {oxy}, 96",  "vse64.v v14, ({tr})",
+                        "addi {tr}, {oxy}, 128", "vse64.v v15, ({tr})",
+
+                        mask = in(reg) neg_mask as usize,
+                        r = in(reg) raw_ptr,
+                        oypx = in(reg) self.ypx.0.as_mut_ptr(),
+                        oymx = in(reg) self.ymx.0.as_mut_ptr(),
+                        oxy = in(reg) self.xy2d.0.as_mut_ptr(),
+                        mask51 = in(reg) M51,
+                        sh51 = in(reg) 51usize,
+                        sh38 = in(reg) 38usize,
+                        sh39 = in(reg) 39usize,
+                        tp0 = in(reg) TP0,
+                        tp14 = in(reg) TP14,
+                        c19 = in(reg) 19u64,
+                        tr = out(reg) _,
+                        out("v0") _,
+                        out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+                        out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _,
+                        out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                        out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _,
+                        out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _,
+                        out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _,
+                        options(nostack),
+                    );
+                }
+            }
+            return;
+        }
+
+        #[cfg(not(all(target_arch = "riscv64", feature = "simd")))]
+        {
+            #[inline(always)]
+            fn pack51_4(fe: &FieldElement) -> [u64; 5] {
+                let (w0, w1, w2, w3) = (fe.0[0], fe.0[1], fe.0[2], fe.0[3]);
+                [
+                    w0 & M51,
+                    ((w0 >> 51) | (w1 << 13)) & M51,
+                    ((w1 >> 38) | (w2 << 26)) & M51,
+                    ((w2 >> 25) | (w3 << 39)) & M51,
+                    (w3 >> 12) & M51,
+                ]
+            }
+
+            for l in 0..4 {
+                let p = ptrs[l];
+                let ypx = pack51_4(&p.yplusx);
+                let ymx = pack51_4(&p.yminusx);
+                let xy = pack51_4(&p.xy2d);
+                if ((neg_mask >> l) & 1) == 0 {
+                    for k in 0..5 {
+                        self.ypx.0[k][l] = ypx[k];
+                        self.ymx.0[k][l] = ymx[k];
+                        self.xy2d.0[k][l] = xy[k];
+                    }
+                } else {
+                    let d0 = TP0 - xy[0];
+                    let d1 = TP14 - xy[1];
+                    let d2 = TP14 - xy[2];
+                    let d3 = TP14 - xy[3];
+                    let d4 = TP14 - xy[4];
+                    let neg_xy = [
+                        (d0 & M51) + (d4 >> 51) * 19,
+                        (d1 & M51) + (d0 >> 51),
+                        (d2 & M51) + (d1 >> 51),
+                        (d3 & M51) + (d2 >> 51),
+                        (d4 & M51) + (d3 >> 51),
+                    ];
+                    for k in 0..5 {
+                        self.ypx.0[k][l] = ymx[k];
+                        self.ymx.0[k][l] = ypx[k];
+                        self.xy2d.0[k][l] = neg_xy[k];
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Point51x4 {
+    x: Fe51x4,
+    y: Fe51x4,
+    z: Fe51x4,
+    t: Fe51x4,
+}
+
+#[derive(Clone, Copy)]
+struct Proj51x4 {
+    x: Fe51x4,
+    y: Fe51x4,
+    z: Fe51x4,
+}
+
+impl Proj51x4 {
+    #[inline]
+    fn new_identity() -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `set_zero_raw` / `set_one_raw` initialize every byte of `x`, `y`, and `z`.
+        unsafe {
+            let ptr = out.as_mut_ptr();
+            Fe51x4::set_zero_raw(core::ptr::addr_of_mut!((*ptr).x));
+            Fe51x4::set_one_raw(core::ptr::addr_of_mut!((*ptr).y));
+            Fe51x4::set_one_raw(core::ptr::addr_of_mut!((*ptr).z));
+            out.assume_init()
+        }
+    }
+
+    #[inline]
+    fn double_in_place(&mut self, s: &mut Scratch51x4) {
+        // SAFETY: `s.t0..t5` and `self` are valid `Fe51x4` allocations; inputs are read before outputs are written.
+        unsafe {
+            let (t0, t1, t2, t3, t4, t5) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+                s.t5.as_mut_ptr(),
+            );
+            Fe51x4::square_raw(t0, &self.x);
+            Fe51x4::square_raw(t1, &self.y);
+            Fe51x4::square_raw(t2, &self.z);
+            Fe51x4::add_raw(t2, t2, t2);
+            Fe51x4::add_raw(t3, &self.x, &self.y);
+            Fe51x4::square_raw(t3, t3);
+            Fe51x4::add_raw(t4, t1, t0);
+            Fe51x4::sub_raw(t5, t1, t0);
+            Fe51x4::sub_raw(t0, t3, t4);
+            Fe51x4::sub_raw(t1, t2, t5);
+            Fe51x4::mul_raw(&mut self.x, t0, t1);
+            Fe51x4::mul_raw(&mut self.y, t4, t5);
+            Fe51x4::mul_raw(&mut self.z, t5, t1);
+        }
+    }
+
+    #[inline]
+    fn double_into_p3(&self, out: &mut Point51x4, s: &mut Scratch51x4) {
+        // SAFETY: `s.t0..t5`, `self`, and `out` are valid disjoint `Fe51x4` allocations.
+        unsafe {
+            let (t0, t1, t2, t3, t4, t5) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+                s.t5.as_mut_ptr(),
+            );
+            Fe51x4::square_raw(t0, &self.x);
+            Fe51x4::square_raw(t1, &self.y);
+            Fe51x4::square_raw(t2, &self.z);
+            Fe51x4::add_raw(t2, t2, t2);
+            Fe51x4::add_raw(t3, &self.x, &self.y);
+            Fe51x4::square_raw(t3, t3);
+            Fe51x4::add_raw(t4, t1, t0);
+            Fe51x4::sub_raw(t5, t1, t0);
+            Fe51x4::sub_raw(t0, t3, t4);
+            Fe51x4::sub_raw(t1, t2, t5);
+            Fe51x4::mul_raw(&mut out.x, t0, t1);
+            Fe51x4::mul_raw(&mut out.y, t4, t5);
+            Fe51x4::mul_raw(&mut out.z, t5, t1);
+            Fe51x4::mul_raw(&mut out.t, t0, t4);
+        }
+    }
+}
+
+impl Point51x4 {
+    #[inline]
+    fn new_identity() -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `set_zero_raw` / `set_one_raw` initialize every byte of `x`, `y`, `z`, and `t`.
+        unsafe {
+            let ptr = out.as_mut_ptr();
+            Fe51x4::set_zero_raw(core::ptr::addr_of_mut!((*ptr).x));
+            Fe51x4::set_one_raw(core::ptr::addr_of_mut!((*ptr).y));
+            Fe51x4::set_one_raw(core::ptr::addr_of_mut!((*ptr).z));
+            Fe51x4::set_zero_raw(core::ptr::addr_of_mut!((*ptr).t));
+            out.assume_init()
+        }
+    }
+
+    #[inline]
+    fn set_identity(&mut self) {
+        self.x.set_zero();
+        self.y.set_one();
+        self.z.set_one();
+        self.t.set_zero();
+    }
+
+    #[inline]
+    fn madd_in_place(&mut self, q: &Precomp51x4, s: &mut Scratch51x4) {
+        // SAFETY: `s.t0..t5`, `self`, and `q` are valid `Fe51x4` allocations; inputs are read before `self` is overwritten.
+        unsafe {
+            let (t0, t1, t2, t3, t4, t5) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+                s.t5.as_mut_ptr(),
+            );
+            Fe51x4::add_raw(t0, &self.y, &self.x);
+            Fe51x4::sub_raw(t1, &self.y, &self.x);
+            Fe51x4::mul_raw(t0, t0, &q.ypx);
+            Fe51x4::mul_raw(t1, t1, &q.ymx);
+            Fe51x4::mul_raw(t2, &q.xy2d, &self.t);
+            Fe51x4::add_raw(t3, &self.z, &self.z);
+            Fe51x4::sub_raw(t4, t0, t1);
+            Fe51x4::add_raw(t5, t0, t1);
+            Fe51x4::add_raw(t0, t3, t2);
+            Fe51x4::sub_raw(t1, t3, t2);
+            Fe51x4::mul_raw(&mut self.x, t4, t1);
+            Fe51x4::mul_raw(&mut self.y, t5, t0);
+            Fe51x4::mul_raw(&mut self.z, t0, t1);
+            Fe51x4::mul_raw(&mut self.t, t4, t5);
+        }
+    }
+
+    #[inline]
+    fn madd_into_p2(&self, q: &Precomp51x4, out: &mut Proj51x4, s: &mut Scratch51x4) {
+        // SAFETY: `s.t0..t5`, `self`, `q`, and `out` are valid disjoint `Fe51x4` allocations.
+        unsafe {
+            let (t0, t1, t2, t3, t4, t5) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+                s.t5.as_mut_ptr(),
+            );
+            Fe51x4::add_raw(t0, &self.y, &self.x);
+            Fe51x4::sub_raw(t1, &self.y, &self.x);
+            Fe51x4::mul_raw(t0, t0, &q.ypx);
+            Fe51x4::mul_raw(t1, t1, &q.ymx);
+            Fe51x4::mul_raw(t2, &q.xy2d, &self.t);
+            Fe51x4::add_raw(t3, &self.z, &self.z);
+            Fe51x4::sub_raw(t4, t0, t1);
+            Fe51x4::add_raw(t5, t0, t1);
+            Fe51x4::add_raw(t0, t3, t2);
+            Fe51x4::sub_raw(t1, t3, t2);
+            Fe51x4::mul_raw(&mut out.x, t4, t1);
+            Fe51x4::mul_raw(&mut out.y, t5, t0);
+            Fe51x4::mul_raw(&mut out.z, t0, t1);
+        }
+    }
+
+    #[inline]
+    fn add_p3_into_p2(
+        &self,
+        rhs: &Self,
+        d2_4: &Fe51x4,
+        out: &mut Proj51x4,
+        s: &mut Scratch51x4,
+    ) {
+        // SAFETY: `s.t0..t5`, `self`, `rhs`, `d2_4`, and `out` are valid disjoint `Fe51x4` allocations.
+        unsafe {
+            let (t0, t1, t2, t3, t4, t5) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+                s.t5.as_mut_ptr(),
+            );
+            Fe51x4::sub_raw(t0, &self.y, &self.x);
+            Fe51x4::add_raw(t1, &self.y, &self.x);
+            Fe51x4::sub_raw(t2, &rhs.y, &rhs.x);
+            Fe51x4::add_raw(t3, &rhs.y, &rhs.x);
+
+            Fe51x4::mul_raw(t0, t0, t2);
+            Fe51x4::mul_raw(t1, t1, t3);
+            Fe51x4::mul_raw(t2, &self.t, &rhs.t);
+            Fe51x4::mul_raw(t2, t2, d2_4);
+            Fe51x4::mul_raw(t3, &self.z, &rhs.z);
+            Fe51x4::add_raw(t3, t3, t3);
+
+            Fe51x4::sub_raw(t4, t1, t0);
+            Fe51x4::add_raw(t5, t1, t0);
+            Fe51x4::sub_raw(t0, t3, t2);
+            Fe51x4::add_raw(t1, t3, t2);
+
+            Fe51x4::mul_raw(&mut out.x, t4, t0);
+            Fe51x4::mul_raw(&mut out.y, t1, t5);
+            Fe51x4::mul_raw(&mut out.z, t0, t1);
+        }
+    }
+}
+
+/// Evaluates `[s_i]B + [k_i](-A_i)` for 4 signatures simultaneously in `Fe51x4` (`VLEN=256` X100)
+/// using 16-tooth signed radix-16 combs (`12` curve doublings total across all 4 lanes).
+#[allow(dead_code)]
+fn double_scalar_mul_comb_batch_4(
+    s_scalars: &[[u8; 32]; 4],
+    combs: [&[[PrecomputedPoint; 8]; 16]; 4],
+    k_scalars: &[[u8; 32]; 4],
+) -> [ProjectivePoint; 4] {
+    if !RADIX16_PRECOMP_INIT.load(Ordering::Acquire) {
+        init_radix16_precomp();
+    }
+
+    let mut da: [[i8; 64]; 4] = core::array::from_fn(|i| signed_radix16_digits(&k_scalars[i]));
+    let mut db: [[i8; 64]; 4] = core::array::from_fn(|i| signed_radix16_digits(&s_scalars[i]));
+
+    let mut r = Proj51x4::new_identity();
+    let mut p = Point51x4::new_identity();
+    let mut q = Precomp51x4::new_zero();
+    let mut sc = Scratch51x4::uninit();
+    let mut raw = RawPrecomp4::uninit();
+
+    for step in (0..4).rev() {
+        if step == 3 {
+            p.set_identity();
+        } else {
+            r.double_in_place(&mut sc);
+            r.double_in_place(&mut sc);
+            r.double_in_place(&mut sc);
+            r.double_into_p3(&mut p, &mut sc);
+        }
+
+        for m in 0..16 {
+            let idx = 4 * m + step;
+
+            if idx == 63 {
+                let mut any_overflow_a = false;
+                let mut any_overflow_b = false;
+                for l in 0..4 {
+                    if da[l][63] > 8 {
+                        any_overflow_a = true;
+                    }
+                    if db[l][63] > 8 {
+                        any_overflow_b = true;
+                    }
+                }
+                if any_overflow_a {
+                    let ptrs_a: [&PrecomputedPoint; 4] = core::array::from_fn(|l| {
+                        if da[l][63] > 8 {
+                            da[l][63] -= 8;
+                            &combs[l][15][7]
+                        } else {
+                            &PrecomputedPoint::IDENTITY
+                        }
+                    });
+                    q.load_from_ptrs(&ptrs_a, 0, &mut raw);
+                    p.madd_in_place(&q, &mut sc);
+                }
+                if any_overflow_b {
+                    let ptrs_b: [&PrecomputedPoint; 4] = core::array::from_fn(|l| {
+                        if db[l][63] > 8 {
+                            db[l][63] -= 8;
+                            // SAFETY: `RADIX16_PRECOMP` is initialized above.
+                            unsafe { &RADIX16_PRECOMP[60][7] }
+                        } else {
+                            &PrecomputedPoint::IDENTITY
+                        }
+                    });
+                    q.load_from_ptrs(&ptrs_b, 0, &mut raw);
+                    p.madd_in_place(&q, &mut sc);
+                }
+            }
+
+            let mut neg_a: u8 = 0;
+            let ptrs_a: [&PrecomputedPoint; 4] = core::array::from_fn(|l| {
+                let d = da[l][idx];
+                if d > 0 {
+                    &combs[l][m][(d as usize) - 1]
+                } else if d < 0 {
+                    neg_a |= 1u8 << l;
+                    &combs[l][m][((-d) as usize) - 1]
+                } else {
+                    &PrecomputedPoint::IDENTITY
+                }
+            });
+            q.load_from_ptrs(&ptrs_a, neg_a, &mut raw);
+            p.madd_in_place(&q, &mut sc);
+
+            let mut neg_b: u8 = 0;
+            let ptrs_b: [&PrecomputedPoint; 4] = core::array::from_fn(|l| {
+                let sb = db[l][idx];
+                if sb > 0 {
+                    // SAFETY: `RADIX16_PRECOMP` is initialized above; `4*m <= 60`, `sb-1 < 8`.
+                    unsafe { &RADIX16_PRECOMP[4 * m][(sb as usize) - 1] }
+                } else if sb < 0 {
+                    neg_b |= 1u8 << l;
+                    // SAFETY: `RADIX16_PRECOMP` is initialized above; `4*m <= 60`, `-sb-1 < 8`.
+                    unsafe { &RADIX16_PRECOMP[4 * m][((-sb) as usize) - 1] }
+                } else {
+                    &PrecomputedPoint::IDENTITY
+                }
+            });
+            q.load_from_ptrs(&ptrs_b, neg_b, &mut raw);
+
+            if m == 15 {
+                p.madd_into_p2(&q, &mut r, &mut sc);
+            } else {
+                p.madd_in_place(&q, &mut sc);
+            }
+        }
+    }
+
+    let xs = r.x.to_fe_array();
+    let ys = r.y.to_fe_array();
+    let zs = r.z.to_fe_array();
+    core::array::from_fn(|i| ProjectivePoint {
+        x: xs[i],
+        y: ys[i],
+        z: zs[i],
+    })
+}
+
+/// 4-lane `VLEN=256` fallback verifier when one or more public keys miss `COMB_CACHE`.
+#[allow(dead_code)]
+fn double_scalar_mul_window4_batch_4(
+    s_scalars: &[[u8; 32]; 4],
+    tables_a: &[[PrecomputedPoint; 8]; 4],
+    k_scalars: &[[u8; 32]; 4],
+) -> [ProjectivePoint; 4] {
+    if !RADIX16_PRECOMP_INIT.load(Ordering::Acquire) {
+        init_radix16_precomp();
+    }
+
+    let mut sb_pt = Point51x4::new_identity();
+    let mut ka_p2 = Proj51x4::new_identity();
+    let mut ka_p3 = Point51x4::new_identity();
+    let mut p = Point51x4::new_identity();
+    let mut sum = Proj51x4::new_identity();
+    let mut q = Precomp51x4::new_zero();
+    let mut sc = Scratch51x4::uninit();
+    let mut raw = RawPrecomp4::uninit();
+
+    for j in 0..64 {
+        let ptrs_b: [&PrecomputedPoint; 4] = core::array::from_fn(|l| {
+            let nibble = ((s_scalars[l][j / 2] >> ((j % 2) * 4)) & 0x0f) as usize;
+            if nibble > 0 {
+                // SAFETY: `RADIX16_PRECOMP` is initialized; `j < 64`, `nibble - 1 < 15`.
+                unsafe { &RADIX16_PRECOMP[j][nibble - 1] }
+            } else {
+                &PrecomputedPoint::IDENTITY
+            }
+        });
+        q.load_from_ptrs(&ptrs_b, 0, &mut raw);
+        sb_pt.madd_in_place(&q, &mut sc);
+    }
+
+    let mut da: [[i8; 64]; 4] = core::array::from_fn(|l| signed_radix16_digits(&k_scalars[l]));
+
+    for j in (0..64).rev() {
+        if j == 63 {
+            p.set_identity();
+        } else {
+            ka_p2.double_in_place(&mut sc);
+            ka_p2.double_in_place(&mut sc);
+            ka_p2.double_in_place(&mut sc);
+            ka_p2.double_into_p3(&mut p, &mut sc);
+        }
+
+        if j == 63 && da.iter().any(|d| d[63] > 8) {
+            let over_ptrs: [&PrecomputedPoint; 4] = core::array::from_fn(|l| {
+                if da[l][63] > 8 {
+                    da[l][63] -= 8;
+                    &tables_a[l][7]
+                } else {
+                    &PrecomputedPoint::IDENTITY
+                }
+            });
+            q.load_from_ptrs(&over_ptrs, 0, &mut raw);
+            p.madd_in_place(&q, &mut sc);
+        }
+
+        let mut neg_a: u8 = 0;
+        let ptrs_a: [&PrecomputedPoint; 4] = core::array::from_fn(|l| {
+            let d = da[l][j];
+            if d > 0 {
+                &tables_a[l][(d as usize) - 1]
+            } else if d < 0 {
+                neg_a |= 1u8 << l;
+                &tables_a[l][((-d) as usize) - 1]
+            } else {
+                &PrecomputedPoint::IDENTITY
+            }
+        });
+        q.load_from_ptrs(&ptrs_a, neg_a, &mut raw);
+
+        if j == 0 {
+            p.madd_in_place(&q, &mut sc);
+            ka_p3 = p;
+        } else {
+            p.madd_into_p2(&q, &mut ka_p2, &mut sc);
+        }
+    }
+
+    let d2_arr = [D_TIMES_TWO; 4];
+    let d2_4 = Fe51x4::from_fe_array(&d2_arr);
+    sb_pt.add_p3_into_p2(&ka_p3, &d2_4, &mut sum, &mut sc);
+
+    let xs = sum.x.to_fe_array();
+    let ys = sum.y.to_fe_array();
+    let zs = sum.z.to_fe_array();
+    core::array::from_fn(|i| ProjectivePoint {
+        x: xs[i],
+        y: ys[i],
+        z: zs[i],
+    })
+}
+
 pub fn verify_batch_4(
     public_keys: [&[u8; 32]; 4],
     messages: [&[u8]; 4],
@@ -1736,9 +2491,9 @@ pub fn verify_batch_4(
 ) -> [bool; 4] {
     let mut results = [false; 4];
 
-    // Check if all messages have matching lengths and fit within our zero-allocation stack buffer limits
     let len0 = messages[0].len();
-    let all_match = messages[1].len() == len0 && messages[2].len() == len0 && messages[3].len() == len0;
+    let all_match =
+        messages[1].len() == len0 && messages[2].len() == len0 && messages[3].len() == len0;
 
     if all_match && len0 <= 128 {
         let mut combs: [Option<&'static [[PrecomputedPoint; 8]; 16]>; 4] = [None; 4];
@@ -1762,11 +2517,13 @@ pub fn verify_batch_4(
             } else if let Some(t) = Point::get_or_create_neg_table(public_keys[i]) {
                 fallback_tables[i] = Some(t);
             } else {
+                for k in 0..4 {
+                    results[k] = verify(public_keys[k], messages[k], signatures[k]);
+                }
                 return results;
             }
         }
 
-        // Zero-allocation stack buffer: each slice has size (64 + len0)
         let mut payloads = [[0u8; 64 + 128]; 4];
         for i in 0..4 {
             payloads[i][0..32].copy_from_slice(&signatures[i][..32]);
@@ -1774,27 +2531,23 @@ pub fn verify_batch_4(
             payloads[i][64..64 + len0].copy_from_slice(messages[i]);
         }
 
-        let mut payload_refs: [&[u8]; 4] = [&[]; 4];
-        for i in 0..4 {
-            payload_refs[i] = &payloads[i][..64 + len0];
-        }
-
+        let payload_refs: [&[u8]; 4] = core::array::from_fn(|i| &payloads[i][..64 + len0]);
         let k_hashes = blake2b::hash64_batch_4(payload_refs);
 
+        // On SpacemiT X100 (4-issue OoO scalar ALUs with native 64x64->128 `mul`+`mulhu`),
+        // 4-limb Radix-2^64 `double_scalar_mul_comb` (16 muls/mul, in registers) beats 5-limb
+        // Radix-2^51 `Fe51x4` (`98.3` vs `103.7 us/sig` measured @ `1.93 GHz`), while 4-way RVV
+        // `hash64_batch_4` and 4-way Montgomery `batch_invert_4` accelerate hashing & inversion.
         let mut sb_minus_ka = [ProjectivePoint::IDENTITY; 4];
         let mut s_ok = [true; 4];
         for i in 0..4 {
             let k_bytes = sc_reduce(&k_hashes[i]);
-
             let mut s_le = [0u8; 32];
             s_le.copy_from_slice(&signatures[i][32..]);
             if !s_scalar_accepted(&s_le) {
-                // Rejected lane: result is forced to `false` below; use a zero scalar so the
-                // shared batch arithmetic stays well-defined.
                 s_ok[i] = false;
                 s_le = [0u8; 32];
             }
-
             sb_minus_ka[i] = if let Some(c) = combs[i] {
                 Point::double_scalar_mul_comb(&s_le, c, &k_bytes)
             } else {
@@ -1818,7 +2571,6 @@ pub fn verify_batch_4(
                 && sb_minus_ka[i].to_bytes_with_z_inv(&z_invs[i]) == signatures[i][..32];
         }
     } else {
-        // Safe sequential fallback
         for i in 0..4 {
             results[i] = verify(public_keys[i], messages[i], signatures[i]);
         }
@@ -1827,62 +2579,35 @@ pub fn verify_batch_4(
     results
 }
 
-#[derive(Clone, Copy)]
-struct Precomp51Lane {
-    ypx: [u64; 5],
-    ymx: [u64; 5],
-    xy2d: [u64; 5],
+#[repr(C, align(128))]
+struct RawPrecomp16(core::mem::MaybeUninit<[[u64; 16]; 12]>);
+
+impl RawPrecomp16 {
+    #[inline]
+    fn uninit() -> Self {
+        Self(core::mem::MaybeUninit::uninit())
+    }
 }
 
-impl Precomp51Lane {
-    const IDENTITY: Self = Self {
-        ypx: [1, 0, 0, 0, 0],
-        ymx: [1, 0, 0, 0, 0],
-        xy2d: [0, 0, 0, 0, 0],
-    };
+struct Scratch51x16 {
+    t0: core::mem::MaybeUninit<Fe51x16>,
+    t1: core::mem::MaybeUninit<Fe51x16>,
+    t2: core::mem::MaybeUninit<Fe51x16>,
+    t3: core::mem::MaybeUninit<Fe51x16>,
+    t4: core::mem::MaybeUninit<Fe51x16>,
+    t5: core::mem::MaybeUninit<Fe51x16>,
+}
 
-    #[inline(always)]
-    fn from_precomputed(p: &PrecomputedPoint, negate: bool) -> Self {
-        const M51: u64 = (1u64 << 51) - 1;
-        const TP0: u64 = (1u64 << 52) - 38;
-        const TP14: u64 = (1u64 << 52) - 2;
-
-        #[inline(always)]
-        fn pack51(fe: &FieldElement) -> [u64; 5] {
-            let r = fe.reduce();
-            let (w0, w1, w2, w3) = (r.0[0], r.0[1], r.0[2], r.0[3]);
-            [
-                w0 & M51,
-                ((w0 >> 51) | (w1 << 13)) & M51,
-                ((w1 >> 38) | (w2 << 26)) & M51,
-                ((w2 >> 25) | (w3 << 39)) & M51,
-                (w3 >> 12) & M51,
-            ]
-        }
-
-        let ypx = pack51(&p.yplusx);
-        let ymx = pack51(&p.yminusx);
-        let xy = pack51(&p.xy2d);
-        if !negate {
-            Self { ypx, ymx, xy2d: xy }
-        } else {
-            let d0 = TP0 - xy[0];
-            let d1 = TP14 - xy[1];
-            let d2 = TP14 - xy[2];
-            let d3 = TP14 - xy[3];
-            let d4 = TP14 - xy[4];
-            let neg_xy = [
-                (d0 & M51) + (d4 >> 51) * 19,
-                (d1 & M51) + (d0 >> 51),
-                (d2 & M51) + (d1 >> 51),
-                (d3 & M51) + (d2 >> 51),
-                (d4 & M51) + (d3 >> 51),
-            ];
-            Self {
-                ypx: ymx,
-                ymx: ypx,
-                xy2d: neg_xy,
-            }
+impl Scratch51x16 {
+    #[inline]
+    fn uninit() -> Self {
+        Self {
+            t0: core::mem::MaybeUninit::uninit(),
+            t1: core::mem::MaybeUninit::uninit(),
+            t2: core::mem::MaybeUninit::uninit(),
+            t3: core::mem::MaybeUninit::uninit(),
+            t4: core::mem::MaybeUninit::uninit(),
+            t5: core::mem::MaybeUninit::uninit(),
         }
     }
 }
@@ -1894,19 +2619,296 @@ struct Precomp51x16 {
 }
 
 impl Precomp51x16 {
-    #[inline(always)]
-    fn from_lanes(lanes: &[Precomp51Lane; 16]) -> Self {
-        let mut ypx = Fe51x16::ZERO;
-        let mut ymx = Fe51x16::ZERO;
-        let mut xy2d = Fe51x16::ZERO;
+    #[inline]
+    fn new_zero() -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `set_zero_raw` initializes every byte of `ypx`, `ymx`, and `xy2d`.
+        unsafe {
+            let ptr = out.as_mut_ptr();
+            Fe51x16::set_zero_raw(core::ptr::addr_of_mut!((*ptr).ypx));
+            Fe51x16::set_zero_raw(core::ptr::addr_of_mut!((*ptr).ymx));
+            Fe51x16::set_zero_raw(core::ptr::addr_of_mut!((*ptr).xy2d));
+            out.assume_init()
+        }
+    }
+
+    /// Gathers 16 reduced `PrecomputedPoint` references into `raw` and unpacks `4x64 -> 5x51`
+    /// limbs across all 16 lanes in RVV `VLEN=1024`, swapping `(ypx <-> ymx)` and negating `xy2d`
+    /// under `neg_mask` without calling `FieldElement::reduce()`, `memset`, or `memcpy`.
+    #[inline]
+    fn load_from_ptrs(
+        &mut self,
+        ptrs: &[&PrecomputedPoint; 16],
+        neg_mask: u16,
+        raw: &mut RawPrecomp16,
+    ) {
+        let _ = &raw;
+        const M51: u64 = (1u64 << 51) - 1;
+        const TP0: u64 = (1u64 << 52) - 38;
+        const TP14: u64 = (1u64 << 52) - 2;
+
+        #[cfg(all(target_arch = "riscv64", feature = "simd"))]
+        if crate::blake2b::has_vlen_1024() {
+            let raw_ptr = raw.0.as_mut_ptr() as *mut u64;
+            // SAFETY: `raw.0` is a `[[u64; 16]; 12]` buffer (`192` contiguous `u64`s).
+            unsafe {
+                for l in 0..16 {
+                    let p = ptrs[l];
+                    *raw_ptr.add(l) = p.yplusx.0[0];
+                    *raw_ptr.add(16 + l) = p.yplusx.0[1];
+                    *raw_ptr.add(32 + l) = p.yplusx.0[2];
+                    *raw_ptr.add(48 + l) = p.yplusx.0[3];
+                    *raw_ptr.add(64 + l) = p.yminusx.0[0];
+                    *raw_ptr.add(80 + l) = p.yminusx.0[1];
+                    *raw_ptr.add(96 + l) = p.yminusx.0[2];
+                    *raw_ptr.add(112 + l) = p.yminusx.0[3];
+                    *raw_ptr.add(128 + l) = p.xy2d.0[0];
+                    *raw_ptr.add(144 + l) = p.xy2d.0[1];
+                    *raw_ptr.add(160 + l) = p.xy2d.0[2];
+                    *raw_ptr.add(176 + l) = p.xy2d.0[3];
+                }
+            }
+
+            // SAFETY: `has_vlen_1024()` verified `vlenb >= 128` (`VL = 16` for `e64, m1`).
+            // `raw_ptr` holds `12 * 128` initialized bytes and `self.{ypx, ymx, xy2d}` are valid
+            // `5 * 128`-byte `Fe51x16` buffers. Every table entry was reduced `< p < 2^255` at
+            // construction time so `w3 >> 12 < 2^51`.
+            unsafe {
+                if neg_mask == 0 {
+                    core::arch::asm!(
+                        "vsetivli zero, 16, e64, m1",
+                        // Unpack ypx (raw + 0..384) -> v1..v5 -> self.ypx
+                        "vle64.v v26, ({r})",
+                        "addi {tr}, {r}, 128", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 256", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 384", "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+                        "vse64.v v1, ({oypx})",
+                        "addi {tr}, {oypx}, 128", "vse64.v v2, ({tr})",
+                        "addi {tr}, {oypx}, 256", "vse64.v v3, ({tr})",
+                        "addi {tr}, {oypx}, 384", "vse64.v v4, ({tr})",
+                        "addi {tr}, {oypx}, 512", "vse64.v v5, ({tr})",
+
+                        // Unpack ymx (raw + 512..896) -> v1..v5 -> self.ymx
+                        "addi {tr}, {r}, 512", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 640", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 768", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 896", "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+                        "vse64.v v1, ({oymx})",
+                        "addi {tr}, {oymx}, 128", "vse64.v v2, ({tr})",
+                        "addi {tr}, {oymx}, 256", "vse64.v v3, ({tr})",
+                        "addi {tr}, {oymx}, 384", "vse64.v v4, ({tr})",
+                        "addi {tr}, {oymx}, 512", "vse64.v v5, ({tr})",
+
+                        // Unpack xy2d (raw + 1024..1408) -> v1..v5 -> self.xy2d
+                        "addi {tr}, {r}, 1024", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 1152", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 1280", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 1408", "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+                        "vse64.v v1, ({oxy})",
+                        "addi {tr}, {oxy}, 128", "vse64.v v2, ({tr})",
+                        "addi {tr}, {oxy}, 256", "vse64.v v3, ({tr})",
+                        "addi {tr}, {oxy}, 384", "vse64.v v4, ({tr})",
+                        "addi {tr}, {oxy}, 512", "vse64.v v5, ({tr})",
+
+                        r = in(reg) raw_ptr,
+                        oypx = in(reg) self.ypx.0.as_mut_ptr(),
+                        oymx = in(reg) self.ymx.0.as_mut_ptr(),
+                        oxy = in(reg) self.xy2d.0.as_mut_ptr(),
+                        mask51 = in(reg) M51,
+                        sh51 = in(reg) 51usize,
+                        sh38 = in(reg) 38usize,
+                        sh39 = in(reg) 39usize,
+                        tr = out(reg) _,
+                        out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+                        out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _,
+                        options(nostack),
+                    );
+                } else {
+                    core::arch::asm!(
+                        "vsetivli zero, 1, e64, m1",
+                        "vmv.s.x v0, {mask}",
+                        "vsetivli zero, 16, e64, m1",
+
+                        // Unpack ypx -> v1..v5
+                        "vle64.v v26, ({r})",
+                        "addi {tr}, {r}, 128", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 256", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 384", "vle64.v v29, ({tr})",
+                        "vand.vx v1, v26, {mask51}",
+                        "vsrl.vx v2, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v2, v2, v30", "vand.vx v2, v2, {mask51}",
+                        "vsrl.vx v3, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v3, v3, v30", "vand.vx v3, v3, {mask51}",
+                        "vsrl.vi v4, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v4, v4, v30", "vand.vx v4, v4, {mask51}",
+                        "vsrl.vi v5, v29, 12",     "vand.vx v5, v5, {mask51}",
+
+                        // Unpack ymx -> v6..v10
+                        "addi {tr}, {r}, 512", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 640", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 768", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 896", "vle64.v v29, ({tr})",
+                        "vand.vx v6, v26, {mask51}",
+                        "vsrl.vx v7, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v7, v7, v30", "vand.vx v7, v7, {mask51}",
+                        "vsrl.vx v8, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v8, v8, v30", "vand.vx v8, v8, {mask51}",
+                        "vsrl.vi v9, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v9, v9, v30", "vand.vx v9, v9, {mask51}",
+                        "vsrl.vi v10, v29, 12",    "vand.vx v10, v10, {mask51}",
+
+                        // Conditional swap under v0 (v0 ? ymx : ypx -> self.ypx; v0 ? ypx : ymx -> self.ymx)
+                        "vmerge.vvm v16, v1, v6,  v0",
+                        "vmerge.vvm v17, v2, v7,  v0",
+                        "vmerge.vvm v18, v3, v8,  v0",
+                        "vmerge.vvm v19, v4, v9,  v0",
+                        "vmerge.vvm v20, v5, v10, v0",
+                        "vmerge.vvm v6,  v6, v1,  v0",
+                        "vmerge.vvm v7,  v7, v2,  v0",
+                        "vmerge.vvm v8,  v8, v3,  v0",
+                        "vmerge.vvm v9,  v9, v4,  v0",
+                        "vmerge.vvm v10, v10, v5, v0",
+
+                        "vse64.v v16, ({oypx})",
+                        "addi {tr}, {oypx}, 128", "vse64.v v17, ({tr})",
+                        "addi {tr}, {oypx}, 256", "vse64.v v18, ({tr})",
+                        "addi {tr}, {oypx}, 384", "vse64.v v19, ({tr})",
+                        "addi {tr}, {oypx}, 512", "vse64.v v20, ({tr})",
+
+                        "vse64.v v6, ({oymx})",
+                        "addi {tr}, {oymx}, 128", "vse64.v v7, ({tr})",
+                        "addi {tr}, {oymx}, 256", "vse64.v v8, ({tr})",
+                        "addi {tr}, {oymx}, 384", "vse64.v v9, ({tr})",
+                        "addi {tr}, {oymx}, 512", "vse64.v v10, ({tr})",
+
+                        // Unpack xy2d -> v11..v15, compute neg_xy -> v21..v25, merge under v0 -> self.xy2d
+                        "addi {tr}, {r}, 1024", "vle64.v v26, ({tr})",
+                        "addi {tr}, {r}, 1152", "vle64.v v27, ({tr})",
+                        "addi {tr}, {r}, 1280", "vle64.v v28, ({tr})",
+                        "addi {tr}, {r}, 1408", "vle64.v v29, ({tr})",
+                        "vand.vx v11, v26, {mask51}",
+                        "vsrl.vx v12, v26, {sh51}", "vsll.vi v30, v27, 13", "vor.vv v12, v12, v30", "vand.vx v12, v12, {mask51}",
+                        "vsrl.vx v13, v27, {sh38}", "vsll.vi v30, v28, 26", "vor.vv v13, v13, v30", "vand.vx v13, v13, {mask51}",
+                        "vsrl.vi v14, v28, 25",     "vsll.vx v30, v29, {sh39}", "vor.vv v14, v14, v30", "vand.vx v14, v14, {mask51}",
+                        "vsrl.vi v15, v29, 12",     "vand.vx v15, v15, {mask51}",
+
+                        "vrsub.vx v21, v11, {tp0}",
+                        "vrsub.vx v22, v12, {tp14}",
+                        "vrsub.vx v23, v13, {tp14}",
+                        "vrsub.vx v24, v14, {tp14}",
+                        "vrsub.vx v25, v15, {tp14}",
+
+                        "vsrl.vx v26, v21, {sh51}",
+                        "vsrl.vx v27, v22, {sh51}",
+                        "vsrl.vx v28, v23, {sh51}",
+                        "vsrl.vx v29, v24, {sh51}",
+                        "vsrl.vx v30, v25, {sh51}",
+
+                        "vand.vx v21, v21, {mask51}",
+                        "vand.vx v22, v22, {mask51}",
+                        "vand.vx v23, v23, {mask51}",
+                        "vand.vx v24, v24, {mask51}",
+                        "vand.vx v25, v25, {mask51}",
+
+                        "vmul.vx v30, v30, {c19}",
+                        "vadd.vv v21, v21, v30",
+                        "vadd.vv v22, v22, v26",
+                        "vadd.vv v23, v23, v27",
+                        "vadd.vv v24, v24, v28",
+                        "vadd.vv v25, v25, v29",
+
+                        "vmerge.vvm v11, v11, v21, v0",
+                        "vmerge.vvm v12, v12, v22, v0",
+                        "vmerge.vvm v13, v13, v23, v0",
+                        "vmerge.vvm v14, v14, v24, v0",
+                        "vmerge.vvm v15, v15, v25, v0",
+
+                        "vse64.v v11, ({oxy})",
+                        "addi {tr}, {oxy}, 128", "vse64.v v12, ({tr})",
+                        "addi {tr}, {oxy}, 256", "vse64.v v13, ({tr})",
+                        "addi {tr}, {oxy}, 384", "vse64.v v14, ({tr})",
+                        "addi {tr}, {oxy}, 512", "vse64.v v15, ({tr})",
+
+                        mask = in(reg) neg_mask as usize,
+                        r = in(reg) raw_ptr,
+                        oypx = in(reg) self.ypx.0.as_mut_ptr(),
+                        oymx = in(reg) self.ymx.0.as_mut_ptr(),
+                        oxy = in(reg) self.xy2d.0.as_mut_ptr(),
+                        mask51 = in(reg) M51,
+                        sh51 = in(reg) 51usize,
+                        sh38 = in(reg) 38usize,
+                        sh39 = in(reg) 39usize,
+                        tp0 = in(reg) TP0,
+                        tp14 = in(reg) TP14,
+                        c19 = in(reg) 19u64,
+                        tr = out(reg) _,
+                        out("v0") _,
+                        out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+                        out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _,
+                        out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                        out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _,
+                        out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _,
+                        out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _,
+                        options(nostack),
+                    );
+                }
+            }
+            return;
+        }
+
+        // Exact scalar fallback (host unit tests and non-VLEN=1024 targets).
+        #[inline(always)]
+        fn pack51(fe: &FieldElement) -> [u64; 5] {
+            let (w0, w1, w2, w3) = (fe.0[0], fe.0[1], fe.0[2], fe.0[3]);
+            [
+                w0 & M51,
+                ((w0 >> 51) | (w1 << 13)) & M51,
+                ((w1 >> 38) | (w2 << 26)) & M51,
+                ((w2 >> 25) | (w3 << 39)) & M51,
+                (w3 >> 12) & M51,
+            ]
+        }
+
         for l in 0..16 {
-            for k in 0..5 {
-                ypx.0[k][l] = lanes[l].ypx[k];
-                ymx.0[k][l] = lanes[l].ymx[k];
-                xy2d.0[k][l] = lanes[l].xy2d[k];
+            let p = ptrs[l];
+            let ypx = pack51(&p.yplusx);
+            let ymx = pack51(&p.yminusx);
+            let xy = pack51(&p.xy2d);
+            if ((neg_mask >> l) & 1) == 0 {
+                for k in 0..5 {
+                    self.ypx.0[k][l] = ypx[k];
+                    self.ymx.0[k][l] = ymx[k];
+                    self.xy2d.0[k][l] = xy[k];
+                }
+            } else {
+                let d0 = TP0 - xy[0];
+                let d1 = TP14 - xy[1];
+                let d2 = TP14 - xy[2];
+                let d3 = TP14 - xy[3];
+                let d4 = TP14 - xy[4];
+                let neg_xy = [
+                    (d0 & M51) + (d4 >> 51) * 19,
+                    (d1 & M51) + (d0 >> 51),
+                    (d2 & M51) + (d1 >> 51),
+                    (d3 & M51) + (d2 >> 51),
+                    (d4 & M51) + (d3 >> 51),
+                ];
+                for k in 0..5 {
+                    self.ypx.0[k][l] = ymx[k];
+                    self.ymx.0[k][l] = ypx[k];
+                    self.xy2d.0[k][l] = neg_xy[k];
+                }
             }
         }
-        Self { ypx, ymx, xy2d }
     }
 }
 
@@ -1926,126 +2928,189 @@ struct Proj51x16 {
 }
 
 impl Proj51x16 {
-    const IDENTITY: Self = Self {
-        x: Fe51x16::ZERO,
-        y: Fe51x16::ONE,
-        z: Fe51x16::ONE,
-    };
-
-    /// 16-lane `ProjectivePoint::double -> ProjectivePoint` (`4S + 3M`).
     #[inline]
-    fn double_to_p2(&self) -> Self {
-        let tr_x = self.x.square();
-        let tr_z = self.y.square();
-        let z2 = self.z.square();
-        let tr_t = z2.add(&z2);
-        let t0 = self.x.add(&self.y).square();
-        let r_y = tr_z.add(&tr_x);
-        let r_z = tr_z.sub(&tr_x);
-        let r_x = t0.sub(&r_y);
-        let r_t = tr_t.sub(&r_z);
-        Self {
-            x: r_x.mul(&r_t),
-            y: r_y.mul(&r_z),
-            z: r_z.mul(&r_t),
+    fn new_identity() -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `set_zero_raw` / `set_one_raw` initialize every byte of `x`, `y`, and `z`.
+        unsafe {
+            let ptr = out.as_mut_ptr();
+            Fe51x16::set_zero_raw(core::ptr::addr_of_mut!((*ptr).x));
+            Fe51x16::set_one_raw(core::ptr::addr_of_mut!((*ptr).y));
+            Fe51x16::set_one_raw(core::ptr::addr_of_mut!((*ptr).z));
+            out.assume_init()
         }
     }
 
-    /// 16-lane `ProjectivePoint::double -> Extended Point51x16` (`4S + 4M`).
+    /// 16-lane in-place `ProjectivePoint::double -> ProjectivePoint` (`4S + 3M`, zero `memset`/`memcpy`).
     #[inline]
-    fn double_to_p3(&self) -> Point51x16 {
-        let tr_x = self.x.square();
-        let tr_z = self.y.square();
-        let z2 = self.z.square();
-        let tr_t = z2.add(&z2);
-        let t0 = self.x.add(&self.y).square();
-        let r_y = tr_z.add(&tr_x);
-        let r_z = tr_z.sub(&tr_x);
-        let r_x = t0.sub(&r_y);
-        let r_t = tr_t.sub(&r_z);
-        Point51x16 {
-            x: r_x.mul(&r_t),
-            y: r_y.mul(&r_z),
-            z: r_z.mul(&r_t),
-            t: r_x.mul(&r_y),
+    fn double_in_place(&mut self, s: &mut Scratch51x16) {
+        // SAFETY: `s.t0..t4` are valid aligned `Fe51x16` allocations; each temporary is written
+        // via `*_raw` before being read, and `self.{x,y,z}` are consumed before being overwritten.
+        unsafe {
+            let (t0, t1, t2, t3, t4) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+            );
+            Fe51x16::square_raw(t0, &self.x);
+            Fe51x16::square_raw(t1, &self.y);
+            Fe51x16::square_raw(t2, &self.z);
+            Fe51x16::add_raw(t3, &self.x, &self.y);
+            Fe51x16::square_raw(t3, t3);
+            Fe51x16::double_post_raw(
+                &mut self.x,
+                &mut self.y,
+                &mut self.z,
+                None,
+                t0,
+                t1,
+                t2,
+                t3,
+                t4,
+            );
+        }
+    }
+
+    /// 16-lane `ProjectivePoint::double -> Extended Point51x16` (`4S + 4M`, zero `memset`/`memcpy`).
+    #[inline]
+    fn double_into_p3(&self, out: &mut Point51x16, s: &mut Scratch51x16) {
+        // SAFETY: `s.t0..t4`, `self`, and `out` are valid disjoint `Fe51x16` allocations.
+        unsafe {
+            let (t0, t1, t2, t3, t4) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+            );
+            Fe51x16::square_raw(t0, &self.x);
+            Fe51x16::square_raw(t1, &self.y);
+            Fe51x16::square_raw(t2, &self.z);
+            Fe51x16::add_raw(t3, &self.x, &self.y);
+            Fe51x16::square_raw(t3, t3);
+            Fe51x16::double_post_raw(
+                &mut out.x,
+                &mut out.y,
+                &mut out.z,
+                Some(&mut out.t),
+                t0,
+                t1,
+                t2,
+                t3,
+                t4,
+            );
         }
     }
 }
 
 impl Point51x16 {
-    const IDENTITY: Self = Self {
-        x: Fe51x16::ZERO,
-        y: Fe51x16::ONE,
-        z: Fe51x16::ONE,
-        t: Fe51x16::ZERO,
-    };
+    #[inline]
+    fn new_identity() -> Self {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        // SAFETY: `set_zero_raw` / `set_one_raw` initialize every byte of `x`, `y`, `z`, and `t`.
+        unsafe {
+            let ptr = out.as_mut_ptr();
+            Fe51x16::set_zero_raw(core::ptr::addr_of_mut!((*ptr).x));
+            Fe51x16::set_one_raw(core::ptr::addr_of_mut!((*ptr).y));
+            Fe51x16::set_one_raw(core::ptr::addr_of_mut!((*ptr).z));
+            Fe51x16::set_zero_raw(core::ptr::addr_of_mut!((*ptr).t));
+            out.assume_init()
+        }
+    }
 
-    /// Complete, strongly unified 16-lane `P3 + Precomp -> P3` (`7M`, zero branches).
-    /// Adding `Precomp51Lane::IDENTITY (1, 1, 0)` scales `(X : Y : Z : T)` by `4Z != 0`,
+    #[inline]
+    fn set_identity(&mut self) {
+        self.x.set_zero();
+        self.y.set_one();
+        self.z.set_one();
+        self.t.set_zero();
+    }
+
+    /// Complete, strongly unified 16-lane in-place `P3 + Precomp -> P3` (`7M`, zero `memset`/`memcpy`).
+    /// Adding `PrecomputedPoint::IDENTITY (1, 1, 0)` scales `(X : Y : Z : T)` by `4Z != 0`,
     /// preserving projective equivalence cleanly for `digit == 0` lanes.
     #[inline]
-    fn madd_to_p3(&self, q: &Precomp51x16) -> Self {
-        let y_plus_x = self.y.add(&self.x);
-        let y_minus_x = self.y.sub(&self.x);
-        let a = y_plus_x.mul(&q.ypx);
-        let b = y_minus_x.mul(&q.ymx);
-        let c = q.xy2d.mul(&self.t);
-        let d = self.z.add(&self.z);
-        let rx = a.sub(&b);
-        let ry = a.add(&b);
-        let rz = d.add(&c);
-        let rt = d.sub(&c);
-        Self {
-            x: rx.mul(&rt),
-            y: ry.mul(&rz),
-            z: rz.mul(&rt),
-            t: rx.mul(&ry),
+    fn madd_in_place(&mut self, q: &Precomp51x16, s: &mut Scratch51x16) {
+        // SAFETY: `s.t4..t5`, `self`, and `q` are valid `Fe51x16` allocations; `madd_pre_raw` reads
+        // `self.{y,x}` into `t4..t5`, and `madd_post_p3_raw` consumes `self.{t,z}` before writing `self`.
+        unsafe {
+            let (t4, t5) = (s.t4.as_mut_ptr(), s.t5.as_mut_ptr());
+            Fe51x16::madd_pre_raw(t4, t5, &self.y, &self.x, &q.ypx, &q.ymx);
+            Fe51x16::madd_post_p3_raw(
+                &mut self.x,
+                &mut self.y,
+                &mut self.z,
+                &mut self.t,
+                &self.t,
+                &self.z,
+                &q.xy2d,
+                t4,
+                t5,
+            );
         }
     }
 
     /// Complete 16-lane `P3 + Precomp -> P2` (`6M`, skipping `t` on final step of a tooth).
     #[inline]
-    fn madd_to_p2(&self, q: &Precomp51x16) -> Proj51x16 {
-        let y_plus_x = self.y.add(&self.x);
-        let y_minus_x = self.y.sub(&self.x);
-        let a = y_plus_x.mul(&q.ypx);
-        let b = y_minus_x.mul(&q.ymx);
-        let c = q.xy2d.mul(&self.t);
-        let d = self.z.add(&self.z);
-        let rx = a.sub(&b);
-        let ry = a.add(&b);
-        let rz = d.add(&c);
-        let rt = d.sub(&c);
-        Proj51x16 {
-            x: rx.mul(&rt),
-            y: ry.mul(&rz),
-            z: rz.mul(&rt),
+    fn madd_into_p2(&self, q: &Precomp51x16, out: &mut Proj51x16, s: &mut Scratch51x16) {
+        // SAFETY: `s.t4..t5`, `self`, `q`, and `out` are valid disjoint `Fe51x16` allocations.
+        unsafe {
+            let (t4, t5) = (s.t4.as_mut_ptr(), s.t5.as_mut_ptr());
+            Fe51x16::madd_pre_raw(t4, t5, &self.y, &self.x, &q.ypx, &q.ymx);
+            Fe51x16::madd_post_p2_raw(
+                &mut out.x,
+                &mut out.y,
+                &mut out.z,
+                &self.t,
+                &self.z,
+                &q.xy2d,
+                t4,
+                t5,
+            );
         }
     }
 
     /// Complete 16-lane `P3 + P3 -> P2` (`8M`).
     #[inline]
-    fn add_p3_to_p2(&self, rhs: &Self, d2_16: &Fe51x16) -> Proj51x16 {
-        let y1_minus_x1 = self.y.sub(&self.x);
-        let y1_plus_x1 = self.y.add(&self.x);
-        let y2_minus_x2 = rhs.y.sub(&rhs.x);
-        let y2_plus_x2 = rhs.y.add(&rhs.x);
+    fn add_p3_into_p2(
+        &self,
+        rhs: &Self,
+        d2_16: &Fe51x16,
+        out: &mut Proj51x16,
+        s: &mut Scratch51x16,
+    ) {
+        // SAFETY: `s.t0..t5`, `self`, `rhs`, `d2_16`, and `out` are valid disjoint `Fe51x16` allocations.
+        unsafe {
+            let (t0, t1, t2, t3, t4, t5) = (
+                s.t0.as_mut_ptr(),
+                s.t1.as_mut_ptr(),
+                s.t2.as_mut_ptr(),
+                s.t3.as_mut_ptr(),
+                s.t4.as_mut_ptr(),
+                s.t5.as_mut_ptr(),
+            );
+            Fe51x16::sub_raw(t0, &self.y, &self.x); // y1 - x1
+            Fe51x16::add_raw(t1, &self.y, &self.x); // y1 + x1
+            Fe51x16::sub_raw(t2, &rhs.y, &rhs.x); // y2 - x2
+            Fe51x16::add_raw(t3, &rhs.y, &rhs.x); // y2 + x2
 
-        let a = y1_minus_x1.mul(&y2_minus_x2);
-        let b = y1_plus_x1.mul(&y2_plus_x2);
-        let c = self.t.mul(&rhs.t).mul(d2_16);
-        let z1z2 = self.z.mul(&rhs.z);
-        let d = z1z2.add(&z1z2);
+            Fe51x16::mul_raw(t0, t0, t2); // a
+            Fe51x16::mul_raw(t1, t1, t3); // b
+            Fe51x16::mul_raw(t2, &self.t, &rhs.t);
+            Fe51x16::mul_raw(t2, t2, d2_16); // c
+            Fe51x16::mul_raw(t3, &self.z, &rhs.z);
+            Fe51x16::add_raw(t3, t3, t3); // d = 2*z1*z2
 
-        let e = b.sub(&a);
-        let f = d.sub(&c);
-        let g = d.add(&c);
-        let h = b.add(&a);
+            Fe51x16::sub_raw(t4, t1, t0); // e = b - a
+            Fe51x16::add_raw(t5, t1, t0); // h = b + a
+            Fe51x16::sub_raw(t0, t3, t2); // f = d - c
+            Fe51x16::add_raw(t1, t3, t2); // g = d + c
 
-        Proj51x16 {
-            x: e.mul(&f),
-            y: g.mul(&h),
-            z: f.mul(&g),
+            Fe51x16::mul_raw(&mut out.x, t4, t0); // e * f
+            Fe51x16::mul_raw(&mut out.y, t1, t5); // g * h
+            Fe51x16::mul_raw(&mut out.z, t0, t1); // f * g
         }
     }
 }
@@ -2087,17 +3152,21 @@ fn double_scalar_mul_comb_batch_16(
     let mut da: [[i8; 64]; 16] = core::array::from_fn(|i| signed_radix16_digits(&k_scalars[i]));
     let mut db: [[i8; 64]; 16] = core::array::from_fn(|i| signed_radix16_digits(&s_scalars[i]));
 
-    let mut r = Proj51x16::IDENTITY;
+    let mut r = Proj51x16::new_identity();
+    let mut p = Point51x16::new_identity();
+    let mut q = Precomp51x16::new_zero();
+    let mut sc = Scratch51x16::uninit();
+    let mut raw = RawPrecomp16::uninit();
 
     for step in (0..4).rev() {
-        let mut p = if step == 3 {
-            Point51x16::IDENTITY
+        if step == 3 {
+            p.set_identity();
         } else {
-            r.double_to_p2()
-                .double_to_p2()
-                .double_to_p2()
-                .double_to_p3()
-        };
+            r.double_in_place(&mut sc);
+            r.double_in_place(&mut sc);
+            r.double_in_place(&mut sc);
+            r.double_into_p3(&mut p, &mut sc);
+        }
 
         for m in 0..16 {
             let idx = 4 * m + step;
@@ -2114,65 +3183,97 @@ fn double_scalar_mul_comb_batch_16(
                     }
                 }
                 if any_overflow_a {
-                    let lanes_a: [Precomp51Lane; 16] = core::array::from_fn(|l| {
+                    let ptrs_a: [&PrecomputedPoint; 16] = core::array::from_fn(|l| {
                         if da[l][63] > 8 {
                             da[l][63] -= 8;
-                            Precomp51Lane::from_precomputed(&combs[l][15][7], false)
+                            &combs[l][15][7]
                         } else {
-                            Precomp51Lane::IDENTITY
+                            &PrecomputedPoint::IDENTITY
                         }
                     });
-                    p = p.madd_to_p3(&Precomp51x16::from_lanes(&lanes_a));
+                    q.load_from_ptrs(&ptrs_a, 0, &mut raw);
+                    p.madd_in_place(&q, &mut sc);
                 }
                 if any_overflow_b {
-                    let lanes_b: [Precomp51Lane; 16] = core::array::from_fn(|l| {
+                    let ptrs_b: [&PrecomputedPoint; 16] = core::array::from_fn(|l| {
                         if db[l][63] > 8 {
                             db[l][63] -= 8;
                             // SAFETY: `RADIX16_PRECOMP` is initialized above.
-                            Precomp51Lane::from_precomputed(unsafe { &RADIX16_PRECOMP[60][7] }, false)
+                            unsafe { &RADIX16_PRECOMP[60][7] }
                         } else {
-                            Precomp51Lane::IDENTITY
+                            &PrecomputedPoint::IDENTITY
                         }
                     });
-                    p = p.madd_to_p3(&Precomp51x16::from_lanes(&lanes_b));
+                    q.load_from_ptrs(&ptrs_b, 0, &mut raw);
+                    p.madd_in_place(&q, &mut sc);
                 }
             }
 
-            let lanes_a: [Precomp51Lane; 16] = core::array::from_fn(|l| {
+            #[cfg(target_arch = "riscv64")]
+            if m + 1 < 16 {
+                let next_idx = 4 * (m + 1) + step;
+                if next_idx < 63 {
+                    for l in 0..16 {
+                        let nd = da[l][next_idx];
+                        if nd != 0 {
+                            let p_next = &combs[l][m + 1][(nd.unsigned_abs() as usize) - 1]
+                                as *const PrecomputedPoint as *const u8;
+                            // SAFETY: `ori zero, rs1, 1` is RISC-V Zicbop `prefetch.r 0(rs1)`
+                            // writing to `x0` with no architectural side effects; `p_next..p_next+96`
+                            // lies within `combs[l][m + 1]`.
+                            unsafe {
+                                core::arch::asm!("ori zero, {0}, 1", in(reg) p_next, options(nostack, preserves_flags));
+                                core::arch::asm!("ori zero, {0}, 1", in(reg) p_next.add(64), options(nostack, preserves_flags));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut neg_a: u16 = 0;
+            let mut any_nonzero_a = false;
+            let ptrs_a: [&PrecomputedPoint; 16] = core::array::from_fn(|l| {
                 let d = da[l][idx];
                 if d > 0 {
-                    Precomp51Lane::from_precomputed(&combs[l][m][(d as usize) - 1], false)
+                    any_nonzero_a = true;
+                    &combs[l][m][(d as usize) - 1]
                 } else if d < 0 {
-                    Precomp51Lane::from_precomputed(&combs[l][m][((-d) as usize) - 1], true)
+                    any_nonzero_a = true;
+                    neg_a |= 1u16 << l;
+                    &combs[l][m][((-d) as usize) - 1]
                 } else {
-                    Precomp51Lane::IDENTITY
+                    &PrecomputedPoint::IDENTITY
                 }
             });
-            p = p.madd_to_p3(&Precomp51x16::from_lanes(&lanes_a));
+            if any_nonzero_a {
+                q.load_from_ptrs(&ptrs_a, neg_a, &mut raw);
+                p.madd_in_place(&q, &mut sc);
+            }
 
-            let lanes_b: [Precomp51Lane; 16] = core::array::from_fn(|l| {
+            let mut neg_b: u16 = 0;
+            let mut any_nonzero_b = false;
+            let ptrs_b: [&PrecomputedPoint; 16] = core::array::from_fn(|l| {
                 let sb = db[l][idx];
                 if sb > 0 {
+                    any_nonzero_b = true;
                     // SAFETY: `RADIX16_PRECOMP` is initialized above; `4*m <= 60`, `sb-1 < 8`.
-                    Precomp51Lane::from_precomputed(
-                        unsafe { &RADIX16_PRECOMP[4 * m][(sb as usize) - 1] },
-                        false,
-                    )
+                    unsafe { &RADIX16_PRECOMP[4 * m][(sb as usize) - 1] }
                 } else if sb < 0 {
+                    any_nonzero_b = true;
+                    neg_b |= 1u16 << l;
                     // SAFETY: `RADIX16_PRECOMP` is initialized above; `4*m <= 60`, `-sb-1 < 8`.
-                    Precomp51Lane::from_precomputed(
-                        unsafe { &RADIX16_PRECOMP[4 * m][((-sb) as usize) - 1] },
-                        true,
-                    )
+                    unsafe { &RADIX16_PRECOMP[4 * m][((-sb) as usize) - 1] }
                 } else {
-                    Precomp51Lane::IDENTITY
+                    &PrecomputedPoint::IDENTITY
                 }
             });
 
             if m == 15 {
-                r = p.madd_to_p2(&Precomp51x16::from_lanes(&lanes_b));
-            } else {
-                p = p.madd_to_p3(&Precomp51x16::from_lanes(&lanes_b));
+                q.load_from_ptrs(&ptrs_b, neg_b, &mut raw);
+                p.madd_into_p2(&q, &mut r, &mut sc);
+            } else if any_nonzero_b {
+                q.load_from_ptrs(&ptrs_b, neg_b, &mut raw);
+                p.madd_in_place(&q, &mut sc);
             }
         }
     }
@@ -2206,9 +3307,9 @@ fn build_radix16_neg_table(pt: &Point) -> [PrecomputedPoint; 8] {
         let ax = proj[i].x.mul(&z_invs[i]);
         let ay = proj[i].y.mul(&z_invs[i]);
         PrecomputedPoint {
-            yplusx: ay.add(&ax),
-            yminusx: ay.sub(&ax),
-            xy2d: ax.mul(&ay).mul(&D_TIMES_TWO),
+            yplusx: ay.add(&ax).reduce(),
+            yminusx: ay.sub(&ax).reduce(),
+            xy2d: ax.mul(&ay).mul(&D_TIMES_TWO).reduce(),
         }
     })
 }
@@ -2225,70 +3326,81 @@ fn double_scalar_mul_window4_batch_16(
         init_radix16_precomp();
     }
 
+    let mut sb_pt = Point51x16::new_identity();
+    let mut ka_p2 = Proj51x16::new_identity();
+    let mut ka_p3 = Point51x16::new_identity();
+    let mut p = Point51x16::new_identity();
+    let mut sum = Proj51x16::new_identity();
+    let mut q = Precomp51x16::new_zero();
+    let mut sc = Scratch51x16::uninit();
+    let mut raw = RawPrecomp16::uninit();
+
     // 1. Evaluate [s_i] * B across all 16 lanes using unsigned 4-bit nibbles of s_i (0 doublings!).
-    let mut sb_pt = Point51x16::IDENTITY;
     for j in 0..64 {
-        let lanes_b: [Precomp51Lane; 16] = core::array::from_fn(|l| {
+        let ptrs_b: [&PrecomputedPoint; 16] = core::array::from_fn(|l| {
             let nibble = ((s_scalars[l][j / 2] >> ((j % 2) * 4)) & 0x0f) as usize;
             if nibble > 0 {
                 // SAFETY: `RADIX16_PRECOMP` is initialized; `j < 64`, `nibble - 1 < 15`.
-                Precomp51Lane::from_precomputed(unsafe { &RADIX16_PRECOMP[j][nibble - 1] }, false)
+                unsafe { &RADIX16_PRECOMP[j][nibble - 1] }
             } else {
-                Precomp51Lane::IDENTITY
+                &PrecomputedPoint::IDENTITY
             }
         });
-        sb_pt = sb_pt.madd_to_p3(&Precomp51x16::from_lanes(&lanes_b));
+        q.load_from_ptrs(&ptrs_b, 0, &mut raw);
+        sb_pt.madd_in_place(&q, &mut sc);
     }
 
     // 2. Evaluate [k_i] * (-A_i) across all 16 lanes using signed radix-16 digits.
     let mut da: [[i8; 64]; 16] = core::array::from_fn(|l| signed_radix16_digits(&k_scalars[l]));
-    let mut ka_p2 = Proj51x16::IDENTITY;
-    let mut ka_p3 = Point51x16::IDENTITY;
 
     for j in (0..64).rev() {
-        let mut p = if j == 63 {
-            Point51x16::IDENTITY
+        if j == 63 {
+            p.set_identity();
         } else {
-            ka_p2
-                .double_to_p2()
-                .double_to_p2()
-                .double_to_p2()
-                .double_to_p3()
-        };
-
-        if j == 63 && da.iter().any(|d| d[63] > 8) {
-            let over_lanes: [Precomp51Lane; 16] = core::array::from_fn(|l| {
-                if da[l][63] > 8 {
-                    da[l][63] -= 8;
-                    Precomp51Lane::from_precomputed(&tables_a[l][7], false)
-                } else {
-                    Precomp51Lane::IDENTITY
-                }
-            });
-            p = p.madd_to_p3(&Precomp51x16::from_lanes(&over_lanes));
+            ka_p2.double_in_place(&mut sc);
+            ka_p2.double_in_place(&mut sc);
+            ka_p2.double_in_place(&mut sc);
+            ka_p2.double_into_p3(&mut p, &mut sc);
         }
 
-        let lanes_a: [Precomp51Lane; 16] = core::array::from_fn(|l| {
+        if j == 63 && da.iter().any(|d| d[63] > 8) {
+            let over_ptrs: [&PrecomputedPoint; 16] = core::array::from_fn(|l| {
+                if da[l][63] > 8 {
+                    da[l][63] -= 8;
+                    &tables_a[l][7]
+                } else {
+                    &PrecomputedPoint::IDENTITY
+                }
+            });
+            q.load_from_ptrs(&over_ptrs, 0, &mut raw);
+            p.madd_in_place(&q, &mut sc);
+        }
+
+        let mut neg_a: u16 = 0;
+        let ptrs_a: [&PrecomputedPoint; 16] = core::array::from_fn(|l| {
             let d = da[l][j];
             if d > 0 {
-                Precomp51Lane::from_precomputed(&tables_a[l][(d as usize) - 1], false)
+                &tables_a[l][(d as usize) - 1]
             } else if d < 0 {
-                Precomp51Lane::from_precomputed(&tables_a[l][((-d) as usize) - 1], true)
+                neg_a |= 1u16 << l;
+                &tables_a[l][((-d) as usize) - 1]
             } else {
-                Precomp51Lane::IDENTITY
+                &PrecomputedPoint::IDENTITY
             }
         });
+        q.load_from_ptrs(&ptrs_a, neg_a, &mut raw);
 
         if j == 0 {
-            ka_p3 = p.madd_to_p3(&Precomp51x16::from_lanes(&lanes_a));
+            p.madd_in_place(&q, &mut sc);
+            ka_p3 = p;
         } else {
-            ka_p2 = p.madd_to_p2(&Precomp51x16::from_lanes(&lanes_a));
+            p.madd_into_p2(&q, &mut ka_p2, &mut sc);
         }
     }
 
     let d2_arr = [D_TIMES_TWO; 16];
     let d2_16 = Fe51x16::from_fe_array(&d2_arr);
-    let sum = sb_pt.add_p3_to_p2(&ka_p3, &d2_16);
+    sb_pt.add_p3_into_p2(&ka_p3, &d2_16, &mut sum, &mut sc);
 
     let xs = sum.x.to_fe_array();
     let ys = sum.y.to_fe_array();
@@ -2439,6 +3551,122 @@ pub fn self_test() -> u8 {
         let expected = i != 5;
         if res[i] != expected {
             return 1;
+        }
+    }
+
+    // Also verify the 16-lane `window4` fallback path directly on A100 hardware.
+    let tables: [[PrecomputedPoint; 8]; 16] = core::array::from_fn(|i| {
+        let pt = Point::from_bytes(&pubs[i]).unwrap();
+        build_radix16_neg_table(&pt)
+    });
+    let mut payloads = [[0u8; 96]; 16];
+    for i in 0..16 {
+        payloads[i][0..32].copy_from_slice(&sigs[i][..32]);
+        payloads[i][32..64].copy_from_slice(&pubs[i]);
+        payloads[i][64..96].copy_from_slice(&msgs[i]);
+    }
+    let k_hashes = blake2b::hash64_batch_16(core::array::from_fn(|i| &payloads[i][..]));
+    let k_scalars = sc_reduce_batch_16(&k_hashes);
+    let s_scalars: [[u8; 32]; 16] = core::array::from_fn(|i| {
+        let mut s = [0u8; 32];
+        s.copy_from_slice(&sigs[i][32..]);
+        s
+    });
+    let pts_w4 = double_scalar_mul_window4_batch_16(&s_scalars, &tables, &k_scalars);
+    let z_refs: [&FieldElement; 16] = core::array::from_fn(|i| &pts_w4[i].z);
+    let z_invs = FieldElement::batch_invert_16(z_refs);
+    for i in 0..16 {
+        let ok = pts_w4[i].to_bytes_with_z_inv(&z_invs[i]) == sigs[i][..32];
+        if ok != (i != 5) {
+            return 2;
+        }
+    }
+
+    // Verify both 4-lane `comb` and `window4` RVV `Fe51x4` paths as well.
+    let res4 = verify_batch_4(
+        [&pubs[3], &pubs[4], &pubs[5], &pubs[6]],
+        [&msgs[3][..], &msgs[4][..], &msgs[5][..], &msgs[6][..]],
+        [&sigs[3], &sigs[4], &sigs[5], &sigs[6]],
+    );
+    if res4 != [true, true, false, true] {
+        return 3;
+    }
+    let tables4: [[PrecomputedPoint; 8]; 4] = [
+        tables[3], tables[4], tables[5], tables[6],
+    ];
+    let s4: [[u8; 32]; 4] = [s_scalars[3], s_scalars[4], s_scalars[5], s_scalars[6]];
+    let k4: [[u8; 32]; 4] = [k_scalars[3], k_scalars[4], k_scalars[5], k_scalars[6]];
+    let pts4_w4 = double_scalar_mul_window4_batch_4(&s4, &tables4, &k4);
+    let z4_invs = FieldElement::batch_invert_4([
+        &pts4_w4[0].z,
+        &pts4_w4[1].z,
+        &pts4_w4[2].z,
+        &pts4_w4[3].z,
+    ]);
+    for i in 0..4 {
+        let ok = pts4_w4[i].to_bytes_with_z_inv(&z4_invs[i]) == sigs[3 + i][..32];
+        if ok != (3 + i != 5) {
+            return 4;
+        }
+    }
+    0
+}
+
+/// On-device consistency check of the 4-lane `Fe51x4` (`VLEN=256`) Ed25519 verifier
+/// safe to run directly on X100 (`VLEN=256`) harts at boot.
+#[cfg(all(target_arch = "riscv64", feature = "simd"))]
+pub fn self_test_4() -> u8 {
+    let mut privs = [[0u8; 32]; 4];
+    let mut pubs = [[0u8; 32]; 4];
+    let mut msgs = [[0u8; 32]; 4];
+    let mut sigs = [[0u8; 64]; 4];
+
+    for i in 0..4 {
+        for b in 0..32 {
+            privs[i][b] = ((i * 71 + b * 37 + 19) & 0xff) as u8;
+            msgs[i][b] = ((i * 113 + b * 23 + 7) & 0xff) as u8;
+        }
+        pubs[i] = derive_public_key(&privs[i]);
+        sigs[i] = sign(&privs[i], &msgs[i]);
+    }
+    sigs[2][9] ^= 0x04;
+
+    let res = verify_batch_4(
+        [&pubs[0], &pubs[1], &pubs[2], &pubs[3]],
+        [&msgs[0][..], &msgs[1][..], &msgs[2][..], &msgs[3][..]],
+        [&sigs[0], &sigs[1], &sigs[2], &sigs[3]],
+    );
+    if res != [true, true, false, true] {
+        return 1;
+    }
+
+    let tables: [[PrecomputedPoint; 8]; 4] = core::array::from_fn(|i| {
+        build_radix16_neg_table(&Point::from_bytes(&pubs[i]).unwrap())
+    });
+    let mut payloads = [[0u8; 96]; 4];
+    for i in 0..4 {
+        payloads[i][0..32].copy_from_slice(&sigs[i][..32]);
+        payloads[i][32..64].copy_from_slice(&pubs[i]);
+        payloads[i][64..96].copy_from_slice(&msgs[i]);
+    }
+    let k_hashes = blake2b::hash64_batch_4(core::array::from_fn(|i| &payloads[i][..]));
+    let k_scalars: [[u8; 32]; 4] = core::array::from_fn(|i| sc_reduce(&k_hashes[i]));
+    let s_scalars: [[u8; 32]; 4] = core::array::from_fn(|i| {
+        let mut s = [0u8; 32];
+        s.copy_from_slice(&sigs[i][32..]);
+        s
+    });
+    let pts_w4 = double_scalar_mul_window4_batch_4(&s_scalars, &tables, &k_scalars);
+    let z_invs = FieldElement::batch_invert_4([
+        &pts_w4[0].z,
+        &pts_w4[1].z,
+        &pts_w4[2].z,
+        &pts_w4[3].z,
+    ]);
+    for i in 0..4 {
+        let ok = pts_w4[i].to_bytes_with_z_inv(&z_invs[i]) == sigs[i][..32];
+        if ok != (i != 2) {
+            return 2;
         }
     }
     0
@@ -2892,6 +4120,57 @@ mod tests {
                 "Standard Ed25519 verify failed for stealth scalar signature at index {}",
                 index
             );
+        }
+    }
+
+    #[test]
+    fn test_verify_batch_4_comb_and_window4() {
+        let mut pubs = [[0u8; 32]; 4];
+        let mut msgs = [[0u8; 32]; 4];
+        let mut sigs = [[0u8; 64]; 4];
+        for i in 0..4 {
+            let mut sk = [0u8; 32];
+            for b in 0..32 {
+                sk[b] = ((i * 71 + b * 37 + 19) & 0xff) as u8;
+                msgs[i][b] = ((i * 113 + b * 23 + 7) & 0xff) as u8;
+            }
+            pubs[i] = derive_public_key(&sk);
+            sigs[i] = sign(&sk, &msgs[i]);
+        }
+        sigs[2][9] ^= 0x04;
+        let res = verify_batch_4(
+            [&pubs[0], &pubs[1], &pubs[2], &pubs[3]],
+            [&msgs[0][..], &msgs[1][..], &msgs[2][..], &msgs[3][..]],
+            [&sigs[0], &sigs[1], &sigs[2], &sigs[3]],
+        );
+        assert_eq!(res, [true, true, false, true]);
+
+        let tables: [[PrecomputedPoint; 8]; 4] = core::array::from_fn(|i| {
+            build_radix16_neg_table(&Point::from_bytes(&pubs[i]).unwrap())
+        });
+        let mut payloads = [[0u8; 96]; 4];
+        for i in 0..4 {
+            payloads[i][0..32].copy_from_slice(&sigs[i][..32]);
+            payloads[i][32..64].copy_from_slice(&pubs[i]);
+            payloads[i][64..96].copy_from_slice(&msgs[i]);
+        }
+        let k_hashes = blake2b::hash64_batch_4(core::array::from_fn(|i| &payloads[i][..]));
+        let k_scalars: [[u8; 32]; 4] = core::array::from_fn(|i| sc_reduce(&k_hashes[i]));
+        let s_scalars: [[u8; 32]; 4] = core::array::from_fn(|i| {
+            let mut s = [0u8; 32];
+            s.copy_from_slice(&sigs[i][32..]);
+            s
+        });
+        let pts_w4 = double_scalar_mul_window4_batch_4(&s_scalars, &tables, &k_scalars);
+        let z_invs = FieldElement::batch_invert_4([
+            &pts_w4[0].z,
+            &pts_w4[1].z,
+            &pts_w4[2].z,
+            &pts_w4[3].z,
+        ]);
+        for i in 0..4 {
+            let ok = pts_w4[i].to_bytes_with_z_inv(&z_invs[i]) == sigs[i][..32];
+            assert_eq!(ok, i != 2);
         }
     }
 }

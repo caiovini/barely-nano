@@ -267,7 +267,7 @@ impl<'a> BlockValidatorFactory<'a> {
 
         let source_block_exists = if !maybe_receive || source_block.is_zero() {
             false
-        } else if (pending_receive_info.is_some() || in_batch_source_exists) && !cfg!(test) {
+        } else if in_batch_source_exists || (pending_receive_info.is_some() && !cfg!(test)) {
             true
         } else {
             prefetched

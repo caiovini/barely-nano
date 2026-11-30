@@ -178,7 +178,7 @@ impl ElectionSchedulers {
         let mut seen = alloc::collections::BTreeSet::new();
         for result in processed {
             if result.status.is_ok() {
-                let account = result.saved_block.as_ref().unwrap().account();
+                let account = result.saved_block().unwrap().account();
                 if seen.insert(account) {
                     self.activate_account(&any, &account);
                 }
