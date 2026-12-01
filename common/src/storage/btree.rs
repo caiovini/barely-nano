@@ -1076,6 +1076,70 @@ impl BTree {
         }
     }
 
+    /// Walks resident internal nodes from `root_page_id` without pinning or I/O, refreshing
+    /// `ref_count = 4` on every traversed internal node so subsequent batch leaf prefetches never
+    /// evict active routing nodes. Returns `Some(missing_page_id)` if the path hits a non-resident
+    /// page, or `None` if every page along the path is already resident in `BufferPool`.
+    #[inline]
+    pub fn resolve_first_missing_page(&mut self, key: &[u8; KEY_SIZE]) -> Option<usize> {
+        let target_head = key_head(key);
+        let mut cur = self.meta.root_page_id as usize;
+        for _ in 0..8 {
+            let Some(data) = self.bpm.peek_and_touch_internal(cur) else {
+                return Some(cur);
+            };
+            if page_is_leaf(data) {
+                return None;
+            }
+            let (lb, equal) = page_lower_bound(data, key, target_head);
+            if equal {
+                return None;
+            }
+            cur = page_get_child(data, lb) as usize;
+        }
+        None
+    }
+
+    /// Resolves non-resident target B-Tree pages for `count` keys purely in RAM and prefetches
+    /// them in `QD <= 63` NVMe scatter bursts (`BufferPool::prefetch_pages_batch`) with zero heap
+    /// allocation. Exits in O(1) (`0` overhead) when 100% of allocated B-Tree pages fit in DRAM.
+    pub fn prefetch_keys_iter<F>(&mut self, count: usize, mut key_at: F)
+    where
+        F: FnMut(usize) -> [u8; KEY_SIZE],
+    {
+        if count <= 1 {
+            return;
+        }
+        let cached = self.bpm.cached_page_count();
+        if (self.meta.next_free_page as usize) <= cached && cached < self.bpm.target_frames() {
+            return;
+        }
+        let mut pids = [0usize; 128];
+        let mut start = 0usize;
+        while start < count {
+            let end = (start + 128).min(count);
+            // In steady state all internal routing nodes (`prio = 4`) are already resident in RAM,
+            // so pass 0 loads only leaf pages (`prefetch_pages_batch` returns `false`) and breaks
+            // immediately after a single pass. If cold internal routing nodes are encountered (e.g.
+            // right after boot on an existing multi-level NVMe ledger), up to 6 passes walk down
+            // `root -> L1 -> L2 -> L3 -> leaf`.
+            for _ in 0..6 {
+                let mut n_miss = 0usize;
+                for idx in start..end {
+                    let k = key_at(idx);
+                    if let Some(pid) = self.resolve_first_missing_page(&k) {
+                        pids[n_miss] = pid;
+                        n_miss += 1;
+                    }
+                }
+                if n_miss == 0 || !self.bpm.prefetch_pages_batch(&mut pids[..n_miss]) {
+                    break;
+                }
+            }
+            start = end;
+        }
+    }
+
     /// Walks resident internal nodes from the root without pinning or I/O and issues a
     /// `Zicbop` write-intent prefetch (`prefetch.w`) on the deepest resident child/leaf page.
     #[inline]

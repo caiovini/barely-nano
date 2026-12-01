@@ -38,8 +38,7 @@ impl BlockInspector {
         for result in batch {
             let account = match result.status {
                 Ok(()) => result
-                    .saved_block
-                    .as_ref()
+                    .saved_block()
                     .map(|b| b.account())
                     .unwrap_or_default(),
                 Err(BlockError::GapSource)
@@ -48,7 +47,7 @@ impl BlockInspector {
                         BlockSource::Bootstrap | BlockSource::Unchecked
                     ) =>
                 {
-                    let source = result.block.source_or_link();
+                    let source = result.block().source_or_link();
                     if !source.is_zero()
                         && !cfg!(test)
                         && rsnano_ledger::block_may_exist(&source)
@@ -58,11 +57,11 @@ impl BlockInspector {
                     } else if let Some(acc) = result.account {
                         acc
                     } else {
-                        self.get_account(&any, &result.block, &result.saved_block)
+                        self.get_account(&any, result.block(), result.saved_block())
                     }
                 }
                 Err(BlockError::GapEpochOpenPending) => {
-                    result.block.account_field().unwrap_or_default()
+                    result.block().account_field().unwrap_or_default()
                 }
                 _ => Account::zero(),
             };
@@ -80,7 +79,7 @@ impl BlockInspector {
         &self,
         any: &dyn AnySet,
         block: &Block,
-        saved_block: &Option<SavedBlock>,
+        saved_block: Option<&SavedBlock>,
     ) -> Account {
         match saved_block {
             Some(b) => b.account(),
@@ -99,11 +98,11 @@ impl BlockInspector {
         result: &ProcessedResult,
         account: &Account,
     ) {
-        let hash = result.block.hash();
+        let hash = result.block().hash();
 
         match result.status {
             Ok(()) => {
-                let saved_block = result.saved_block.as_ref().unwrap();
+                let saved_block = result.saved_block().unwrap();
                 let account = saved_block.account();
                 // If we've inserted any block in to an account, unmark it as blocked
                 if state.candidate_accounts.unblock(account, None) {
@@ -211,7 +210,7 @@ impl BlockInspector {
                     result.source,
                     BlockSource::Bootstrap | BlockSource::Unchecked
                 ) {
-                    let source = result.block.source_or_link();
+                    let source = result.block().source_or_link();
 
                     if !account.is_zero() && !source.is_zero() {
                         // Mark account as blocked because it is missing the source block
@@ -262,8 +261,8 @@ impl BlockInspector {
                     && !state.candidate_accounts.priority_half_full()
                     && !state.candidate_accounts.blocked_half_full()
                 {
-                    if result.block.block_type() == BlockType::State {
-                        let account = result.block.account_field().unwrap();
+                    if result.block().block_type() == BlockType::State {
+                        let account = result.block().account_field().unwrap();
                         if state.candidate_accounts.priority_set_initial(&account) {
                             self.stats
                                 .inc(StatType::BootstrapAccountSets, DetailType::PriorityInsert);

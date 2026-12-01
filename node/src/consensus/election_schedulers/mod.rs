@@ -178,7 +178,7 @@ impl ElectionSchedulers {
         let mut seen = alloc::collections::BTreeSet::new();
         for result in processed {
             if result.status.is_ok() {
-                let account = result.saved_block.as_ref().unwrap().account();
+                let account = result.saved_block().unwrap().account();
                 if seen.insert(account) {
                     self.activate_account(&any, &account);
                 }
@@ -199,6 +199,7 @@ impl ElectionSchedulers {
 
     pub fn activate_successors<'a>(&self, confirmed: impl IntoIterator<Item = &'a SavedBlock>) {
         // Activate successors of confirmed blocks (deduplicating accounts across the batch)
+        self.priority.invalidate_dep_cache();
         let any = self.ledger.any();
         let tracked = self.activate_successors_listener.is_tracked();
         let mut seen = alloc::collections::BTreeSet::new();

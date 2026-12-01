@@ -1,6 +1,6 @@
 use crate::{
     block_cementer::BlockCementer,
-    block_insertion::{BlockInserter, BlockValidatorFactory},
+    block_insertion::{BlockValidatorFactory, PrefetchedBlockData},
     vote_verifier::VoteVerifier,
     AnySet, BlockRollbackPerformer, LedgerConstants, LedgerSet, OwningAnySet, OwningConfirmedSet,
     OwningUnconfirmedSet, RepWeightCache, RepWeightsUpdater, RollbackError,
@@ -96,6 +96,23 @@ enum DeferredPendingOp {
     DeleteOnDisk,
     CancelledInBatch,
 }
+/// Insert-phase profiling (CLINT ticks unless noted), diagnostics only:
+/// [0]=account head fixup loop, [1]=pending collection + stripe partitioning,
+/// [2]=Hart 6 own stripe flush, [3]=Hart 6 flushing stolen B/C stripes,
+/// [4]=Hart 6 waiting for B/C completion, [5]=rep-weight delta + update,
+/// [6]=stolen stripe count (not ticks),
+/// [7..=11] summed over all stripe harts inside `flush_shard_range`:
+/// [7]=in-memory sorts, [8]=successors put, [9]=pending flush, [10]=blocks put, [11]=accounts flush.
+pub static INSERT_PROF: [core::sync::atomic::AtomicU64; 12] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 12];
+
+#[inline(always)]
+fn iprof(i: usize, t0: u64) -> u64 {
+    let now = kernel_common::clint::mtime();
+    INSERT_PROF[i].fetch_add(now.wrapping_sub(t0), Ordering::Relaxed);
+    now
+}
+
 pub static LEDGER_PROF: [core::sync::atomic::AtomicU64; 10] = [
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
@@ -109,9 +126,9 @@ pub static LEDGER_PROF: [core::sync::atomic::AtomicU64; 10] = [
     core::sync::atomic::AtomicU64::new(0),
 ];
 
-const FAST_BATCH_SLOTS: usize = 1024;
+const FAST_BATCH_SLOTS: usize = 4096;
 const FAST_BATCH_MASK: usize = FAST_BATCH_SLOTS - 1;
-const FAST_BATCH_MAX_INDEXED: usize = 768;
+const FAST_BATCH_MAX_INDEXED: usize = 3072;
 
 trait BatchHashKey: Eq + Clone {
     fn fast_hash(&self) -> usize;
@@ -140,18 +157,39 @@ impl BatchHashKey for rsnano_core::PendingKey {
     }
 }
 
-/// Stack-indexed open-addressed hash table backed by a single flat `Vec<(K, V)>`
-/// to avoid per-node heap allocations (`alloc::collections::BTreeMap`) on Hart 6.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct BatchGenSlot {
+    gen: u16,
+    idx: u16,
+}
+
+impl BatchGenSlot {
+    const EMPTY: Self = Self { gen: 0, idx: 0 };
+}
+
+/// Generation-stamped open-addressed hash table backed by a single flat `Vec<(K, V)>`
+/// to avoid per-batch `memset` zeroing and per-node heap allocations on Hart 6.
 struct FastBatchMap<K: BatchHashKey, V> {
-    slots: [u16; FAST_BATCH_SLOTS],
+    gen: u16,
+    slots: alloc::boxed::Box<[BatchGenSlot; FAST_BATCH_SLOTS]>,
     entries: Vec<(K, V)>,
 }
 
 impl<K: BatchHashKey, V> FastBatchMap<K, V> {
     #[inline]
     fn with_capacity(cap: usize) -> Self {
+        let slots: alloc::boxed::Box<[BatchGenSlot; FAST_BATCH_SLOTS]> =
+            match alloc::vec![BatchGenSlot::EMPTY; FAST_BATCH_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+            {
+                Ok(b) => b,
+                Err(_) => unreachable!(),
+            };
         Self {
-            slots: [0u16; FAST_BATCH_SLOTS],
+            gen: 1,
+            slots,
             entries: Vec::with_capacity(cap),
         }
     }
@@ -163,13 +201,14 @@ impl<K: BatchHashKey, V> FastBatchMap<K, V> {
 
     #[inline]
     fn find_index(&self, key: &K) -> Option<usize> {
+        let gen = self.gen;
         let mut h = key.fast_hash() & FAST_BATCH_MASK;
         loop {
             let s = self.slots[h];
-            if s == 0 {
+            if s.gen != gen {
                 break;
             }
-            let idx = (s - 1) as usize;
+            let idx = s.idx as usize;
             if &self.entries[idx].0 == key {
                 return Some(idx);
             }
@@ -195,41 +234,91 @@ impl<K: BatchHashKey, V> FastBatchMap<K, V> {
         self.find_index(key).map(|idx| &self.entries[idx].1)
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         self.find_index(key).map(|idx| &mut self.entries[idx].1)
     }
 
+    /// Inserts `(key, val)`, returning `true` if `key` already existed in the map.
     #[inline]
-    fn insert(&mut self, key: K, val: V) {
+    fn insert_check_existed(&mut self, key: K, val: V) -> bool {
         if self.entries.len() < FAST_BATCH_MAX_INDEXED {
+            let gen = self.gen;
             let mut h = key.fast_hash() & FAST_BATCH_MASK;
             loop {
                 let s = self.slots[h];
-                if s == 0 {
+                if s.gen != gen {
                     let idx = self.entries.len();
                     self.entries.push((key, val));
-                    self.slots[h] = (idx + 1) as u16;
-                    return;
+                    self.slots[h] = BatchGenSlot {
+                        gen,
+                        idx: idx as u16,
+                    };
+                    return false;
                 }
-                let idx = (s - 1) as usize;
+                let idx = s.idx as usize;
                 if self.entries[idx].0 == key {
                     self.entries[idx].1 = val;
-                    return;
+                    return true;
                 }
                 h = (h + 1) & FAST_BATCH_MASK;
             }
         } else if let Some(idx) = self.find_index(&key) {
             self.entries[idx].1 = val;
+            true
         } else {
             self.entries.push((key, val));
+            false
+        }
+    }
+
+    /// Probes `key` once: returns `(entry_idx, &mut V, true)` on hit, or constructs a new entry
+    /// via `f()` and returns `(entry_idx, &mut V, false)` without probing a second time.
+    #[inline]
+    fn entry_idx_or_insert_with<F: FnOnce() -> V>(&mut self, key: K, f: F) -> (usize, &mut V, bool) {
+        if self.entries.len() < FAST_BATCH_MAX_INDEXED {
+            let gen = self.gen;
+            let mut h = key.fast_hash() & FAST_BATCH_MASK;
+            loop {
+                let s = self.slots[h];
+                if s.gen != gen {
+                    let idx = self.entries.len();
+                    self.entries.push((key, f()));
+                    self.slots[h] = BatchGenSlot {
+                        gen,
+                        idx: idx as u16,
+                    };
+                    return (idx, &mut self.entries[idx].1, false);
+                }
+                let idx = s.idx as usize;
+                if self.entries[idx].0 == key {
+                    return (idx, &mut self.entries[idx].1, true);
+                }
+                h = (h + 1) & FAST_BATCH_MASK;
+            }
+        } else if let Some(idx) = self.find_index(&key) {
+            (idx, &mut self.entries[idx].1, true)
+        } else {
+            let idx = self.entries.len();
+            self.entries.push((key, f()));
+            (idx, &mut self.entries[idx].1, false)
         }
     }
 
     #[inline]
+    fn insert(&mut self, key: K, val: V) {
+        let _ = self.insert_check_existed(key, val);
+    }
+
+    #[inline]
     fn clear(&mut self) {
-        self.slots.fill(0);
         self.entries.clear();
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.slots.fill(BatchGenSlot::EMPTY);
+            self.gen = 1;
+        }
     }
 
     #[inline(always)]
@@ -243,73 +332,492 @@ impl<K: BatchHashKey, V> FastBatchMap<K, V> {
     }
 }
 
+static STRIPE_DISPATCH_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 static LEDGER_B_ONLINE: AtomicBool = AtomicBool::new(false);
 static LEDGER_B_JOB_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static LEDGER_B_JOB_DONE: AtomicBool = AtomicBool::new(false);
 pub static LEDGER_B_JOBS_COMPLETED: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-struct LedgerBFlushJob {
-    store: *const BtreeStore,
-    ext_succ: *const [(BlockHash, BlockHash)],
-    pending: *const [(rsnano_core::PendingKey, DeferredPendingOp)],
-    all_sorted_blocks: *const [(BlockHash, SavedBlock, BlockHash)],
-    blocks_upper: *const [(BlockHash, SavedBlock, BlockHash)],
-    accounts: *const [(Account, (AccountInfo, AccountInfo))],
+static LEDGER_C_ONLINE: AtomicBool = AtomicBool::new(false);
+static LEDGER_C_JOB_PTR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static LEDGER_C_JOB_DONE: AtomicBool = AtomicBool::new(false);
+pub static LEDGER_C_JOBS_COMPLETED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+static FORCE_STRIPE_VAL_TEST: AtomicBool = AtomicBool::new(false);
+
+const PREFETCH_NEED_EXISTS: u8 = 1;
+const PREFETCH_NEED_BLOCK: u8 = 2;
+
+enum LedgerStripeJob {
+    PrefetchReads {
+        store: *const BtreeStore,
+        hash_queries: *const [(BlockHash, u8)],
+        hash_results: *mut [(bool, Option<SavedBlock>)],
+        acct_queries: *const [Account],
+        acct_results: *mut [Option<AccountInfo>],
+        pend_queries: *const [rsnano_core::PendingKey],
+        pend_results: *mut [Option<rsnano_core::PendingInfo>],
+    },
+    ValidateStripe {
+        shared: *const StripeValSharedCtx<'static>,
+        indices: *const [u32],
+        scratch: *mut StripeValScratch,
+        stripe_id: u8,
+        start_gate: *const core::sync::atomic::AtomicU8,
+    },
+    FlushWrites {
+        store: *const BtreeStore,
+        ext_succ_slice: *mut [(BlockHash, BlockHash)],
+        pending_slices: [*const [(rsnano_core::PendingKey, DeferredPendingOp)]; 3],
+        pending_idx_slice: *mut [rsnano_ledger_store::PendingSortEntry],
+        blocks_slices: [*const [(BlockHash, SavedBlock, BlockHash)]; 3],
+        block_idx_slice: *mut [rsnano_ledger_store::BlockSortEntry],
+        accounts_slice: *mut [(Account, (AccountInfo, AccountInfo))],
+        rep_slice: *mut [(PublicKey, Amount)],
+    },
+    CementPrefetch {
+        store: *const BtreeStore,
+        target_hashes: *const [BlockHash],
+        target_blocks: *mut [Option<SavedBlock>],
+    },
+    FlushConfHeights {
+        store: *const BtreeStore,
+        heights_slice: *const [(Account, rsnano_core::ConfirmationHeightInfo)],
+    },
 }
 
-/// Marks Hart 5 (`Ledger-B`, Shards 8..15) as online so Hart 6 (`Ledger-A`, Shards 0..7)
-/// dispatches the upper shard half of each block batch to Hart 5 across Cluster 1's shared L2.
+#[inline]
+fn execute_prefetch_slice(
+    store: &BtreeStore,
+    hash_q: &[(BlockHash, u8)],
+    hash_r: &mut [(bool, Option<SavedBlock>)],
+    acct_q: &[Account],
+    acct_r: &mut [Option<AccountInfo>],
+    pend_q: &[rsnano_core::PendingKey],
+    pend_r: &mut [Option<rsnano_core::PendingInfo>],
+) {
+    store.block.prefetch_sorted_query_hashes(hash_q);
+    for ((hash, flags), out) in hash_q.iter().zip(hash_r.iter_mut()) {
+        if (flags & PREFETCH_NEED_BLOCK) != 0 {
+            let blk = store.block.get(hash);
+            let exists =
+                blk.is_some() || ((flags & PREFETCH_NEED_EXISTS) != 0 && store.pruned.exists(hash));
+            *out = (exists, blk);
+        } else {
+            let exists = store.block.exists(hash) || store.pruned.exists(hash);
+            *out = (exists, None);
+        }
+    }
+    for (acc, out) in acct_q.iter().zip(acct_r.iter_mut()) {
+        *out = store.account.get(acc);
+    }
+    for (pk, out) in pend_q.iter().zip(pend_r.iter_mut()) {
+        *out = store.pending.get(pk);
+    }
+}
+
+#[inline]
+fn execute_cement_prefetch_slice(
+    store: &BtreeStore,
+    hashes: &[BlockHash],
+    blocks: &mut [Option<SavedBlock>],
+) {
+    store.block.prefetch_sorted_hashes(hashes);
+    for (h, out) in hashes.iter().zip(blocks.iter_mut()) {
+        *out = store.block.get(h);
+    }
+}
+
+#[inline]
+fn execute_conf_heights_slice(
+    store: &BtreeStore,
+    heights: &[(Account, rsnano_core::ConfirmationHeightInfo)],
+) {
+    store.confirmation_height.put_batch(heights);
+}
+
+/// SAFETY: Caller must guarantee all raw pointers inside `job` remain valid and exclusively
+/// partitioned across harts until completion is acknowledged.
+#[inline]
+unsafe fn execute_stripe_job(job: &LedgerStripeJob) {
+    match *job {
+        LedgerStripeJob::PrefetchReads {
+            store,
+            hash_queries,
+            hash_results,
+            acct_queries,
+            acct_results,
+            pend_queries,
+            pend_results,
+        } => {
+            execute_prefetch_slice(
+                &*store,
+                &*hash_queries,
+                &mut *hash_results,
+                &*acct_queries,
+                &mut *acct_results,
+                &*pend_queries,
+                &mut *pend_results,
+            );
+        }
+        LedgerStripeJob::ValidateStripe {
+            shared,
+            indices,
+            scratch,
+            stripe_id,
+            start_gate,
+        } => {
+            let gate = &*start_gate;
+            loop {
+                let g = gate.load(Ordering::Acquire);
+                if g == 1 {
+                    break;
+                }
+                if g == 2 {
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+            execute_validate_stripe(&*shared, &*indices, &mut *scratch, stripe_id, false);
+        }
+        LedgerStripeJob::FlushWrites {
+            store,
+            ext_succ_slice,
+            pending_slices,
+            pending_idx_slice,
+            blocks_slices,
+            block_idx_slice,
+            accounts_slice,
+            rep_slice,
+        } => {
+            flush_shard_range(
+                &*store,
+                &mut *ext_succ_slice,
+                [
+                    &*pending_slices[0],
+                    &*pending_slices[1],
+                    &*pending_slices[2],
+                ],
+                &mut *pending_idx_slice,
+                [
+                    &*blocks_slices[0],
+                    &*blocks_slices[1],
+                    &*blocks_slices[2],
+                ],
+                &mut *block_idx_slice,
+                &mut *accounts_slice,
+                &mut *rep_slice,
+            );
+        }
+        LedgerStripeJob::CementPrefetch {
+            store,
+            target_hashes,
+            target_blocks,
+        } => {
+            execute_cement_prefetch_slice(&*store, &*target_hashes, &mut *target_blocks);
+        }
+        LedgerStripeJob::FlushConfHeights {
+            store,
+            heights_slice,
+        } => {
+            execute_conf_heights_slice(&*store, &*heights_slice);
+        }
+    }
+}
+
+pub(crate) fn prefetch_cement_blocks_parallel(
+    store: &BtreeStore,
+    sorted_hashes: &[BlockHash],
+) -> Vec<Option<SavedBlock>> {
+    let n = sorted_hashes.len();
+    let mut results = alloc::vec![None; n];
+    if n == 0 {
+        return results;
+    }
+
+    let stripe_guard = STRIPE_DISPATCH_LOCK.try_lock();
+    let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
+    let c_online = stripe_guard.is_some() && LEDGER_C_ONLINE.load(Ordering::Relaxed);
+
+    if b_online && c_online && n >= 12 {
+        let cut1 = sorted_hashes.partition_point(|h| (h.as_bytes()[0] >> 4) < 5);
+        let cut2 = sorted_hashes.partition_point(|h| (h.as_bytes()[0] >> 4) < 11);
+        let (r0, rest) = results.split_at_mut(cut1);
+        let (r1, r2) = rest.split_at_mut(cut2 - cut1);
+        let job_b = LedgerStripeJob::CementPrefetch {
+            store: store as *const BtreeStore,
+            target_hashes: &sorted_hashes[cut1..cut2] as *const [BlockHash],
+            target_blocks: r1 as *mut [Option<SavedBlock>],
+        };
+        let job_c = LedgerStripeJob::CementPrefetch {
+            store: store as *const BtreeStore,
+            target_hashes: &sorted_hashes[cut2..] as *const [BlockHash],
+            target_blocks: r2 as *mut [Option<SavedBlock>],
+        };
+        let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+        let job_c_addr = &job_c as *const LedgerStripeJob as usize;
+        LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+        LEDGER_C_JOB_DONE.store(false, Ordering::Release);
+        LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+        LEDGER_C_JOB_PTR.store(job_c_addr, Ordering::Release);
+
+        execute_cement_prefetch_slice(store, &sorted_hashes[..cut1], r0);
+
+        let stole_b = LEDGER_B_JOB_PTR
+            .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if stole_b {
+            execute_cement_prefetch_slice(store, &sorted_hashes[cut1..cut2], r1);
+        }
+        let stole_c = LEDGER_C_JOB_PTR
+            .compare_exchange(job_c_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if stole_c {
+            execute_cement_prefetch_slice(store, &sorted_hashes[cut2..], r2);
+        }
+        if !stole_b {
+            while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+        if !stole_c {
+            while !LEDGER_C_JOB_DONE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+    } else if b_online && n >= 8 {
+        let mid = sorted_hashes.partition_point(|h| (h.as_bytes()[0] >> 4) < 8);
+        let (r0, r1) = results.split_at_mut(mid);
+        let job_b = LedgerStripeJob::CementPrefetch {
+            store: store as *const BtreeStore,
+            target_hashes: &sorted_hashes[mid..] as *const [BlockHash],
+            target_blocks: r1 as *mut [Option<SavedBlock>],
+        };
+        let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+        LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+        LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+
+        execute_cement_prefetch_slice(store, &sorted_hashes[..mid], r0);
+
+        if LEDGER_B_JOB_PTR
+            .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            execute_cement_prefetch_slice(store, &sorted_hashes[mid..], r1);
+        } else {
+            while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+    } else {
+        execute_cement_prefetch_slice(store, sorted_hashes, &mut results);
+    }
+
+    results
+}
+
+pub(crate) fn flush_conf_heights_parallel(
+    store: &BtreeStore,
+    sorted_heights: &[(Account, rsnano_core::ConfirmationHeightInfo)],
+) {
+    let n = sorted_heights.len();
+    if n == 0 {
+        return;
+    }
+
+    let stripe_guard = STRIPE_DISPATCH_LOCK.try_lock();
+    let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
+    let c_online = stripe_guard.is_some() && LEDGER_C_ONLINE.load(Ordering::Relaxed);
+
+    if b_online && c_online && n >= 12 {
+        let cut1 = sorted_heights.partition_point(|(a, _)| (a.as_bytes()[0] >> 4) < 5);
+        let cut2 = sorted_heights.partition_point(|(a, _)| (a.as_bytes()[0] >> 4) < 11);
+        let job_b = LedgerStripeJob::FlushConfHeights {
+            store: store as *const BtreeStore,
+            heights_slice: &sorted_heights[cut1..cut2]
+                as *const [(Account, rsnano_core::ConfirmationHeightInfo)],
+        };
+        let job_c = LedgerStripeJob::FlushConfHeights {
+            store: store as *const BtreeStore,
+            heights_slice: &sorted_heights[cut2..]
+                as *const [(Account, rsnano_core::ConfirmationHeightInfo)],
+        };
+        let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+        let job_c_addr = &job_c as *const LedgerStripeJob as usize;
+        LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+        LEDGER_C_JOB_DONE.store(false, Ordering::Release);
+        LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+        LEDGER_C_JOB_PTR.store(job_c_addr, Ordering::Release);
+
+        execute_conf_heights_slice(store, &sorted_heights[..cut1]);
+
+        let stole_b = LEDGER_B_JOB_PTR
+            .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if stole_b {
+            execute_conf_heights_slice(store, &sorted_heights[cut1..cut2]);
+        }
+        let stole_c = LEDGER_C_JOB_PTR
+            .compare_exchange(job_c_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if stole_c {
+            execute_conf_heights_slice(store, &sorted_heights[cut2..]);
+        }
+        if !stole_b {
+            while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+        if !stole_c {
+            while !LEDGER_C_JOB_DONE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+    } else if b_online && n >= 8 {
+        let mid = sorted_heights.partition_point(|(a, _)| (a.as_bytes()[0] >> 4) < 8);
+        let job_b = LedgerStripeJob::FlushConfHeights {
+            store: store as *const BtreeStore,
+            heights_slice: &sorted_heights[mid..]
+                as *const [(Account, rsnano_core::ConfirmationHeightInfo)],
+        };
+        let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+        LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+        LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+
+        execute_conf_heights_slice(store, &sorted_heights[..mid]);
+
+        if LEDGER_B_JOB_PTR
+            .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            execute_conf_heights_slice(store, &sorted_heights[mid..]);
+        } else {
+            while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+        }
+    } else {
+        execute_conf_heights_slice(store, sorted_heights);
+    }
+}
+
+/// Marks Hart 5 (`Ledger-B`) as online in Cluster 1's shared 512 KB L2.
 pub fn set_ledger_b_online(online: bool) {
     LEDGER_B_ONLINE.store(online, Ordering::Release);
 }
 
+/// Marks Cluster 1 `Ledger-C` (`Hart 7` + `Hart 4` backup, Shards `11..=15`) as online.
+pub fn set_ledger_c_online(online: bool) {
+    LEDGER_C_ONLINE.store(online, Ordering::Release);
+}
+
+#[inline(always)]
+pub fn has_ledger_c_job() -> bool {
+    LEDGER_C_JOB_PTR.load(Ordering::Relaxed) != 0
+}
+
 #[inline]
-fn flush_shard_half(
+fn partition_2_stripes<T, F: Fn(&T) -> usize>(slice: &mut [T], shard_fn: F) -> usize {
+    let mut low = 0usize;
+    let mut high = slice.len();
+    while low < high {
+        if shard_fn(&slice[low]) < 8 {
+            low += 1;
+        } else {
+            high -= 1;
+            slice.swap(low, high);
+        }
+    }
+    low
+}
+
+#[inline]
+fn partition_3_stripes<T, F: Fn(&T) -> usize>(slice: &mut [T], shard_fn: F) -> (usize, usize) {
+    let mut low = 0usize;
+    let mut mid = 0usize;
+    let mut high = slice.len();
+    while mid < high {
+        let s = shard_fn(&slice[mid]);
+        if s < 5 {
+            slice.swap(low, mid);
+            low += 1;
+            mid += 1;
+        } else if s < 11 {
+            mid += 1;
+        } else {
+            high -= 1;
+            slice.swap(mid, high);
+        }
+    }
+    (low, mid)
+}
+
+#[inline]
+fn flush_shard_range(
     store: &BtreeStore,
-    ext_succ: &[(BlockHash, BlockHash)],
-    pending: &[(rsnano_core::PendingKey, DeferredPendingOp)],
-    all_sorted_blocks: &[(BlockHash, SavedBlock, BlockHash)],
-    blocks_slice: &[(BlockHash, SavedBlock, BlockHash)],
-    accounts: &[(Account, (AccountInfo, AccountInfo))],
-    upper_half: bool,
+    ext_succ_slice: &mut [(BlockHash, BlockHash)],
+    pending_slices: [&[(rsnano_core::PendingKey, DeferredPendingOp)]; 3],
+    pending_idx_slice: &mut [rsnano_ledger_store::PendingSortEntry],
+    blocks_slices: [&[(BlockHash, SavedBlock, BlockHash)]; 3],
+    block_idx_slice: &mut [rsnano_ledger_store::BlockSortEntry],
+    accounts_slice: &mut [(Account, (AccountInfo, AccountInfo))],
+    rep_slice: &mut [(PublicKey, Amount)],
 ) {
-    for (prev, succ) in ext_succ {
-        if ((prev.as_bytes()[0] & 0x80) != 0) == upper_half {
-            if all_sorted_blocks.binary_search_by(|e| e.0.cmp(prev)).is_err() {
-                store.successors.put(prev, succ);
-            }
-        }
+    let mut t = kernel_common::clint::mtime();
+    if !ext_succ_slice.is_empty() {
+        ext_succ_slice.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        t = iprof(7, t);
+        store.successors.put_batch(ext_succ_slice);
+        t = iprof(8, t);
     }
-    for (key, op) in pending {
-        if ((key.receiving_account.as_bytes()[0] & 0x80) != 0) == upper_half {
-            match op {
-                DeferredPendingOp::Insert(info) => store.pending.put(key, info),
-                DeferredPendingOp::DeleteOnDisk => store.pending.del(key),
-                DeferredPendingOp::CancelledInBatch => {}
-            }
-        }
+    if !pending_idx_slice.is_empty() {
+        pending_idx_slice.sort_unstable_by(|a, b| {
+            a.key_hi.cmp(&b.key_hi).then_with(|| {
+                let pa = &pending_slices[(a.idx >> 24) as usize][(a.idx & 0x00FF_FFFF) as usize].0;
+                let pb = &pending_slices[(b.idx >> 24) as usize][(b.idx & 0x00FF_FFFF) as usize].0;
+                pa.cmp(pb)
+            })
+        });
+        t = iprof(7, t);
+        store.pending.flush_batch_indexed(pending_idx_slice, |idx| {
+            let (k, op) = &pending_slices[idx >> 24][idx & 0x00FF_FFFF];
+            let info_opt = match op {
+                DeferredPendingOp::Insert(info) => Some(info),
+                DeferredPendingOp::DeleteOnDisk | DeferredPendingOp::CancelledInBatch => None,
+            };
+            (k, info_opt)
+        });
+        t = iprof(9, t);
     }
-    if !blocks_slice.is_empty() {
-        store.block.put_batch_with_successors(blocks_slice);
+    if !block_idx_slice.is_empty() {
+        block_idx_slice.sort_unstable_by(|a, b| {
+            a.key_hi.cmp(&b.key_hi).then_with(|| {
+                let ba = &blocks_slices[(a.idx >> 24) as usize][(a.idx & 0x00FF_FFFF) as usize].0;
+                let bb = &blocks_slices[(b.idx >> 24) as usize][(b.idx & 0x00FF_FFFF) as usize].0;
+                ba.cmp(bb)
+            })
+        });
+        t = iprof(7, t);
+        store.block.put_batch_indexed_multi(&blocks_slices, block_idx_slice);
+        t = iprof(10, t);
     }
-    for (account, (first_old_info, target_info)) in accounts {
-        if ((account.as_bytes()[0] & 0x80) != 0) == upper_half {
-            if !target_info.head.is_zero() {
-                if !first_old_info.head.is_zero() && first_old_info.epoch != target_info.epoch {
-                    store.account.del(account);
-                }
-                store.account.put(account, target_info);
-            } else {
-                store.account.del(account);
-                store.cache.account_count.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
+    if !accounts_slice.is_empty() {
+        accounts_slice.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        t = iprof(7, t);
+        store.account.flush_batch(accounts_slice);
+        t = iprof(11, t);
+    }
+    if !rep_slice.is_empty() {
+        store.rep_weight.add_batch_in_place(rep_slice);
+        let _ = iprof(11, t);
     }
 }
 
-/// Polled by Hart 5 (`Ledger-B`) in Cluster 1 to execute Shards `8..15` B-Tree mutations
-/// in parallel while Hart 6 (`Ledger-A`) executes Shards `0..7`.
+/// Polled by Hart 5 (`Ledger-B`) in Cluster 1 to execute its shard stripe in parallel with Hart 6.
 #[inline]
 pub fn try_run_ledger_b_job() -> bool {
     let job_addr = LEDGER_B_JOB_PTR.swap(0, Ordering::AcqRel);
@@ -319,34 +827,52 @@ pub fn try_run_ledger_b_job() -> bool {
     // SAFETY: `job_addr` was published by Hart 6 on its stack and Hart 6 spins on
     // `LEDGER_B_JOB_DONE` with `Acquire` ordering before returning from the frame.
     unsafe {
-        let job = &*(job_addr as *const LedgerBFlushJob);
-        flush_shard_half(
-            &*job.store,
-            &*job.ext_succ,
-            &*job.pending,
-            &*job.all_sorted_blocks,
-            &*job.blocks_upper,
-            &*job.accounts,
-            true,
-        );
+        execute_stripe_job(&*(job_addr as *const LedgerStripeJob));
     }
     LEDGER_B_JOBS_COMPLETED.fetch_add(1, Ordering::Relaxed);
     LEDGER_B_JOB_DONE.store(true, Ordering::Release);
     true
 }
 
-/// Specialized open-addressed batch block table storing `(BlockHash, SavedBlock, BlockHash /* successor */)`
-/// contiguously so `into_entries()` can be sorted and passed directly to `BlockStore::put_batch_with_successors`.
+/// Polled by Hart 7 and Hart 4 (`Ledger-C`, Shards `11..16`) in Cluster 1's shared 512 KB L2.
+#[inline]
+pub fn try_run_ledger_c_job() -> bool {
+    let job_addr = LEDGER_C_JOB_PTR.swap(0, Ordering::AcqRel);
+    if job_addr == 0 {
+        return false;
+    }
+    // SAFETY: `job_addr` was claimed atomically via `swap(0, AcqRel)` by at most one hart,
+    // and Hart 6 spins on `LEDGER_C_JOB_DONE` with `Acquire` ordering before returning.
+    unsafe {
+        execute_stripe_job(&*(job_addr as *const LedgerStripeJob));
+    }
+    LEDGER_C_JOBS_COMPLETED.fetch_add(1, Ordering::Relaxed);
+    LEDGER_C_JOB_DONE.store(true, Ordering::Release);
+    true
+}
+
+/// Specialized generation-stamped batch block table storing `(BlockHash, SavedBlock, BlockHash /* successor */)`
+/// contiguously so `entries_mut()` can be sorted in-place and passed directly to `BlockStore::put_batch_with_successors`.
 struct FastBatchBlockMap {
-    slots: [u16; FAST_BATCH_SLOTS],
+    gen: u16,
+    slots: alloc::boxed::Box<[BatchGenSlot; FAST_BATCH_SLOTS]>,
     entries: Vec<(BlockHash, SavedBlock, BlockHash)>,
 }
 
 impl FastBatchBlockMap {
     #[inline]
     fn with_capacity(cap: usize) -> Self {
+        let slots: alloc::boxed::Box<[BatchGenSlot; FAST_BATCH_SLOTS]> =
+            match alloc::vec![BatchGenSlot::EMPTY; FAST_BATCH_SLOTS]
+                .into_boxed_slice()
+                .try_into()
+            {
+                Ok(b) => b,
+                Err(_) => unreachable!(),
+            };
         Self {
-            slots: [0u16; FAST_BATCH_SLOTS],
+            gen: 1,
+            slots,
             entries: Vec::with_capacity(cap),
         }
     }
@@ -357,14 +883,25 @@ impl FastBatchBlockMap {
     }
 
     #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.slots.fill(BatchGenSlot::EMPTY);
+            self.gen = 1;
+        }
+    }
+
+    #[inline]
     fn find_index(&self, key: &BlockHash) -> Option<usize> {
+        let gen = self.gen;
         let mut h = key.fast_hash() & FAST_BATCH_MASK;
         loop {
             let s = self.slots[h];
-            if s == 0 {
+            if s.gen != gen {
                 break;
             }
-            let idx = (s - 1) as usize;
+            let idx = s.idx as usize;
             if &self.entries[idx].0 == key {
                 return Some(idx);
             }
@@ -401,36 +938,783 @@ impl FastBatchBlockMap {
     }
 
     #[inline]
-    fn insert(&mut self, key: BlockHash, block: SavedBlock) {
+    fn insert(&mut self, key: BlockHash, block: SavedBlock) -> (usize, bool) {
         if self.entries.len() < FAST_BATCH_MAX_INDEXED {
+            let gen = self.gen;
             let mut h = key.fast_hash() & FAST_BATCH_MASK;
             loop {
                 let s = self.slots[h];
-                if s == 0 {
+                if s.gen != gen {
                     let idx = self.entries.len();
                     self.entries.push((key, block, BlockHash::zero()));
-                    self.slots[h] = (idx + 1) as u16;
-                    return;
+                    self.slots[h] = BatchGenSlot {
+                        gen,
+                        idx: idx as u16,
+                    };
+                    return (idx, true);
                 }
-                let idx = (s - 1) as usize;
+                let idx = s.idx as usize;
                 if self.entries[idx].0 == key {
                     self.entries[idx].1 = block;
-                    return;
+                    return (idx, false);
                 }
                 h = (h + 1) & FAST_BATCH_MASK;
             }
         } else if let Some(idx) = self.find_index(&key) {
             self.entries[idx].1 = block;
+            (idx, false)
         } else {
+            let idx = self.entries.len();
             self.entries.push((key, block, BlockHash::zero()));
+            (idx, true)
         }
     }
 
     #[inline(always)]
-    fn into_entries(self) -> Vec<(BlockHash, SavedBlock, BlockHash)> {
-        self.entries
+    fn entries(&self) -> &[(BlockHash, SavedBlock, BlockHash)] {
+        &self.entries
+    }
+
+    #[inline]
+    fn drain_blocks(&mut self) -> impl Iterator<Item = SavedBlock> + '_ {
+        self.entries.drain(..).map(|(_, sb, _)| sb)
     }
 }
+
+const META_H_ABSENT_ON_DISK: u16 = 1 << 0;
+const META_H_DUP_IN_BATCH: u16 = 1 << 1;
+const META_PREV_NOT_IN_BATCH: u16 = 1 << 2;
+const META_PREV_ABSENT_ON_DISK: u16 = 1 << 3;
+const META_IS_EPOCH_LINK: u16 = 1 << 4;
+const META_SRC_NOT_IN_BATCH: u16 = 1 << 5;
+const META_SRC_ABSENT_ON_DISK: u16 = 1 << 6;
+const META_CROSS_STRIPE_SRC: u16 = 1 << 7;
+const META_REFERENCED_CROSS_STRIPE: u16 = 1 << 8;
+
+#[inline(always)]
+fn acct_stripe(acc: &Account) -> usize {
+    usize::from((acc.as_bytes()[0] >> 4) >= 8)
+}
+
+#[inline(always)]
+fn acct_stripe_3(acc: &Account) -> usize {
+    let s = (acc.as_bytes()[0] >> 4) as usize;
+    if s < 5 {
+        0
+    } else if s < 11 {
+        1
+    } else {
+        2
+    }
+}
+
+#[inline(always)]
+fn acct_stripe_n(acc: &Account, n_stripes: usize) -> usize {
+    if n_stripes == 3 {
+        acct_stripe_3(acc)
+    } else {
+        acct_stripe(acc)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreScanMeta {
+    seen_acc_idx: u16,
+    hot_pend_idx: u16,
+    in_batch_src_idx: u16,
+    flags: u16,
+}
+
+impl PreScanMeta {
+    const EMPTY: Self = Self {
+        seen_acc_idx: u16::MAX,
+        hot_pend_idx: u16::MAX,
+        in_batch_src_idx: u16::MAX,
+        flags: 0,
+    };
+}
+
+const SLOT_PENDING: u8 = 0;
+const SLOT_COMMITTED_NON_SEND: u8 = 1;
+const SLOT_COMMITTED_SEND: u8 = 2;
+const SLOT_FAILED: u8 = 3;
+
+/// Cache-line-isolated cross-stripe commit slot (`128` bytes = 2 cache lines) so concurrent
+/// producer/consumer harts never false-share adjacent batch indices.
+#[repr(align(128))]
+struct BatchCommitSlot {
+    state: core::sync::atomic::AtomicU8,
+    consumed: core::sync::atomic::AtomicU8,
+    pending_stripe: core::cell::UnsafeCell<u8>,
+    pending_entry_idx: core::cell::UnsafeCell<u32>,
+    pending_dest: core::cell::UnsafeCell<Account>,
+    pending_info: core::cell::UnsafeCell<rsnano_core::PendingInfo>,
+}
+
+// SAFETY: `pending_*` cells are written exclusively by the single stripe owning the slot's block
+// BEFORE `state.store(SLOT_COMMITTED_SEND, Ordering::Release)`, and read by other stripes ONLY
+// AFTER observing `state.load(Ordering::Acquire) == SLOT_COMMITTED_SEND`.
+unsafe impl Sync for BatchCommitSlot {}
+
+impl BatchCommitSlot {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(SLOT_PENDING),
+            consumed: core::sync::atomic::AtomicU8::new(0),
+            pending_stripe: core::cell::UnsafeCell::new(0),
+            pending_entry_idx: core::cell::UnsafeCell::new(0),
+            pending_dest: core::cell::UnsafeCell::new(Account::zero()),
+            pending_info: core::cell::UnsafeCell::new(rsnano_core::PendingInfo::default()),
+        }
+    }
+}
+
+#[repr(align(64))]
+struct StripeValScratch {
+    failed_hashes: FastBatchMap<BlockHash, ()>,
+    deferred_blocks: FastBatchBlockMap,
+    external_successors: FastBatchMap<BlockHash, BlockHash>,
+    deferred_accounts: FastBatchMap<Account, (AccountInfo, AccountInfo)>,
+    deferred_pending: FastBatchMap<rsnano_core::PendingKey, DeferredPendingOp>,
+    consumed_cross_pending: FastBatchMap<rsnano_core::PendingKey, ()>,
+    old_tips: FastBatchMap<Account, BlockHash>,
+    outcomes: Vec<(u32, Result<(), BlockError>, u32)>,
+    new_accounts_opened: u64,
+    prof_create: u64,
+    prof_validate: u64,
+    prof_inserter: u64,
+    all_unique_in_order: bool,
+}
+
+impl StripeValScratch {
+    fn new(cap: usize) -> Self {
+        let half = (cap / 2).max(16);
+        Self {
+            failed_hashes: FastBatchMap::with_capacity(half),
+            deferred_blocks: FastBatchBlockMap::with_capacity(half),
+            external_successors: FastBatchMap::with_capacity(32),
+            deferred_accounts: FastBatchMap::with_capacity(128),
+            deferred_pending: FastBatchMap::with_capacity(half),
+            consumed_cross_pending: FastBatchMap::with_capacity(half),
+            old_tips: FastBatchMap::with_capacity(8),
+            outcomes: Vec::with_capacity(half),
+            new_accounts_opened: 0,
+            prof_create: 0,
+            prof_validate: 0,
+            prof_inserter: 0,
+            all_unique_in_order: true,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.failed_hashes.clear();
+        self.deferred_blocks.clear();
+        self.external_successors.clear();
+        self.deferred_accounts.clear();
+        self.deferred_pending.clear();
+        self.consumed_cross_pending.clear();
+        self.old_tips.clear();
+        self.outcomes.clear();
+        self.new_accounts_opened = 0;
+        self.prof_create = 0;
+        self.prof_validate = 0;
+        self.prof_inserter = 0;
+        self.all_unique_in_order = true;
+    }
+}
+
+struct StripeValSharedCtx<'a> {
+    store: &'a BtreeStore,
+    constants: &'a LedgerConstants,
+    items: &'a [(&'a Block, bool)],
+    prescan_meta: &'a [PreScanMeta],
+    seen_accounts: &'a FastBatchMap<Account, (Option<AccountInfo>, Option<Amount>, BlockHash)>,
+    hot_pends: &'a [rsnano_core::PendingInfo],
+    hash_queries: &'a [(BlockHash, u8)],
+    hash_results: &'a [(bool, Option<SavedBlock>)],
+    acct_queries: &'a [Account],
+    acct_results: &'a [Option<AccountInfo>],
+    pend_queries: &'a [rsnano_core::PendingKey],
+    pend_results: &'a [Option<rsnano_core::PendingInfo>],
+    batch_slots: &'a [BatchCommitSlot],
+    batch_now: rsnano_core::utils::UnixMillisTimestamp,
+    has_pruned: bool,
+    any_existing_hash: bool,
+    resolve_ctx: *const (),
+    resolve_fn: unsafe fn(*const (), usize, bool, bool) -> (bool, u64),
+}
+
+// SAFETY: `resolve_ctx` points to an `F: Fn(usize, bool, bool) -> (bool, u64) + Sync` on the
+// coordinator's stack frame for the duration of the synchronous barrier; all other fields are `&'a T` where `T: Sync`.
+unsafe impl<'a> Sync for StripeValSharedCtx<'a> {}
+
+#[inline]
+unsafe fn call_resolve_verified_trampoline<F>(
+    ctx: *const (),
+    idx: usize,
+    initial_verified: bool,
+    is_primary: bool,
+) -> (bool, u64)
+where
+    F: Fn(usize, bool, bool) -> (bool, u64) + Sync,
+{
+    (*(ctx as *const F))(idx, initial_verified, is_primary)
+}
+
+#[inline]
+fn validate_one_in_stripe(
+    shared: &StripeValSharedCtx<'_>,
+    scratch: &mut StripeValScratch,
+    idx: usize,
+    stripe_id: u8,
+    is_primary: bool,
+) -> (
+    Result<(), BlockError>,
+    u32,
+    u8,
+    Option<(u8, u32, Account, rsnano_core::PendingInfo)>,
+) {
+    let (block, initial_verified) = shared.items[idx];
+    let hash = block.hash();
+    let prev_hash = block.previous();
+
+    if !scratch.failed_hashes.is_empty()
+        && !prev_hash.is_zero()
+        && scratch.failed_hashes.contains_key(&prev_hash)
+    {
+        scratch.failed_hashes.insert(hash, ());
+        return (Err(BlockError::GapPrevious), u32::MAX, SLOT_FAILED, None);
+    }
+
+    let tp0 = kernel_common::clint::mtime();
+    let meta = shared.prescan_meta[idx];
+    let acc = block.account_field().unwrap_or_default();
+
+    let in_batch_account = if !scratch.deferred_accounts.is_empty() {
+        scratch
+            .deferred_accounts
+            .get(&acc)
+            .map(|(_, latest)| latest.clone())
+    } else {
+        None
+    };
+
+    let disk_account = if in_batch_account.is_none() {
+        if !shared.acct_queries.is_empty() {
+            if let Ok(i) = shared.acct_queries.binary_search(&acc) {
+                Some(shared.acct_results[i].clone())
+            } else if !cfg!(test) {
+                if meta.seen_acc_idx != u16::MAX {
+                    Some(
+                        shared.seen_accounts.entries()[meta.seen_acc_idx as usize]
+                            .1
+                            .0
+                            .clone(),
+                    )
+                } else {
+                    shared
+                        .seen_accounts
+                        .get(&acc)
+                        .map(|(hot_info, _, _)| hot_info.clone())
+                }
+            } else {
+                None
+            }
+        } else if !cfg!(test) {
+            if meta.seen_acc_idx != u16::MAX {
+                Some(
+                    shared.seen_accounts.entries()[meta.seen_acc_idx as usize]
+                        .1
+                        .0
+                        .clone(),
+                )
+            } else {
+                shared
+                    .seen_accounts
+                    .get(&acc)
+                    .map(|(hot_info, _, _)| hot_info.clone())
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let known_account_head_matches_prev = !cfg!(test)
+        && matches!(block, Block::State(_))
+        && !prev_hash.is_zero()
+        && (in_batch_account
+            .as_ref()
+            .is_some_and(|info| info.head == prev_hash)
+            || disk_account
+                .as_ref()
+                .and_then(|opt| opt.as_ref())
+                .is_some_and(|info| info.head == prev_hash));
+
+    if !prev_hash.is_zero()
+        && !cfg!(test)
+        && !known_account_head_matches_prev
+        && ((meta.flags & META_PREV_NOT_IN_BATCH) != 0
+            || !scratch.deferred_blocks.contains_key(&prev_hash))
+        && ((meta.flags & META_PREV_ABSENT_ON_DISK) != 0
+            || !shared.store.block.may_exist(&prev_hash))
+    {
+        scratch.failed_hashes.insert(hash, ());
+        return (Err(BlockError::GapPrevious), u32::MAX, SLOT_FAILED, None);
+    }
+
+    let in_batch_exists =
+        (meta.flags & META_H_DUP_IN_BATCH) != 0 && scratch.deferred_blocks.contains_key(&hash);
+
+    let in_batch_prev = if !prev_hash.is_zero()
+        && !known_account_head_matches_prev
+        && (meta.flags & META_PREV_NOT_IN_BATCH) == 0
+    {
+        scratch.deferred_blocks.get_block(&prev_hash).cloned()
+    } else {
+        None
+    };
+
+    let source_hash = block.source_or_link();
+    let known_non_receive = !cfg!(test)
+        && known_account_head_matches_prev
+        && match block {
+            Block::State(s) => {
+                let old_bal = in_batch_account
+                    .as_ref()
+                    .map(|i| i.balance)
+                    .or_else(|| {
+                        disk_account
+                            .as_ref()
+                            .and_then(|opt| opt.as_ref())
+                            .map(|i| i.balance)
+                    });
+                matches!(old_bal, Some(b) if s.balance() < b)
+            }
+            _ => false,
+        };
+    let need_source_lookup = !source_hash.is_zero() && !known_non_receive;
+
+    let mut used_cross_slot: Option<usize> = None;
+    let mut waited_cross_ticks = 0u64;
+    let (in_batch_pending, in_batch_source_exists) = if !need_source_lookup {
+        (None, false)
+    } else if (meta.flags & META_CROSS_STRIPE_SRC) != 0 && meta.in_batch_src_idx != u16::MAX {
+        let src_idx = meta.in_batch_src_idx as usize;
+        let slot = &shared.batch_slots[src_idx];
+        let mut st = slot.state.load(Ordering::Acquire);
+        if st == SLOT_PENDING {
+            let tw0 = kernel_common::clint::mtime();
+            loop {
+                core::hint::spin_loop();
+                st = slot.state.load(Ordering::Acquire);
+                if st != SLOT_PENDING {
+                    break;
+                }
+            }
+            waited_cross_ticks = kernel_common::clint::mtime() - tw0;
+        }
+        match st {
+            SLOT_COMMITTED_SEND => {
+                // SAFETY: `st == SLOT_COMMITTED_SEND` observed with `Acquire` synchronizes-with
+                // the producer stripe's `Release` store after initializing `pending_dest` & `pending_info`.
+                let (dest, info) = unsafe {
+                    (
+                        *slot.pending_dest.get(),
+                        (*slot.pending_info.get()).clone(),
+                    )
+                };
+                let pk = rsnano_core::PendingKey::new(acc, source_hash);
+                if dest == acc && !scratch.consumed_cross_pending.contains_key(&pk) {
+                    used_cross_slot = Some(src_idx);
+                    (Some(Some(info)), true)
+                } else {
+                    (Some(None), true)
+                }
+            }
+            SLOT_COMMITTED_NON_SEND => (None, true),
+            _ => (None, false),
+        }
+    } else {
+        let ib_pend = if !scratch.deferred_pending.is_empty() {
+            scratch
+                .deferred_pending
+                .get(&rsnano_core::PendingKey::new(acc, source_hash))
+                .map(|op| match op {
+                    DeferredPendingOp::Insert(info) => Some(info.clone()),
+                    DeferredPendingOp::DeleteOnDisk | DeferredPendingOp::CancelledInBatch => None,
+                })
+        } else {
+            None
+        };
+        let ib_src_exists = matches!(ib_pend, Some(Some(_)))
+            || ((meta.flags & META_SRC_NOT_IN_BATCH) == 0
+                && scratch.deferred_blocks.contains_key(&source_hash));
+        (ib_pend, ib_src_exists)
+    };
+
+    let disk_block_exists = if !in_batch_exists {
+        if !cfg!(test) && !shared.has_pruned {
+            if (meta.flags & META_H_ABSENT_ON_DISK) != 0
+                || (!shared.any_existing_hash && shared.hash_queries.is_empty())
+            {
+                Some(false)
+            } else if shared.hash_queries.is_empty() {
+                None
+            } else {
+                shared
+                    .hash_queries
+                    .binary_search_by(|(k, _)| k.cmp(&hash))
+                    .ok()
+                    .map(|i| shared.hash_results[i].0)
+            }
+        } else if shared.hash_queries.is_empty() {
+            None
+        } else {
+            shared
+                .hash_queries
+                .binary_search_by(|(k, _)| k.cmp(&hash))
+                .ok()
+                .map(|i| shared.hash_results[i].0)
+        }
+    } else {
+        None
+    };
+
+    let disk_prev_block = if !prev_hash.is_zero()
+        && !known_account_head_matches_prev
+        && in_batch_prev.is_none()
+        && !shared.hash_queries.is_empty()
+    {
+        shared
+            .hash_queries
+            .binary_search_by(|(k, _)| k.cmp(&prev_hash))
+            .ok()
+            .and_then(|i| {
+                if (shared.hash_queries[i].1 & PREFETCH_NEED_BLOCK) != 0 {
+                    Some(shared.hash_results[i].1.clone())
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let disk_pending = if in_batch_pending.is_none() && need_source_lookup {
+        if !cfg!(test) && meta.hot_pend_idx != u16::MAX {
+            Some(Some(shared.hot_pends[meta.hot_pend_idx as usize].clone()))
+        } else if !shared.pend_queries.is_empty() {
+            let pk = rsnano_core::PendingKey::new(acc, source_hash);
+            shared
+                .pend_queries
+                .binary_search(&pk)
+                .ok()
+                .map(|i| shared.pend_results[i].clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let disk_source_exists = if need_source_lookup && !in_batch_source_exists {
+        if !cfg!(test) && !shared.has_pruned {
+            if (meta.flags & META_SRC_ABSENT_ON_DISK) != 0 {
+                Some(false)
+            } else if !shared.store.block.may_exist(&source_hash) {
+                Some(false)
+            } else if shared.hash_queries.is_empty() {
+                None
+            } else {
+                shared
+                    .hash_queries
+                    .binary_search_by(|(k, _)| k.cmp(&source_hash))
+                    .ok()
+                    .map(|i| shared.hash_results[i].0)
+            }
+        } else if shared.hash_queries.is_empty() {
+            None
+        } else {
+            shared
+                .hash_queries
+                .binary_search_by(|(k, _)| k.cmp(&source_hash))
+                .ok()
+                .map(|i| shared.hash_results[i].0)
+        }
+    } else {
+        None
+    };
+
+    let prefetched = PrefetchedBlockData {
+        disk_block_exists,
+        disk_prev_block,
+        disk_account,
+        disk_pending,
+        disk_source_exists,
+    };
+
+    let tp1 = kernel_common::clint::mtime();
+    // SAFETY: `shared.resolve_ctx` and `shared.resolve_fn` were constructed from a live `F: Sync`
+    // reference on the coordinator stack frame.
+    let (signature_verified, waited_sig_ticks) =
+        unsafe { (shared.resolve_fn)(shared.resolve_ctx, idx, initial_verified, is_primary) };
+    let any = OwningAnySet::new(shared.store, shared.constants);
+    let validator = BlockValidatorFactory::new(&any, shared.constants, block)
+        .create_validator_with_batch_cache(
+            signature_verified,
+            in_batch_exists,
+            in_batch_prev,
+            in_batch_account,
+            in_batch_source_exists,
+            in_batch_pending,
+            prefetched,
+            shared.batch_now,
+        );
+    let result = validator.validate_owned();
+    let tp2 = kernel_common::clint::mtime();
+    scratch.prof_create += (tp1 - tp0).saturating_sub(waited_cross_ticks);
+    scratch.prof_validate += (tp2 - tp1).saturating_sub(waited_sig_ticks) + waited_cross_ticks;
+
+    let out = match result {
+        Ok(instructions) => {
+            let crate::block_insertion::BlockInsertInstructions {
+                account: ins_acc,
+                old_account_info,
+                set_account_info,
+                delete_pending,
+                insert_pending,
+                set_sideband,
+                ..
+            } = instructions;
+
+            if !set_account_info.head.is_zero()
+                && old_account_info.head.is_zero()
+                && set_account_info.open_block == set_account_info.head
+            {
+                scratch.new_accounts_opened += 1;
+            }
+
+            let saved_block = SavedBlock::new(block.clone(), set_sideband);
+            if !prev_hash.is_zero()
+                && !scratch.deferred_blocks.set_successor(&prev_hash, hash)
+            {
+                scratch.external_successors.insert(prev_hash, hash);
+            }
+
+            if let Some(del_key) = delete_pending {
+                if let Some(cross_src_idx) = used_cross_slot {
+                    scratch.consumed_cross_pending.insert(del_key, ());
+                    shared.batch_slots[cross_src_idx]
+                        .consumed
+                        .store(1, Ordering::Relaxed);
+                } else {
+                    let (_, slot_op, existed) = scratch
+                        .deferred_pending
+                        .entry_idx_or_insert_with(del_key, || DeferredPendingOp::DeleteOnDisk);
+                    if existed {
+                        *slot_op = match *slot_op {
+                            DeferredPendingOp::Insert(_) => DeferredPendingOp::CancelledInBatch,
+                            _ => DeferredPendingOp::DeleteOnDisk,
+                        };
+                    }
+                }
+            }
+
+            let mut published_send = None;
+            let slot_state = if let Some((ins_key, ins_info)) = insert_pending {
+                let need_pub = (meta.flags & META_REFERENCED_CROSS_STRIPE) != 0;
+                let pub_copy = if need_pub {
+                    Some((ins_key.receiving_account, ins_info.clone()))
+                } else {
+                    None
+                };
+                let mut opt_ins = Some(DeferredPendingOp::Insert(ins_info));
+                let (p_idx, p_slot, existed) = scratch
+                    .deferred_pending
+                    .entry_idx_or_insert_with(ins_key, || opt_ins.take().unwrap());
+                if existed {
+                    *p_slot = opt_ins.take().unwrap();
+                }
+                if let Some((dest, info_clone)) = pub_copy {
+                    published_send = Some((stripe_id, p_idx as u32, dest, info_clone));
+                }
+                SLOT_COMMITTED_SEND
+            } else {
+                SLOT_COMMITTED_NON_SEND
+            };
+
+            let mut opt_pair = Some((old_account_info, set_account_info));
+            let (_, entry_pair, existed) = scratch
+                .deferred_accounts
+                .entry_idx_or_insert_with(ins_acc, || opt_pair.take().unwrap());
+            if existed {
+                entry_pair.1 = opt_pair.take().unwrap().1;
+            }
+
+            let (d_idx, is_new) = scratch.deferred_blocks.insert(hash, saved_block);
+            if !is_new {
+                scratch.all_unique_in_order = false;
+            }
+            let packed = ((stripe_id as u32) << 24) | (d_idx as u32);
+            (Ok(()), packed, slot_state, published_send)
+        }
+        Err(err) => {
+            if err != BlockError::Old {
+                scratch.failed_hashes.insert(hash, ());
+            } else if !cfg!(test) {
+                scratch.old_tips.insert(acc, hash);
+                if !prev_hash.is_zero() {
+                    let _ = scratch.deferred_blocks.set_successor(&prev_hash, hash);
+                }
+            }
+            (Err(err), u32::MAX, SLOT_FAILED, None)
+        }
+    };
+
+    scratch.prof_inserter += kernel_common::clint::mtime() - tp2;
+    out
+}
+
+fn execute_validate_stripe(
+    shared: &StripeValSharedCtx<'_>,
+    indices: &[u32],
+    scratch: &mut StripeValScratch,
+    stripe_id: u8,
+    is_primary: bool,
+) {
+    for &batch_idx in indices {
+        let idx = batch_idx as usize;
+        let meta = shared.prescan_meta[idx];
+        let (status, packed_d_idx, slot_state, published_send) =
+            validate_one_in_stripe(shared, scratch, idx, stripe_id, is_primary);
+        if (meta.flags & META_REFERENCED_CROSS_STRIPE) != 0 {
+            let slot = &shared.batch_slots[idx];
+            if let Some((p_stripe, p_idx, dest, info)) = published_send {
+                // SAFETY: Only this stripe writes `slot` (`idx` belongs exclusively to `indices`),
+                // and readers spin until `slot.state.load(Acquire) == SLOT_COMMITTED_SEND` below.
+                unsafe {
+                    *slot.pending_stripe.get() = p_stripe;
+                    *slot.pending_entry_idx.get() = p_idx;
+                    *slot.pending_dest.get() = dest;
+                    *slot.pending_info.get() = info;
+                }
+            }
+            slot.state.store(slot_state, Ordering::Release);
+        }
+        scratch.outcomes.push((batch_idx, status, packed_d_idx));
+    }
+}
+
+struct BatchScratchArena {
+    failed_hashes: FastBatchMap<BlockHash, ()>,
+    deferred_blocks: FastBatchBlockMap,
+    external_successors: FastBatchMap<BlockHash, BlockHash>,
+    deferred_accounts: FastBatchMap<Account, (AccountInfo, AccountInfo)>,
+    deferred_pending: FastBatchMap<rsnano_core::PendingKey, DeferredPendingOp>,
+    old_tips: FastBatchMap<Account, BlockHash>,
+    seen_accounts: FastBatchMap<Account, (Option<AccountInfo>, Option<Amount>, BlockHash)>,
+    produced_in_batch: FastBatchMap<BlockHash, (Account, Option<Amount>, u16)>,
+    prescan_meta: Vec<PreScanMeta>,
+    hot_pends: Vec<rsnano_core::PendingInfo>,
+    raw_hashes: Vec<(BlockHash, u8)>,
+    hash_queries: Vec<(BlockHash, u8)>,
+    hash_results: Vec<(bool, Option<SavedBlock>)>,
+    acct_queries: Vec<Account>,
+    acct_results: Vec<Option<AccountInfo>>,
+    pend_queries: Vec<rsnano_core::PendingKey>,
+    pend_results: Vec<Option<rsnano_core::PendingInfo>>,
+    pending_sort_idx: Vec<rsnano_ledger_store::PendingSortEntry>,
+    block_sort_idx: Vec<rsnano_ledger_store::BlockSortEntry>,
+    rep_deltas: Vec<(PublicKey, Amount)>,
+    outcomes: Vec<(Result<(), BlockError>, u32)>,
+    stripe_indices: [Vec<u32>; 3],
+    cross_ref_indices: Vec<u32>,
+    batch_slots: Vec<BatchCommitSlot>,
+    stripes: [StripeValScratch; 3],
+}
+
+impl BatchScratchArena {
+    fn new(cap: usize) -> Self {
+        let mut slots = Vec::with_capacity(cap);
+        for _ in 0..cap {
+            slots.push(BatchCommitSlot::new());
+        }
+        Self {
+            failed_hashes: FastBatchMap::with_capacity(cap),
+            deferred_blocks: FastBatchBlockMap::with_capacity(cap),
+            external_successors: FastBatchMap::with_capacity(64),
+            deferred_accounts: FastBatchMap::with_capacity(256),
+            deferred_pending: FastBatchMap::with_capacity(cap),
+            old_tips: FastBatchMap::with_capacity(16),
+            seen_accounts: FastBatchMap::with_capacity(256),
+            produced_in_batch: FastBatchMap::with_capacity(cap),
+            prescan_meta: Vec::with_capacity(cap),
+            hot_pends: Vec::with_capacity(cap / 2),
+            raw_hashes: Vec::new(),
+            hash_queries: Vec::new(),
+            hash_results: Vec::new(),
+            acct_queries: Vec::new(),
+            acct_results: Vec::new(),
+            pend_queries: Vec::new(),
+            pend_results: Vec::new(),
+            pending_sort_idx: Vec::with_capacity(cap),
+            block_sort_idx: Vec::with_capacity(cap),
+            rep_deltas: Vec::with_capacity(256),
+            outcomes: Vec::with_capacity(cap),
+            stripe_indices: [
+                Vec::with_capacity(cap / 2),
+                Vec::with_capacity(cap / 2),
+                Vec::with_capacity(cap / 2),
+            ],
+            cross_ref_indices: Vec::with_capacity(cap / 2),
+            batch_slots: slots,
+            stripes: [
+                StripeValScratch::new(cap),
+                StripeValScratch::new(cap),
+                StripeValScratch::new(cap),
+            ],
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.failed_hashes.clear();
+        self.deferred_blocks.clear();
+        self.external_successors.clear();
+        self.deferred_accounts.clear();
+        self.deferred_pending.clear();
+        self.old_tips.clear();
+        self.seen_accounts.clear();
+        self.produced_in_batch.clear();
+        self.prescan_meta.clear();
+        self.hot_pends.clear();
+        self.raw_hashes.clear();
+        self.hash_queries.clear();
+        self.hash_results.clear();
+        self.acct_queries.clear();
+        self.acct_results.clear();
+        self.pend_queries.clear();
+        self.pend_results.clear();
+        self.pending_sort_idx.clear();
+        self.block_sort_idx.clear();
+        self.rep_deltas.clear();
+        self.outcomes.clear();
+        self.stripe_indices[0].clear();
+        self.stripe_indices[1].clear();
+        self.stripe_indices[2].clear();
+        self.cross_ref_indices.clear();
+        self.stripes[0].reset();
+        self.stripes[1].reset();
+        self.stripes[2].reset();
+    }
+}
+
+static BATCH_SCRATCH: spin::Mutex<Option<alloc::boxed::Box<BatchScratchArena>>> =
+    spin::Mutex::new(None);
 
 pub struct Ledger {
     pub store: BtreeStore,
@@ -593,7 +1877,7 @@ impl Ledger {
                         "[ledger] Genesis account info NOT found for account {}! Recreating from genesis block...",
                         genesis_account.encode_account()
                     );
-                    let mut info = rsnano_core::AccountInfo::default();
+                    let mut info = AccountInfo::default();
                     info.head = genesis.hash();
                     info.open_block = genesis.hash();
                     info.balance = self.constants.genesis_amount;
@@ -912,298 +2196,1514 @@ impl Ledger {
         &self,
         batch: impl IntoIterator<Item = (&'a Block, bool)>,
     ) -> BatchProcessResult {
+        self.process_batch_with_lazy_verifications(batch, |_, verified, _| (verified, 0))
+    }
+
+    pub fn process_batch_with_lazy_verifications<'a, F>(
+        &self,
+        batch: impl IntoIterator<Item = (&'a Block, bool)>,
+        resolve_verified: F,
+    ) -> BatchProcessResult
+    where
+        F: Fn(usize, bool, bool) -> (bool, u64) + Sync,
+    {
         let items: Vec<(&'a Block, bool)> = batch.into_iter().collect();
         let len = items.len();
         let mut processed = Vec::with_capacity(len);
-        let mut failed_hashes: FastBatchMap<BlockHash, ()> = FastBatchMap::with_capacity(len);
-        let mut deferred_blocks: FastBatchBlockMap = FastBatchBlockMap::with_capacity(len);
-        let mut external_successors: FastBatchMap<BlockHash, BlockHash> =
-            FastBatchMap::with_capacity(32);
-        let mut deferred_accounts: FastBatchMap<Account, (AccountInfo, AccountInfo)> =
-            FastBatchMap::with_capacity(64);
-        let mut deferred_pending: FastBatchMap<
-            rsnano_core::PendingKey,
-            DeferredPendingOp,
-        > = FastBatchMap::with_capacity(len);
-        let mut old_tips: FastBatchMap<Account, BlockHash> = FastBatchMap::with_capacity(16);
+        let mut scratch_lock = BATCH_SCRATCH.try_lock();
+        let mut fallback_scratch: Option<alloc::boxed::Box<BatchScratchArena>> = None;
+        let scratch: &mut BatchScratchArena = if let Some(ref mut opt) = scratch_lock {
+            let box_ref = opt.get_or_insert_with(|| alloc::boxed::Box::new(BatchScratchArena::new(2048)));
+            box_ref.reset();
+            &mut **box_ref
+        } else {
+            &mut **fallback_scratch.insert(alloc::boxed::Box::new(BatchScratchArena::new(len)))
+        };
+        let BatchScratchArena {
+            ref mut failed_hashes,
+            ref mut deferred_blocks,
+            ref mut external_successors,
+            ref mut deferred_accounts,
+            ref mut deferred_pending,
+            ref mut old_tips,
+            ref mut seen_accounts,
+            ref mut produced_in_batch,
+            ref mut prescan_meta,
+            ref mut hot_pends,
+            ref mut raw_hashes,
+            ref mut hash_queries,
+            ref mut hash_results,
+            ref mut acct_queries,
+            ref mut acct_results,
+            ref mut pend_queries,
+            ref mut pend_results,
+            ref mut pending_sort_idx,
+            ref mut block_sort_idx,
+            ref mut rep_deltas,
+            ref mut outcomes,
+            ref mut stripe_indices,
+            ref mut cross_ref_indices,
+            ref mut batch_slots,
+            ref mut stripes,
+        } = *scratch;
+        outcomes.reserve(len);
+        let mut all_unique_in_order = true;
         let batch_now = rsnano_core::utils::UnixMillisTimestamp::now();
-
-        for (idx, &(block, signature_verified)) in items.iter().enumerate() {
-            if idx + 4 < len {
-                let (ahead, _) = items[idx + 4];
-                self.store.block.prefetch_may_exist(&ahead.hash());
-                self.store.block.prefetch_may_exist(&ahead.previous());
-                self.store.block.prefetch_may_exist(&ahead.source_or_link());
-            }
-            let hash = block.hash();
-            let prev_hash = block.previous();
-
-            // Fast-path: if the exact predecessor block failed earlier in this batch,
-            // or is absent from both deferred_blocks and the block Cuckoo filter,
-            // this block's predecessor cannot exist in the ledger. Reject immediately as GapPrevious.
-            if !prev_hash.is_zero()
-                && (failed_hashes.contains_key(&prev_hash)
-                    || (!cfg!(test)
-                        && !deferred_blocks.contains_key(&prev_hash)
-                        && !self.store.block.may_exist(&prev_hash)))
-            {
-                failed_hashes.insert(hash, ());
-                processed.push((Err(BlockError::GapPrevious), None));
-                continue;
-            }
-
-            tracing::debug!("Ledger: validating block {}", hash);
-
-            let tp0 = kernel_common::clint::mtime();
-            let in_batch_exists = deferred_blocks.contains_key(&hash);
-            let in_batch_prev = if !prev_hash.is_zero() {
-                deferred_blocks.get_block(&prev_hash).cloned()
+        let has_pruned = self.store.pruned.has_pruned();
+        let mut any_existing_hash = false;
+        #[cfg(test)]
+        let stripe_test_forced = FORCE_STRIPE_VAL_TEST.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let stripe_test_forced = false;
+        let mut can_stripe_validate =
+            len >= 12 && len <= u16::MAX as usize && (!cfg!(test) || stripe_test_forced);
+        let target_val_stripes: usize =
+            if LEDGER_B_ONLINE.load(Ordering::Relaxed) && LEDGER_C_ONLINE.load(Ordering::Relaxed) {
+                3
             } else {
-                None
+                2
             };
-            let candidate_account = block
-                .account_field()
-                .or_else(|| in_batch_prev.as_ref().map(|p| p.account()));
-            let in_batch_account = candidate_account
-                .and_then(|acc| deferred_accounts.get(&acc).map(|(_, latest)| latest.clone()));
-            let source_hash = block.source_or_link();
-            let in_batch_source_exists =
-                !source_hash.is_zero() && deferred_blocks.contains_key(&source_hash);
+        let mut any_dup_in_batch = false;
+        let mut any_cross_stripe_src = false;
 
-            // If this is an epoch open block (or test mode) that queries `receivable_exists`,
-            // flush any deferred pending entries first so B-Tree scan sees them.
-            if !deferred_pending.is_empty()
-                && (cfg!(test)
-                    || (block.is_open()
-                        && self.constants.epochs.is_epoch_link(&source_hash.into())))
-            {
-                for (key, op) in deferred_pending.entries() {
-                    match op {
-                        DeferredPendingOp::Insert(info) => self.store.pending.put(key, info),
-                        DeferredPendingOp::DeleteOnDisk => self.store.pending.del(key),
-                        DeferredPendingOp::CancelledInBatch => {}
+        if len >= 4 {
+            let pf_t0 = kernel_common::clint::mtime();
+            prescan_meta.reserve(len);
+
+            for (idx, &(block, _)) in items.iter().enumerate() {
+                if !cfg!(test) && idx + 8 < len {
+                    let ahead = items[idx + 8].0;
+                    self.store.block.prefetch_may_exist(&ahead.hash());
+                    let ahead_prev = ahead.previous();
+                    self.store.block.prefetch_may_exist(&ahead_prev);
+                    let ahead_src = ahead.source_or_link();
+                    self.store.block.prefetch_may_exist(&ahead_src);
+                    if let Some(ahead_acc) = ahead.account_field() {
+                        if !ahead_acc.is_zero() {
+                            self.store.account.prefetch_hot(&ahead_acc);
+                            if !ahead_src.is_zero() {
+                                self.store.pending.prefetch_hot(
+                                    &rsnano_core::PendingKey::new(ahead_acc, ahead_src),
+                                );
+                            }
+                        }
                     }
                 }
-                deferred_pending.clear();
+                let mut meta = PreScanMeta::EMPTY;
+                let h = block.hash();
+                if cfg!(test) || has_pruned {
+                    raw_hashes.push((h, PREFETCH_NEED_EXISTS));
+                } else if self.store.block.may_exist(&h) {
+                    if self.store.block.is_hot(&h) {
+                        any_existing_hash = true;
+                    } else {
+                        raw_hashes.push((h, PREFETCH_NEED_EXISTS));
+                    }
+                } else {
+                    meta.flags |= META_H_ABSENT_ON_DISK;
+                }
+
+                let prev = block.previous();
+                let acc_opt = block.account_field().filter(|a| !a.is_zero());
+                if let Some(acc) = acc_opt {
+                    if can_stripe_validate {
+                        stripe_indices[acct_stripe_n(&acc, target_val_stripes)].push(idx as u32);
+                    }
+                } else {
+                    can_stripe_validate = false;
+                }
+                let mut prev_matches_hot_head = false;
+                let prev_bal_from_acc = if let Some(acc) = acc_opt {
+                    let (acc_idx, entry_val, existed) =
+                        seen_accounts.entry_idx_or_insert_with(acc, || {
+                            if cfg!(test) {
+                                acct_queries.push(acc);
+                                (None, block.balance_field(), h)
+                            } else {
+                                let hot_acc = match self.store.account.probe_hot(&acc) {
+                                    Some(resolved) => resolved,
+                                    None => {
+                                        acct_queries.push(acc);
+                                        None
+                                    }
+                                };
+                                let prev_b = hot_acc.as_ref().map(|a| a.balance);
+                                (hot_acc, block.balance_field().or(prev_b), h)
+                            }
+                        });
+                    if acc_idx < u16::MAX as usize {
+                        meta.seen_acc_idx = acc_idx as u16;
+                    }
+                    if existed {
+                        let (hot_info, cached_bal, latest_head) = entry_val;
+                        if !cfg!(test)
+                            && !prev.is_zero()
+                            && (*latest_head == prev
+                                || hot_info.as_ref().is_some_and(|a| a.head == prev))
+                        {
+                            prev_matches_hot_head = true;
+                        }
+                        let prev_b = *cached_bal;
+                        if let Some(new_b) = block.balance_field() {
+                            *cached_bal = Some(new_b);
+                        }
+                        *latest_head = h;
+                        prev_b
+                    } else {
+                        let (hot_info, _, _) = entry_val;
+                        if !cfg!(test)
+                            && !prev.is_zero()
+                            && hot_info.as_ref().is_some_and(|a| a.head == prev)
+                        {
+                            prev_matches_hot_head = true;
+                        }
+                        hot_info.as_ref().map(|a| a.balance)
+                    }
+                } else {
+                    None
+                };
+
+                let in_batch_prev_bal = if !prev.is_zero() {
+                    if prev_matches_hot_head {
+                        None
+                    } else if let Some(&(prev_acc, prev_b, _)) = produced_in_batch.get(&prev) {
+                        if Some(prev_acc) != acc_opt {
+                            can_stripe_validate = false;
+                        }
+                        Some(prev_b)
+                    } else {
+                        meta.flags |= META_PREV_NOT_IN_BATCH;
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if !prev.is_zero()
+                    && in_batch_prev_bal.is_none()
+                    && (!matches!(block, Block::State(_)) || !prev_matches_hot_head)
+                {
+                    if cfg!(test) || has_pruned {
+                        raw_hashes.push((prev, PREFETCH_NEED_BLOCK));
+                    } else if self.store.block.may_exist(&prev) {
+                        if !self.store.block.is_hot(&prev) {
+                            raw_hashes.push((prev, PREFETCH_NEED_BLOCK));
+                        }
+                    } else {
+                        meta.flags |= META_PREV_ABSENT_ON_DISK;
+                    }
+                }
+
+                let src = block.source_or_link();
+                if !src.is_zero() {
+                    let prev_bal_opt = if prev_matches_hot_head {
+                        prev_bal_from_acc
+                    } else {
+                        in_batch_prev_bal.flatten().or(prev_bal_from_acc)
+                    };
+                    let known_send = match (block, prev_bal_opt) {
+                        (Block::State(s), Some(prev_bal)) => s.balance() < prev_bal,
+                        _ => false,
+                    };
+                    let is_epoch_link = !known_send
+                        && matches!(
+                            block,
+                            Block::State(s) if self.constants.epochs.is_epoch_link(&s.link())
+                        );
+                    if is_epoch_link {
+                        meta.flags |= META_IS_EPOCH_LINK;
+                        can_stripe_validate = false;
+                    } else if let Some(&(src_acc, _, src_first_idx)) = produced_in_batch.get(&src) {
+                        meta.in_batch_src_idx = src_first_idx;
+                        if let Some(acc) = acc_opt {
+                            if acct_stripe_n(&src_acc, target_val_stripes)
+                                != acct_stripe_n(&acc, target_val_stripes)
+                            {
+                                meta.flags |= META_CROSS_STRIPE_SRC;
+                                any_cross_stripe_src = true;
+                                let src_meta = &mut prescan_meta[src_first_idx as usize];
+                                if (src_meta.flags & META_REFERENCED_CROSS_STRIPE) == 0 {
+                                    src_meta.flags |= META_REFERENCED_CROSS_STRIPE;
+                                    cross_ref_indices.push(src_first_idx as u32);
+                                }
+                            }
+                        }
+                    } else {
+                        meta.flags |= META_SRC_NOT_IN_BATCH;
+                        if !known_send {
+                            if cfg!(test) {
+                                raw_hashes.push((src, PREFETCH_NEED_EXISTS));
+                            }
+                            let src_may_exist =
+                                cfg!(test) || has_pruned || self.store.block.may_exist(&src);
+                            if !src_may_exist {
+                                meta.flags |= META_SRC_ABSENT_ON_DISK;
+                            } else if let Some(acc) = acc_opt {
+                                let pk = rsnano_core::PendingKey::new(acc, src);
+                                if cfg!(test) {
+                                    pend_queries.push(pk);
+                                } else if let Some(hot_pend) = self.store.pending.get_hot(&pk) {
+                                    let hp_idx = hot_pends.len();
+                                    if hp_idx < u16::MAX as usize {
+                                        hot_pends.push(hot_pend);
+                                        meta.hot_pend_idx = hp_idx as u16;
+                                    }
+                                } else {
+                                    pend_queries.push(pk);
+                                }
+                            }
+                        }
+                    }
+                }
+                let prod_acc = acc_opt.unwrap_or_default();
+                let (_, prod_entry, existed) = produced_in_batch
+                    .entry_idx_or_insert_with(h, || (prod_acc, block.balance_field(), idx as u16));
+                if existed {
+                    meta.flags |= META_H_DUP_IN_BATCH;
+                    any_dup_in_batch = true;
+                    if prod_entry.0 != prod_acc {
+                        can_stripe_validate = false;
+                    }
+                    prod_entry.1 = block.balance_field();
+                }
+                prescan_meta.push(meta);
+            }
+            if any_dup_in_batch && any_cross_stripe_src {
+                can_stripe_validate = false;
             }
 
-            let in_batch_pending = match (candidate_account, source_hash.is_zero()) {
-                (Some(acc), false) => deferred_pending
-                    .get(&rsnano_core::PendingKey::new(acc, source_hash))
-                    .map(|op| match op {
-                        DeferredPendingOp::Insert(info) => Some(info.clone()),
-                        DeferredPendingOp::DeleteOnDisk | DeferredPendingOp::CancelledInBatch => {
+            let total_cold_queries =
+                raw_hashes.len() + acct_queries.len() + pend_queries.len();
+            if total_cold_queries > 0 {
+                raw_hashes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                hash_queries.reserve(raw_hashes.len());
+                for &(h, f) in raw_hashes.iter() {
+                    if let Some(last) = hash_queries.last_mut() {
+                        if last.0 == h {
+                            last.1 |= f;
+                            continue;
+                        }
+                    }
+                    hash_queries.push((h, f));
+                }
+                acct_queries.sort_unstable();
+                acct_queries.dedup();
+                pend_queries.sort_unstable();
+                pend_queries.dedup();
+
+                hash_results.resize(hash_queries.len(), (false, None));
+                acct_results.resize(acct_queries.len(), None);
+                pend_results.resize(pend_queries.len(), None);
+
+                let use_parallel_stripes = cfg!(test) || total_cold_queries >= 8;
+                let stripe_guard = if use_parallel_stripes {
+                    STRIPE_DISPATCH_LOCK.try_lock()
+                } else {
+                    None
+                };
+                let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
+                let c_online = stripe_guard.is_some() && LEDGER_C_ONLINE.load(Ordering::Relaxed);
+
+                if b_online && c_online {
+                    let h_cut1 = hash_queries.partition_point(|(k, _)| (k.as_bytes()[0] >> 4) < 5);
+                    let h_cut2 = hash_queries.partition_point(|(k, _)| (k.as_bytes()[0] >> 4) < 11);
+                    let a_cut1 = acct_queries.partition_point(|k| (k.as_bytes()[0] >> 4) < 5);
+                    let a_cut2 = acct_queries.partition_point(|k| (k.as_bytes()[0] >> 4) < 11);
+                    let p_cut1 = pend_queries
+                        .partition_point(|k| (k.receiving_account.as_bytes()[0] >> 4) < 5);
+                    let p_cut2 = pend_queries
+                        .partition_point(|k| (k.receiving_account.as_bytes()[0] >> 4) < 11);
+
+                    let (hr0, hr_rest) = hash_results.split_at_mut(h_cut1);
+                    let (hr1, hr2) = hr_rest.split_at_mut(h_cut2 - h_cut1);
+                    let (ar0, ar_rest) = acct_results.split_at_mut(a_cut1);
+                    let (ar1, ar2) = ar_rest.split_at_mut(a_cut2 - a_cut1);
+                    let (pr0, pr_rest) = pend_results.split_at_mut(p_cut1);
+                    let (pr1, pr2) = pr_rest.split_at_mut(p_cut2 - p_cut1);
+
+                    let job_b = LedgerStripeJob::PrefetchReads {
+                        store: &self.store as *const BtreeStore,
+                        hash_queries: &hash_queries[h_cut1..h_cut2] as *const [(BlockHash, u8)],
+                        hash_results: hr1 as *mut [(bool, Option<SavedBlock>)],
+                        acct_queries: &acct_queries[a_cut1..a_cut2] as *const [Account],
+                        acct_results: ar1 as *mut [Option<AccountInfo>],
+                        pend_queries: &pend_queries[p_cut1..p_cut2]
+                            as *const [rsnano_core::PendingKey],
+                        pend_results: pr1 as *mut [Option<rsnano_core::PendingInfo>],
+                    };
+                    let job_c = LedgerStripeJob::PrefetchReads {
+                        store: &self.store as *const BtreeStore,
+                        hash_queries: &hash_queries[h_cut2..] as *const [(BlockHash, u8)],
+                        hash_results: hr2 as *mut [(bool, Option<SavedBlock>)],
+                        acct_queries: &acct_queries[a_cut2..] as *const [Account],
+                        acct_results: ar2 as *mut [Option<AccountInfo>],
+                        pend_queries: &pend_queries[p_cut2..] as *const [rsnano_core::PendingKey],
+                        pend_results: pr2 as *mut [Option<rsnano_core::PendingInfo>],
+                    };
+                    let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+                    let job_c_addr = &job_c as *const LedgerStripeJob as usize;
+                    LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+                    LEDGER_C_JOB_DONE.store(false, Ordering::Release);
+                    LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+                    LEDGER_C_JOB_PTR.store(job_c_addr, Ordering::Release);
+
+                    execute_prefetch_slice(
+                        &self.store,
+                        &hash_queries[..h_cut1],
+                        hr0,
+                        &acct_queries[..a_cut1],
+                        ar0,
+                        &pend_queries[..p_cut1],
+                        pr0,
+                    );
+
+                    let stole_b = LEDGER_B_JOB_PTR
+                        .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
+                    if stole_b {
+                        execute_prefetch_slice(
+                            &self.store,
+                            &hash_queries[h_cut1..h_cut2],
+                            hr1,
+                            &acct_queries[a_cut1..a_cut2],
+                            ar1,
+                            &pend_queries[p_cut1..p_cut2],
+                            pr1,
+                        );
+                    }
+                    let stole_c = LEDGER_C_JOB_PTR
+                        .compare_exchange(job_c_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
+                    if stole_c {
+                        execute_prefetch_slice(
+                            &self.store,
+                            &hash_queries[h_cut2..],
+                            hr2,
+                            &acct_queries[a_cut2..],
+                            ar2,
+                            &pend_queries[p_cut2..],
+                            pr2,
+                        );
+                    }
+                    if !stole_b {
+                        while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                            core::hint::spin_loop();
+                        }
+                    }
+                    if !stole_c {
+                        while !LEDGER_C_JOB_DONE.load(Ordering::Acquire) {
+                            core::hint::spin_loop();
+                        }
+                    }
+                } else if b_online {
+                    let h_mid =
+                        hash_queries.partition_point(|(k, _)| (k.as_bytes()[0] >> 4) < 8);
+                    let a_mid = acct_queries.partition_point(|k| (k.as_bytes()[0] >> 4) < 8);
+                    let p_mid = pend_queries
+                        .partition_point(|k| (k.receiving_account.as_bytes()[0] >> 4) < 8);
+                    let (hr0, hr1) = hash_results.split_at_mut(h_mid);
+                    let (ar0, ar1) = acct_results.split_at_mut(a_mid);
+                    let (pr0, pr1) = pend_results.split_at_mut(p_mid);
+
+                    let job_b = LedgerStripeJob::PrefetchReads {
+                        store: &self.store as *const BtreeStore,
+                        hash_queries: &hash_queries[h_mid..] as *const [(BlockHash, u8)],
+                        hash_results: hr1 as *mut [(bool, Option<SavedBlock>)],
+                        acct_queries: &acct_queries[a_mid..] as *const [Account],
+                        acct_results: ar1 as *mut [Option<AccountInfo>],
+                        pend_queries: &pend_queries[p_mid..] as *const [rsnano_core::PendingKey],
+                        pend_results: pr1 as *mut [Option<rsnano_core::PendingInfo>],
+                    };
+                    let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+                    LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+                    LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+
+                    execute_prefetch_slice(
+                        &self.store,
+                        &hash_queries[..h_mid],
+                        hr0,
+                        &acct_queries[..a_mid],
+                        ar0,
+                        &pend_queries[..p_mid],
+                        pr0,
+                    );
+
+                    if LEDGER_B_JOB_PTR
+                        .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        execute_prefetch_slice(
+                            &self.store,
+                            &hash_queries[h_mid..],
+                            hr1,
+                            &acct_queries[a_mid..],
+                            ar1,
+                            &pend_queries[p_mid..],
+                            pr1,
+                        );
+                    } else {
+                        while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                            core::hint::spin_loop();
+                        }
+                    }
+                } else {
+                    execute_prefetch_slice(
+                        &self.store,
+                        hash_queries,
+                        hash_results,
+                        acct_queries,
+                        acct_results,
+                        pend_queries,
+                        pend_results,
+                    );
+                }
+            }
+            let pf_dt = kernel_common::clint::mtime() - pf_t0;
+            LEDGER_PROF[0].fetch_add(pf_dt, core::sync::atomic::Ordering::Relaxed);
+            LEDGER_PROF[3].fetch_add(pf_dt, core::sync::atomic::Ordering::Relaxed);
+        }
+
+        let mut sum_prof_create = 0u64;
+        let mut sum_prof_validate = 0u64;
+        let mut sum_prof_inserter = 0u64;
+        let mut new_accounts_opened = 0u64;
+        let mut ran_stripe_val: usize = 0;
+
+        if can_stripe_validate {
+            let val_guard = STRIPE_DISPATCH_LOCK.try_lock();
+            let b_val_online = val_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
+            let c_val_online = val_guard.is_some() && LEDGER_C_ONLINE.load(Ordering::Relaxed);
+
+            if target_val_stripes == 3 && b_val_online && c_val_online {
+                while batch_slots.len() < len {
+                    batch_slots.push(BatchCommitSlot::new());
+                }
+                for &ref_idx in cross_ref_indices.iter() {
+                    let s = &batch_slots[ref_idx as usize];
+                    s.state.store(SLOT_PENDING, Ordering::Relaxed);
+                    s.consumed.store(0, Ordering::Relaxed);
+                }
+
+                let shared = StripeValSharedCtx {
+                    store: &self.store,
+                    constants: &self.constants,
+                    items: &items,
+                    prescan_meta,
+                    seen_accounts,
+                    hot_pends,
+                    hash_queries,
+                    hash_results,
+                    acct_queries,
+                    acct_results,
+                    pend_queries,
+                    pend_results,
+                    batch_slots,
+                    batch_now,
+                    has_pruned,
+                    any_existing_hash,
+                    resolve_ctx: &resolve_verified as *const F as *const (),
+                    resolve_fn: call_resolve_verified_trampoline::<F>,
+                };
+                // SAFETY: `shared_ptr` is only dereferenced by Cluster 1 worker harts while `val_guard`
+                // is held and before `LEDGER_B_JOB_DONE` & `LEDGER_C_JOB_DONE` are observed with `Acquire`.
+                let shared_ptr = &shared as *const StripeValSharedCtx<'_>
+                    as *const StripeValSharedCtx<'static>;
+                let start_gate = core::sync::atomic::AtomicU8::new(0);
+                let [ref mut st0, ref mut st1, ref mut st2] = *stripes;
+
+                let job_b = LedgerStripeJob::ValidateStripe {
+                    shared: shared_ptr,
+                    indices: stripe_indices[1].as_slice() as *const [u32],
+                    scratch: st1 as *mut StripeValScratch,
+                    stripe_id: 1,
+                    start_gate: &start_gate as *const core::sync::atomic::AtomicU8,
+                };
+                let job_c = LedgerStripeJob::ValidateStripe {
+                    shared: shared_ptr,
+                    indices: stripe_indices[2].as_slice() as *const [u32],
+                    scratch: st2 as *mut StripeValScratch,
+                    stripe_id: 2,
+                    start_gate: &start_gate as *const core::sync::atomic::AtomicU8,
+                };
+                let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+                let job_c_addr = &job_c as *const LedgerStripeJob as usize;
+                LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+                LEDGER_C_JOB_DONE.store(false, Ordering::Release);
+                LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+                LEDGER_C_JOB_PTR.store(job_c_addr, Ordering::Release);
+
+                let max_claim_spins = if cfg!(test) { 500_000usize } else { 4096usize };
+                for _ in 0..max_claim_spins {
+                    if LEDGER_B_JOB_PTR.load(Ordering::Acquire) == 0
+                        && LEDGER_C_JOB_PTR.load(Ordering::Acquire) == 0
+                    {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+
+                let cancelled_b = LEDGER_B_JOB_PTR
+                    .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                let cancelled_c = LEDGER_C_JOB_PTR
+                    .compare_exchange(job_c_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+
+                if !cancelled_b && !cancelled_c {
+                    start_gate.store(1, Ordering::Release);
+                    execute_validate_stripe(&shared, &stripe_indices[0], st0, 0, true);
+                    let tb_wait = kernel_common::clint::mtime();
+                    while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                        core::hint::spin_loop();
+                    }
+                    while !LEDGER_C_JOB_DONE.load(Ordering::Acquire) {
+                        core::hint::spin_loop();
+                    }
+                    let barrier_wait = kernel_common::clint::mtime() - tb_wait;
+
+                    let t_merge = kernel_common::clint::mtime();
+                    for &ref_idx in cross_ref_indices.iter() {
+                        let slot = &batch_slots[ref_idx as usize];
+                        if slot.consumed.load(Ordering::Relaxed) != 0 {
+                            // SAFETY: `slot` was published before `LEDGER_B_JOB_DONE`/`LEDGER_C_JOB_DONE`.
+                            let (ps, pi) = unsafe {
+                                (
+                                    *slot.pending_stripe.get() as usize,
+                                    *slot.pending_entry_idx.get() as usize,
+                                )
+                            };
+                            let target_pend = match ps {
+                                0 => &mut st0.deferred_pending,
+                                1 => &mut st1.deferred_pending,
+                                _ => &mut st2.deferred_pending,
+                            };
+                            target_pend.entries_mut()[pi].1 = DeferredPendingOp::CancelledInBatch;
+                        }
+                    }
+
+                    outcomes.resize(len, (Ok(()), u32::MAX));
+                    for st in [&*st0, &*st1, &*st2] {
+                        for &(b_idx, status, packed_d) in st.outcomes.iter() {
+                            outcomes[b_idx as usize] = (status, packed_d);
+                        }
+                    }
+                    all_unique_in_order = st0.all_unique_in_order
+                        && st1.all_unique_in_order
+                        && st2.all_unique_in_order;
+                    new_accounts_opened =
+                        st0.new_accounts_opened + st1.new_accounts_opened + st2.new_accounts_opened;
+                    sum_prof_create = st0.prof_create;
+                    sum_prof_validate = st0.prof_validate + barrier_wait;
+                    sum_prof_inserter =
+                        st0.prof_inserter + (kernel_common::clint::mtime() - t_merge);
+                    ran_stripe_val = 3;
+                } else {
+                    start_gate.store(2, Ordering::Release);
+                    if !cancelled_b {
+                        while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                            core::hint::spin_loop();
+                        }
+                    }
+                    if !cancelled_c {
+                        while !LEDGER_C_JOB_DONE.load(Ordering::Acquire) {
+                            core::hint::spin_loop();
+                        }
+                    }
+                }
+            } else if target_val_stripes == 2 && b_val_online {
+                while batch_slots.len() < len {
+                    batch_slots.push(BatchCommitSlot::new());
+                }
+                for &ref_idx in cross_ref_indices.iter() {
+                    let s = &batch_slots[ref_idx as usize];
+                    s.state.store(SLOT_PENDING, Ordering::Relaxed);
+                    s.consumed.store(0, Ordering::Relaxed);
+                }
+
+                let shared = StripeValSharedCtx {
+                    store: &self.store,
+                    constants: &self.constants,
+                    items: &items,
+                    prescan_meta,
+                    seen_accounts,
+                    hot_pends,
+                    hash_queries,
+                    hash_results,
+                    acct_queries,
+                    acct_results,
+                    pend_queries,
+                    pend_results,
+                    batch_slots,
+                    batch_now,
+                    has_pruned,
+                    any_existing_hash,
+                    resolve_ctx: &resolve_verified as *const F as *const (),
+                    resolve_fn: call_resolve_verified_trampoline::<F>,
+                };
+                // SAFETY: `shared_ptr` is only dereferenced by Hart 5 while `val_guard`
+                // is held and before `LEDGER_B_JOB_DONE` is observed with `Ordering::Acquire` below.
+                let shared_ptr = &shared as *const StripeValSharedCtx<'_>
+                    as *const StripeValSharedCtx<'static>;
+                let start_gate = core::sync::atomic::AtomicU8::new(0);
+                let [ref mut st0, ref mut st1, _] = *stripes;
+
+                let job_b = LedgerStripeJob::ValidateStripe {
+                    shared: shared_ptr,
+                    indices: stripe_indices[1].as_slice() as *const [u32],
+                    scratch: st1 as *mut StripeValScratch,
+                    stripe_id: 1,
+                    start_gate: &start_gate as *const core::sync::atomic::AtomicU8,
+                };
+                let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+                LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+                LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+
+                let max_claim_spins = if cfg!(test) { 500_000usize } else { 2048usize };
+                for _ in 0..max_claim_spins {
+                    if LEDGER_B_JOB_PTR.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+
+                let cancelled_b = LEDGER_B_JOB_PTR
+                    .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+
+                if !cancelled_b {
+                    start_gate.store(1, Ordering::Release);
+                    execute_validate_stripe(
+                        &shared,
+                        &stripe_indices[0],
+                        st0,
+                        0,
+                        true,
+                    );
+                    let tb_wait = kernel_common::clint::mtime();
+                    while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                        core::hint::spin_loop();
+                    }
+                    let barrier_wait = kernel_common::clint::mtime() - tb_wait;
+
+                    let t_merge = kernel_common::clint::mtime();
+                    for &ref_idx in cross_ref_indices.iter() {
+                        let slot = &batch_slots[ref_idx as usize];
+                        if slot.consumed.load(Ordering::Relaxed) != 0 {
+                            // SAFETY: `slot` was published by its producer stripe before `LEDGER_B_JOB_DONE`.
+                            let (ps, pi) = unsafe {
+                                (
+                                    *slot.pending_stripe.get() as usize,
+                                    *slot.pending_entry_idx.get() as usize,
+                                )
+                            };
+                            let target_pend = if ps == 0 {
+                                &mut st0.deferred_pending
+                            } else {
+                                &mut st1.deferred_pending
+                            };
+                            target_pend.entries_mut()[pi].1 = DeferredPendingOp::CancelledInBatch;
+                        }
+                    }
+
+                    outcomes.resize(len, (Ok(()), u32::MAX));
+                    for st in [&*st0, &*st1] {
+                        for &(b_idx, status, packed_d) in st.outcomes.iter() {
+                            outcomes[b_idx as usize] = (status, packed_d);
+                        }
+                    }
+                    all_unique_in_order = st0.all_unique_in_order && st1.all_unique_in_order;
+                    new_accounts_opened = st0.new_accounts_opened + st1.new_accounts_opened;
+                    sum_prof_create = st0.prof_create;
+                    sum_prof_validate = st0.prof_validate + barrier_wait;
+                    sum_prof_inserter =
+                        st0.prof_inserter + (kernel_common::clint::mtime() - t_merge);
+                    ran_stripe_val = 2;
+                } else {
+                    start_gate.store(2, Ordering::Release);
+                }
+            }
+        }
+
+        if ran_stripe_val == 0 {
+            for (idx, &(block, signature_verified)) in items.iter().enumerate() {
+                let hash = block.hash();
+                let prev_hash = block.previous();
+
+                if !failed_hashes.is_empty()
+                    && !prev_hash.is_zero()
+                    && failed_hashes.contains_key(&prev_hash)
+                {
+                    failed_hashes.insert(hash, ());
+                    outcomes.push((Err(BlockError::GapPrevious), u32::MAX));
+                    continue;
+                }
+
+                let tp0 = kernel_common::clint::mtime();
+                let meta = if len >= 4 {
+                    prescan_meta[idx]
+                } else {
+                    PreScanMeta::EMPTY
+                };
+                let direct_acc = block.account_field().filter(|a| !a.is_zero());
+                let in_batch_account = if !deferred_accounts.is_empty() {
+                    direct_acc.and_then(|acc| {
+                        deferred_accounts.get(&acc).map(|(_, latest)| latest.clone())
+                    })
+                } else {
+                    None
+                };
+                let disk_account = if in_batch_account.is_none() && len >= 4 {
+                    direct_acc.and_then(|acc| {
+                        if !acct_queries.is_empty() {
+                            if let Ok(i) = acct_queries.binary_search(&acc) {
+                                return Some(acct_results[i].clone());
+                            }
+                        }
+                        if !cfg!(test) {
+                            if meta.seen_acc_idx != u16::MAX {
+                                Some(seen_accounts.entries()[meta.seen_acc_idx as usize].1.0.clone())
+                            } else {
+                                seen_accounts
+                                    .get(&acc)
+                                    .map(|(hot_info, _, _)| hot_info.clone())
+                            }
+                        } else {
                             None
                         }
-                    }),
-                _ => None,
-            };
+                    })
+                } else {
+                    None
+                };
 
-            let any = OwningAnySet::new(&self.store, &self.constants);
-            let validator = BlockValidatorFactory::new(&any, &self.constants, block)
-                .create_validator_with_batch_cache(
-                    signature_verified,
-                    in_batch_exists,
-                    in_batch_prev,
-                    in_batch_account,
-                    in_batch_source_exists,
-                    in_batch_pending,
-                    batch_now,
-                );
-            let tp1 = kernel_common::clint::mtime();
-            let result = validator.validate();
-            let tp2 = kernel_common::clint::mtime();
-            LEDGER_PROF[0].fetch_add(tp1 - tp0, core::sync::atomic::Ordering::Relaxed);
-            LEDGER_PROF[1].fetch_add(tp2 - tp1, core::sync::atomic::Ordering::Relaxed);
+                let known_account_head_matches_prev = !cfg!(test)
+                    && matches!(block, Block::State(_))
+                    && !prev_hash.is_zero()
+                    && (in_batch_account
+                        .as_ref()
+                        .is_some_and(|info| info.head == prev_hash)
+                        || disk_account
+                            .as_ref()
+                            .and_then(|opt| opt.as_ref())
+                            .is_some_and(|info| info.head == prev_hash));
 
-            match result {
-                Ok(instructions) => {
-                    let tp3 = kernel_common::clint::mtime();
-                    let inserted = BlockInserter::new(self, &mut (), block, &instructions)
-                        .insert_with_options(true);
-                    LEDGER_PROF[2].fetch_add(
-                        kernel_common::clint::mtime() - tp3,
-                        core::sync::atomic::Ordering::Relaxed,
+                if !prev_hash.is_zero()
+                    && !cfg!(test)
+                    && !known_account_head_matches_prev
+                    && ((meta.flags & META_PREV_NOT_IN_BATCH) != 0
+                        || !deferred_blocks.contains_key(&prev_hash))
+                    && ((meta.flags & META_PREV_ABSENT_ON_DISK) != 0
+                        || !self.store.block.may_exist(&prev_hash))
+                {
+                    failed_hashes.insert(hash, ());
+                    outcomes.push((Err(BlockError::GapPrevious), u32::MAX));
+                    continue;
+                }
+
+                tracing::debug!("Ledger: validating block {}", hash);
+
+                let in_batch_exists = if len >= 4 {
+                    (meta.flags & META_H_DUP_IN_BATCH) != 0 && deferred_blocks.contains_key(&hash)
+                } else {
+                    deferred_blocks.contains_key(&hash)
+                };
+                let in_batch_prev = if !prev_hash.is_zero()
+                    && !known_account_head_matches_prev
+                    && (meta.flags & META_PREV_NOT_IN_BATCH) == 0
+                {
+                    deferred_blocks.get_block(&prev_hash).cloned()
+                } else {
+                    None
+                };
+                let candidate_account =
+                    direct_acc.or_else(|| in_batch_prev.as_ref().map(|p| p.account()));
+                let in_batch_account = if direct_acc.is_some() {
+                    in_batch_account
+                } else if !deferred_accounts.is_empty() {
+                    candidate_account.and_then(|acc| {
+                        deferred_accounts.get(&acc).map(|(_, latest)| latest.clone())
+                    })
+                } else {
+                    None
+                };
+                let source_hash = block.source_or_link();
+                let known_non_receive = !cfg!(test)
+                    && known_account_head_matches_prev
+                    && match block {
+                        Block::State(s) => {
+                            let old_bal = in_batch_account
+                                .as_ref()
+                                .map(|i| i.balance)
+                                .or_else(|| {
+                                    disk_account
+                                        .as_ref()
+                                        .and_then(|opt| opt.as_ref())
+                                        .map(|i| i.balance)
+                                });
+                            matches!(old_bal, Some(b) if s.balance() < b)
+                        }
+                        _ => false,
+                    };
+                let need_source_lookup = !source_hash.is_zero() && !known_non_receive;
+
+                let mut flushed_deferred_pending = false;
+                if !deferred_pending.is_empty()
+                    && (cfg!(test)
+                        || (block.is_open()
+                            && (if len >= 4 && !known_non_receive {
+                                (meta.flags & META_IS_EPOCH_LINK) != 0
+                            } else {
+                                self.constants.epochs.is_epoch_link(&source_hash.into())
+                            })))
+                {
+                    for (key, op) in deferred_pending.entries() {
+                        match op {
+                            DeferredPendingOp::Insert(info) => self.store.pending.put(key, info),
+                            DeferredPendingOp::DeleteOnDisk => self.store.pending.del(key),
+                            DeferredPendingOp::CancelledInBatch => {}
+                        }
+                    }
+                    deferred_pending.clear();
+                    flushed_deferred_pending = true;
+                }
+
+                let in_batch_pending = if !deferred_pending.is_empty() && need_source_lookup {
+                    candidate_account.and_then(|acc| {
+                        deferred_pending
+                            .get(&rsnano_core::PendingKey::new(acc, source_hash))
+                            .map(|op| match op {
+                                DeferredPendingOp::Insert(info) => Some(info.clone()),
+                                DeferredPendingOp::DeleteOnDisk
+                                | DeferredPendingOp::CancelledInBatch => None,
+                            })
+                    })
+                } else {
+                    None
+                };
+
+                let in_batch_source_exists = need_source_lookup
+                    && (matches!(in_batch_pending, Some(Some(_)))
+                        || ((meta.flags & META_SRC_NOT_IN_BATCH) == 0
+                            && deferred_blocks.contains_key(&source_hash)));
+
+                let prefetched = if len >= 4 {
+                    let disk_block_exists = if !in_batch_exists {
+                        if !cfg!(test) && !has_pruned {
+                            if (meta.flags & META_H_ABSENT_ON_DISK) != 0
+                                || (!any_existing_hash && hash_queries.is_empty())
+                            {
+                                Some(false)
+                            } else if hash_queries.is_empty() {
+                                None
+                            } else {
+                                hash_queries
+                                    .binary_search_by(|(k, _)| k.cmp(&hash))
+                                    .ok()
+                                    .map(|i| hash_results[i].0)
+                            }
+                        } else if hash_queries.is_empty() {
+                            None
+                        } else {
+                            hash_queries
+                                .binary_search_by(|(k, _)| k.cmp(&hash))
+                                .ok()
+                                .map(|i| hash_results[i].0)
+                        }
+                    } else {
+                        None
+                    };
+                    let disk_prev_block = if !prev_hash.is_zero()
+                        && !known_account_head_matches_prev
+                        && in_batch_prev.is_none()
+                        && !hash_queries.is_empty()
+                    {
+                        hash_queries
+                            .binary_search_by(|(k, _)| k.cmp(&prev_hash))
+                            .ok()
+                            .and_then(|i| {
+                                if (hash_queries[i].1 & PREFETCH_NEED_BLOCK) != 0 {
+                                    Some(hash_results[i].1.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                    } else {
+                        None
+                    };
+                    let disk_pending = if !flushed_deferred_pending
+                        && in_batch_pending.is_none()
+                        && need_source_lookup
+                    {
+                        if !cfg!(test) && meta.hot_pend_idx != u16::MAX {
+                            Some(Some(hot_pends[meta.hot_pend_idx as usize].clone()))
+                        } else if !pend_queries.is_empty() {
+                            direct_acc.and_then(|acc| {
+                                let pk = rsnano_core::PendingKey::new(acc, source_hash);
+                                pend_queries
+                                    .binary_search(&pk)
+                                    .ok()
+                                    .map(|i| pend_results[i].clone())
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let disk_source_exists = if need_source_lookup && !in_batch_source_exists {
+                        if !cfg!(test) && !has_pruned {
+                            if (meta.flags & META_SRC_ABSENT_ON_DISK) != 0 {
+                                Some(false)
+                            } else if !self.store.block.may_exist(&source_hash) {
+                                Some(false)
+                            } else if hash_queries.is_empty() {
+                                None
+                            } else {
+                                hash_queries
+                                    .binary_search_by(|(k, _)| k.cmp(&source_hash))
+                                    .ok()
+                                    .map(|i| hash_results[i].0)
+                            }
+                        } else if hash_queries.is_empty() {
+                            None
+                        } else {
+                            hash_queries
+                                .binary_search_by(|(k, _)| k.cmp(&source_hash))
+                                .ok()
+                                .map(|i| hash_results[i].0)
+                        }
+                    } else {
+                        None
+                    };
+                    PrefetchedBlockData {
+                        disk_block_exists,
+                        disk_prev_block,
+                        disk_account,
+                        disk_pending,
+                        disk_source_exists,
+                    }
+                } else {
+                    PrefetchedBlockData::default()
+                };
+
+                let tp1 = kernel_common::clint::mtime();
+                let (signature_verified, waited_ticks) =
+                    resolve_verified(idx, signature_verified, true);
+                let any = OwningAnySet::new(&self.store, &self.constants);
+                let validator = BlockValidatorFactory::new(&any, &self.constants, block)
+                    .create_validator_with_batch_cache(
+                        signature_verified,
+                        in_batch_exists,
+                        in_batch_prev,
+                        in_batch_account,
+                        in_batch_source_exists,
+                        in_batch_pending,
+                        prefetched,
+                        batch_now,
                     );
-                    if let Some(saved_block) = inserted {
+                let result = validator.validate_owned();
+                let tp2 = kernel_common::clint::mtime();
+                sum_prof_create += tp1 - tp0;
+                sum_prof_validate += (tp2 - tp1).saturating_sub(waited_ticks);
+
+                match result {
+                    Ok(instructions) => {
+                        let crate::block_insertion::BlockInsertInstructions {
+                            account: ins_acc,
+                            old_account_info,
+                            set_account_info,
+                            delete_pending,
+                            insert_pending,
+                            set_sideband,
+                            ..
+                        } = instructions;
+
+                        if !set_account_info.head.is_zero()
+                            && old_account_info.head.is_zero()
+                            && set_account_info.open_block == set_account_info.head
+                        {
+                            new_accounts_opened += 1;
+                        }
+
+                        let saved_block = SavedBlock::new(block.clone(), set_sideband);
                         if !prev_hash.is_zero() {
                             if !deferred_blocks.set_successor(&prev_hash, hash) {
                                 external_successors.insert(prev_hash, hash);
                             }
                         }
-                        if let Some(del_key) = &instructions.delete_pending {
-                            let next_op = match deferred_pending.get(del_key) {
-                                Some(DeferredPendingOp::Insert(_)) => {
-                                    DeferredPendingOp::CancelledInBatch
-                                }
-                                _ => DeferredPendingOp::DeleteOnDisk,
-                            };
-                            deferred_pending.insert(del_key.clone(), next_op);
-                        }
-                        if let Some((ins_key, ins_info)) = &instructions.insert_pending {
-                            deferred_pending.insert(
-                                ins_key.clone(),
-                                DeferredPendingOp::Insert(ins_info.clone()),
+                        if let Some(del_key) = delete_pending {
+                            let (_, slot_op, existed) = deferred_pending.entry_idx_or_insert_with(
+                                del_key,
+                                || DeferredPendingOp::DeleteOnDisk,
                             );
-                        }
-                        if let Some((_, latest)) = deferred_accounts.get_mut(&instructions.account)
-                        {
-                            *latest = instructions.set_account_info.clone();
-                        } else {
-                            let stored_old = instructions.old_account_info.clone();
-                            deferred_accounts.insert(
-                                instructions.account,
-                                (stored_old, instructions.set_account_info.clone()),
-                            );
-                        }
-                        deferred_blocks.insert(hash, saved_block.clone());
-                        processed.push((Ok(()), Some(saved_block)));
-                    } else {
-                        failed_hashes.insert(hash, ());
-                        tracing::debug!("Ledger: conflict for block {}", block.hash());
-                        processed.push((Err(BlockError::Conflict), None));
-                    }
-                }
-                Err(err) => {
-                    if err != BlockError::Old {
-                        failed_hashes.insert(hash, ());
-                    } else if !cfg!(test) {
-                        if let Some(acc) = candidate_account {
-                            old_tips.insert(acc, hash);
-                            if !prev_hash.is_zero() {
-                                let _ = deferred_blocks.set_successor(&prev_hash, hash);
+                            if existed {
+                                *slot_op = match *slot_op {
+                                    DeferredPendingOp::Insert(_) => {
+                                        DeferredPendingOp::CancelledInBatch
+                                    }
+                                    _ => DeferredPendingOp::DeleteOnDisk,
+                                };
                             }
                         }
+                        if let Some((ins_key, ins_info)) = insert_pending {
+                            deferred_pending
+                                .insert(ins_key, DeferredPendingOp::Insert(ins_info));
+                        }
+                        let mut opt_pair = Some((old_account_info, set_account_info));
+                        let (_, entry_pair, existed) = deferred_accounts
+                            .entry_idx_or_insert_with(ins_acc, || opt_pair.take().unwrap());
+                        if existed {
+                            entry_pair.1 = opt_pair.take().unwrap().1;
+                        }
+                        let (d_idx, is_new) = deferred_blocks.insert(hash, saved_block);
+                        if !is_new {
+                            all_unique_in_order = false;
+                        }
+                        outcomes.push((Ok(()), d_idx as u32));
                     }
-                    tracing::debug!(
-                        "Ledger: validation failed for block {}! Error: {:?}",
-                        hash,
-                        err
-                    );
-                    processed.push((Err(err), None));
+                    Err(err) => {
+                        if err != BlockError::Old {
+                            failed_hashes.insert(hash, ());
+                        } else if !cfg!(test) {
+                            if let Some(acc) = candidate_account {
+                                old_tips.insert(acc, hash);
+                                if !prev_hash.is_zero() {
+                                    let _ = deferred_blocks.set_successor(&prev_hash, hash);
+                                }
+                            }
+                        }
+                        tracing::debug!(
+                            "Ledger: validation failed for block {}! Error: {:?}",
+                            hash,
+                            err
+                        );
+                        outcomes.push((Err(err), u32::MAX));
+                    }
                 }
+                sum_prof_inserter += kernel_common::clint::mtime() - tp2;
             }
         }
+        if new_accounts_opened > 0 {
+            self.store
+                .cache
+                .account_count
+                .fetch_add(new_accounts_opened, core::sync::atomic::Ordering::SeqCst);
+        }
+        LEDGER_PROF[0].fetch_add(sum_prof_create, core::sync::atomic::Ordering::Relaxed);
+        LEDGER_PROF[4].fetch_add(sum_prof_create, core::sync::atomic::Ordering::Relaxed);
+        LEDGER_PROF[1].fetch_add(sum_prof_validate, core::sync::atomic::Ordering::Relaxed);
 
-        // Flush coalesced, key-sorted B-Tree writes across Shards 0..7 (Hart 6: Ledger-A)
-        // and Shards 8..15 (Hart 5: Ledger-B) in parallel across Cluster 1's shared L2 cache.
-        if !deferred_blocks.is_empty() {
+        let has_any_blocks = if ran_stripe_val > 0 {
+            stripes[..ran_stripe_val]
+                .iter()
+                .any(|st| !st.deferred_blocks.is_empty())
+        } else {
+            !deferred_blocks.is_empty()
+        };
+
+        // Flush coalesced, key-sorted B-Tree writes across Shards 0..5 (Hart 6: Ledger-A),
+        // Shards 5..11 (Hart 5: Ledger-B), and Shards 11..16 (Hart 7/4: Ledger-C) in parallel.
+        if has_any_blocks {
             let tp3 = kernel_common::clint::mtime();
-            let mut sorted_blocks = deferred_blocks.into_entries();
-            sorted_blocks.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
-            #[cfg(not(test))]
-            for (account, (first_old_info, final_new_info)) in deferred_accounts.entries_mut() {
-                let disk_info = self.store.account.get(account);
-                let best_old = match disk_info.as_ref() {
-                    Some(d) if d.block_count > first_old_info.block_count => d.clone(),
-                    _ => first_old_info.clone(),
-                };
-                if !best_old.head.is_zero()
-                    && best_old.block_count > final_new_info.block_count
-                    && (sorted_blocks
-                        .binary_search_by(|e| e.0.cmp(&best_old.head))
-                        .is_ok()
-                        || self.store.block.exists(&best_old.head))
-                {
-                    *first_old_info = best_old.clone();
-                    *final_new_info = best_old;
+            #[inline]
+            fn collect_rep_delta_slice(
+                accts: &[(Account, (AccountInfo, AccountInfo))],
+                rep_deltas: &mut Vec<(PublicKey, Amount)>,
+            ) {
+                for (_account, (first_old_info, target_info)) in accts.iter() {
+                    if !first_old_info.head.is_zero() {
+                        if first_old_info.representative == target_info.representative {
+                            let d = target_info.balance.wrapping_sub(first_old_info.balance);
+                            if !d.is_zero() {
+                                rep_deltas.push((target_info.representative, d));
+                            }
+                        } else {
+                            let d_old = Amount::zero().wrapping_sub(first_old_info.balance);
+                            if !d_old.is_zero() {
+                                rep_deltas.push((first_old_info.representative, d_old));
+                            }
+                            if !target_info.balance.is_zero() {
+                                rep_deltas.push((target_info.representative, target_info.balance));
+                            }
+                        }
+                    } else if !target_info.balance.is_zero() {
+                        rep_deltas.push((target_info.representative, target_info.balance));
+                    }
                 }
             }
 
-            let mid = sorted_blocks.partition_point(|e| (e.0.as_bytes()[0] & 0x80) == 0);
-            let ext_succ_slice = external_successors.entries();
-            let pending_slice = deferred_pending.entries();
-            let accounts_slice = deferred_accounts.entries();
-
-            if LEDGER_B_ONLINE.load(Ordering::Relaxed) {
-                let job = LedgerBFlushJob {
-                    store: &self.store as *const BtreeStore,
-                    ext_succ: ext_succ_slice as *const [(BlockHash, BlockHash)],
-                    pending: pending_slice as *const [(rsnano_core::PendingKey, DeferredPendingOp)],
-                    all_sorted_blocks: sorted_blocks.as_slice()
-                        as *const [(BlockHash, SavedBlock, BlockHash)],
-                    blocks_upper: &sorted_blocks[mid..]
-                        as *const [(BlockHash, SavedBlock, BlockHash)],
-                    accounts: accounts_slice as *const [(Account, (AccountInfo, AccountInfo))],
-                };
-                let job_addr = &job as *const LedgerBFlushJob as usize;
-                LEDGER_B_JOB_DONE.store(false, Ordering::Release);
-                LEDGER_B_JOB_PTR.store(job_addr, Ordering::Release);
-
-                // Hart 6 (Ledger-A) executes Shards 0..7 while Hart 5 (Ledger-B) executes Shards 8..15.
-                flush_shard_half(
-                    &self.store,
-                    ext_succ_slice,
-                    pending_slice,
-                    &sorted_blocks,
-                    &sorted_blocks[..mid],
-                    accounts_slice,
-                    false,
-                );
-
-                // If Hart 5 was busy and hasn't claimed the job yet, steal it back and run Shards 8..15
-                // on Hart 6 immediately; otherwise wait for Hart 5 to finish Shards 8..15.
-                if LEDGER_B_JOB_PTR
-                    .compare_exchange(job_addr, 0, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    flush_shard_half(
-                        &self.store,
-                        ext_succ_slice,
-                        pending_slice,
-                        &sorted_blocks,
-                        &sorted_blocks[mid..],
-                        accounts_slice,
-                        true,
-                    );
+            #[cfg(not(test))]
+            {
+                let sanitize_acct_slice =
+                    |accts: &mut [(Account, (AccountInfo, AccountInfo))],
+                     blks: &FastBatchBlockMap| {
+                        for (account, (first_old_info, final_new_info)) in accts.iter_mut() {
+                            let cached_ref = if !acct_queries.is_empty() {
+                                acct_queries
+                                    .binary_search(account)
+                                    .ok()
+                                    .and_then(|i| acct_results[i].as_ref())
+                                    .or_else(|| {
+                                        seen_accounts
+                                            .get(account)
+                                            .and_then(|(hot_info, _, _)| hot_info.as_ref())
+                                    })
+                            } else {
+                                seen_accounts
+                                    .get(account)
+                                    .and_then(|(hot_info, _, _)| hot_info.as_ref())
+                            };
+                            let fallback_hot;
+                            let disk_ref = match cached_ref {
+                                Some(r) => Some(r),
+                                None => {
+                                    fallback_hot = self.store.account.get_hot(account);
+                                    fallback_hot.as_ref()
+                                }
+                            };
+                            let best_old_ref = match disk_ref {
+                                Some(d) if d.block_count > first_old_info.block_count => d,
+                                _ => &*first_old_info,
+                            };
+                            if !best_old_ref.head.is_zero()
+                                && best_old_ref.block_count > final_new_info.block_count
+                                && (blks.contains_key(&best_old_ref.head)
+                                    || self.store.block.exists(&best_old_ref.head))
+                            {
+                                let best_old = best_old_ref.clone();
+                                *first_old_info = best_old.clone();
+                                *final_new_info = best_old;
+                            }
+                        }
+                    };
+                if ran_stripe_val > 0 {
+                    for st in stripes[..ran_stripe_val].iter_mut() {
+                        sanitize_acct_slice(st.deferred_accounts.entries_mut(), &st.deferred_blocks);
+                    }
                 } else {
+                    sanitize_acct_slice(deferred_accounts.entries_mut(), deferred_blocks);
+                }
+            }
+
+            let mut ti = iprof(0, tp3);
+            if ran_stripe_val > 0 {
+                for (s, st) in stripes[..ran_stripe_val].iter().enumerate() {
+                    let s_tag = (s as u32) << 24;
+                    block_sort_idx.extend(
+                        st.deferred_blocks
+                            .entries()
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, e)| {
+                                rsnano_ledger_store::BlockSortEntry::new(
+                                    &e.0,
+                                    s_tag | (idx as u32),
+                                )
+                            }),
+                    );
+                    for &(prev_h, succ_h) in st.external_successors.entries() {
+                        external_successors.insert(prev_h, succ_h);
+                    }
+                    for (idx, (k, op)) in st.deferred_pending.entries().iter().enumerate() {
+                        if !matches!(op, DeferredPendingOp::CancelledInBatch) {
+                            pending_sort_idx.push(rsnano_ledger_store::PendingSortEntry::new(
+                                k,
+                                s_tag | (idx as u32),
+                            ));
+                        }
+                    }
+                    collect_rep_delta_slice(st.deferred_accounts.entries(), rep_deltas);
+                }
+            } else {
+                let blocks_raw = deferred_blocks.entries();
+                block_sort_idx.extend(
+                    blocks_raw
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, e)| rsnano_ledger_store::BlockSortEntry::new(&e.0, idx as u32)),
+                );
+                let pending_raw = deferred_pending.entries();
+                for (idx, (k, op)) in pending_raw.iter().enumerate() {
+                    if !matches!(op, DeferredPendingOp::CancelledInBatch) {
+                        pending_sort_idx
+                            .push(rsnano_ledger_store::PendingSortEntry::new(k, idx as u32));
+                    }
+                }
+                collect_rep_delta_slice(deferred_accounts.entries(), rep_deltas);
+            }
+
+            if !rep_deltas.is_empty() {
+                rep_deltas.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                let mut w = 0usize;
+                let mut r = 0usize;
+                while r < rep_deltas.len() {
+                    let rep = rep_deltas[r].0;
+                    let mut sum = rep_deltas[r].1;
+                    r += 1;
+                    while r < rep_deltas.len() && rep_deltas[r].0 == rep {
+                        sum = sum.wrapping_add(rep_deltas[r].1);
+                        r += 1;
+                    }
+                    if !sum.is_zero() {
+                        rep_deltas[w] = (rep, sum);
+                        w += 1;
+                    }
+                }
+                rep_deltas.truncate(w);
+            }
+
+            let stripe_guard = STRIPE_DISPATCH_LOCK.try_lock();
+            let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
+            let c_online = stripe_guard.is_some() && LEDGER_C_ONLINE.load(Ordering::Relaxed);
+            let flush_stripes: usize = if b_online && c_online {
+                3
+            } else if b_online {
+                2
+            } else {
+                1
+            };
+
+            if ran_stripe_val > 0 && ran_stripe_val != flush_stripes {
+                for st in stripes[..ran_stripe_val].iter() {
+                    for (acc, pair) in st.deferred_accounts.entries() {
+                        deferred_accounts.insert(*acc, pair.clone());
+                    }
+                }
+            }
+
+            let sorted_ext_succ = external_successors.entries_mut();
+            let [ref mut st0, ref mut st1, ref mut st2] = *stripes;
+            let blocks_slices: [&[(BlockHash, SavedBlock, BlockHash)]; 3] = match ran_stripe_val {
+                3 => [
+                    st0.deferred_blocks.entries(),
+                    st1.deferred_blocks.entries(),
+                    st2.deferred_blocks.entries(),
+                ],
+                2 => [
+                    st0.deferred_blocks.entries(),
+                    st1.deferred_blocks.entries(),
+                    &[],
+                ],
+                _ => [deferred_blocks.entries(), &[], &[]],
+            };
+            let pending_slices: [&[(rsnano_core::PendingKey, DeferredPendingOp)]; 3] =
+                match ran_stripe_val {
+                    3 => [
+                        st0.deferred_pending.entries(),
+                        st1.deferred_pending.entries(),
+                        st2.deferred_pending.entries(),
+                    ],
+                    2 => [
+                        st0.deferred_pending.entries(),
+                        st1.deferred_pending.entries(),
+                        &[],
+                    ],
+                    _ => [deferred_pending.entries(), &[], &[]],
+                };
+            let blocks_ptrs: [*const [(BlockHash, SavedBlock, BlockHash)]; 3] = [
+                blocks_slices[0] as *const _,
+                blocks_slices[1] as *const _,
+                blocks_slices[2] as *const _,
+            ];
+            let pending_ptrs: [*const [(rsnano_core::PendingKey, DeferredPendingOp)]; 3] = [
+                pending_slices[0] as *const _,
+                pending_slices[1] as *const _,
+                pending_slices[2] as *const _,
+            ];
+
+            if flush_stripes == 3 {
+                let (cut1, cut2) = partition_3_stripes(block_sort_idx, |e| e.shard());
+                let (s_cut1, s_cut2) =
+                    partition_3_stripes(sorted_ext_succ, |e| (e.0.as_bytes()[0] >> 4) as usize);
+                let (p_cut1, p_cut2) = partition_3_stripes(pending_sort_idx, |e| e.shard());
+                let r_cut1 = rep_deltas.partition_point(|e| (e.0.as_bytes()[0] >> 4) < 5);
+                let r_cut2 = rep_deltas.partition_point(|e| (e.0.as_bytes()[0] >> 4) < 11);
+
+                let (b0, b_rest) = block_sort_idx.split_at_mut(cut1);
+                let (b1, b2) = b_rest.split_at_mut(cut2 - cut1);
+                let (s0, s_rest) = sorted_ext_succ.split_at_mut(s_cut1);
+                let (s1, s2) = s_rest.split_at_mut(s_cut2 - s_cut1);
+                let (p0, p_rest) = pending_sort_idx.split_at_mut(p_cut1);
+                let (p1, p2) = p_rest.split_at_mut(p_cut2 - p_cut1);
+                let (r0, r_rest) = rep_deltas.split_at_mut(r_cut1);
+                let (r1, r2) = r_rest.split_at_mut(r_cut2 - r_cut1);
+
+                let sorted_accounts_seq = deferred_accounts.entries_mut();
+                let (a0, a1, a2) = if ran_stripe_val == 3 {
+                    (
+                        st0.deferred_accounts.entries_mut(),
+                        st1.deferred_accounts.entries_mut(),
+                        st2.deferred_accounts.entries_mut(),
+                    )
+                } else {
+                    let (a_cut1, a_cut2) = partition_3_stripes(sorted_accounts_seq, |e| {
+                        (e.0.as_bytes()[0] >> 4) as usize
+                    });
+                    let (x0, x_rest) = sorted_accounts_seq.split_at_mut(a_cut1);
+                    let (x1, x2) = x_rest.split_at_mut(a_cut2 - a_cut1);
+                    (x0, x1, x2)
+                };
+
+                let job_b = LedgerStripeJob::FlushWrites {
+                    store: &self.store as *const BtreeStore,
+                    ext_succ_slice: s1 as *mut [(BlockHash, BlockHash)],
+                    pending_slices: pending_ptrs,
+                    pending_idx_slice: p1 as *mut [rsnano_ledger_store::PendingSortEntry],
+                    blocks_slices: blocks_ptrs,
+                    block_idx_slice: b1 as *mut [rsnano_ledger_store::BlockSortEntry],
+                    accounts_slice: a1 as *mut [(Account, (AccountInfo, AccountInfo))],
+                    rep_slice: r1 as *mut [(PublicKey, Amount)],
+                };
+                let job_c = LedgerStripeJob::FlushWrites {
+                    store: &self.store as *const BtreeStore,
+                    ext_succ_slice: s2 as *mut [(BlockHash, BlockHash)],
+                    pending_slices: pending_ptrs,
+                    pending_idx_slice: p2 as *mut [rsnano_ledger_store::PendingSortEntry],
+                    blocks_slices: blocks_ptrs,
+                    block_idx_slice: b2 as *mut [rsnano_ledger_store::BlockSortEntry],
+                    accounts_slice: a2 as *mut [(Account, (AccountInfo, AccountInfo))],
+                    rep_slice: r2 as *mut [(PublicKey, Amount)],
+                };
+                let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+                let job_c_addr = &job_c as *const LedgerStripeJob as usize;
+                LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+                LEDGER_C_JOB_DONE.store(false, Ordering::Release);
+                LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+                LEDGER_C_JOB_PTR.store(job_c_addr, Ordering::Release);
+
+                ti = iprof(1, ti);
+                flush_shard_range(&self.store, s0, pending_slices, p0, blocks_slices, b0, a0, r0);
+                ti = iprof(2, ti);
+
+                let stole_b = LEDGER_B_JOB_PTR
+                    .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                if stole_b {
+                    INSERT_PROF[6].fetch_add(1, Ordering::Relaxed);
+                    flush_shard_range(
+                        &self.store,
+                        s1,
+                        pending_slices,
+                        p1,
+                        blocks_slices,
+                        b1,
+                        a1,
+                        r1,
+                    );
+                }
+                let stole_c = LEDGER_C_JOB_PTR
+                    .compare_exchange(job_c_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+                if stole_c {
+                    INSERT_PROF[6].fetch_add(1, Ordering::Relaxed);
+                    flush_shard_range(
+                        &self.store,
+                        s2,
+                        pending_slices,
+                        p2,
+                        blocks_slices,
+                        b2,
+                        a2,
+                        r2,
+                    );
+                }
+                ti = iprof(3, ti);
+                if !stole_b {
                     while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
                         core::hint::spin_loop();
                     }
                 }
+                if !stole_c {
+                    while !LEDGER_C_JOB_DONE.load(Ordering::Acquire) {
+                        core::hint::spin_loop();
+                    }
+                }
+                ti = iprof(4, ti);
+            } else if flush_stripes == 2 {
+                let mid = partition_2_stripes(block_sort_idx, |e| e.shard());
+                let s_mid =
+                    partition_2_stripes(sorted_ext_succ, |e| (e.0.as_bytes()[0] >> 4) as usize);
+                let p_mid = partition_2_stripes(pending_sort_idx, |e| e.shard());
+                let r_mid = rep_deltas.partition_point(|e| (e.0.as_bytes()[0] >> 4) < 8);
+
+                let (b0, b1) = block_sort_idx.split_at_mut(mid);
+                let (s0, s1) = sorted_ext_succ.split_at_mut(s_mid);
+                let (p0, p1) = pending_sort_idx.split_at_mut(p_mid);
+                let (r0, r1) = rep_deltas.split_at_mut(r_mid);
+
+                let sorted_accounts_seq = deferred_accounts.entries_mut();
+                let (a0, a1) = if ran_stripe_val == 2 {
+                    (
+                        st0.deferred_accounts.entries_mut(),
+                        st1.deferred_accounts.entries_mut(),
+                    )
+                } else {
+                    let a_mid = partition_2_stripes(sorted_accounts_seq, |e| {
+                        (e.0.as_bytes()[0] >> 4) as usize
+                    });
+                    sorted_accounts_seq.split_at_mut(a_mid)
+                };
+
+                let job_b = LedgerStripeJob::FlushWrites {
+                    store: &self.store as *const BtreeStore,
+                    ext_succ_slice: s1 as *mut [(BlockHash, BlockHash)],
+                    pending_slices: pending_ptrs,
+                    pending_idx_slice: p1 as *mut [rsnano_ledger_store::PendingSortEntry],
+                    blocks_slices: blocks_ptrs,
+                    block_idx_slice: b1 as *mut [rsnano_ledger_store::BlockSortEntry],
+                    accounts_slice: a1 as *mut [(Account, (AccountInfo, AccountInfo))],
+                    rep_slice: r1 as *mut [(PublicKey, Amount)],
+                };
+                let job_b_addr = &job_b as *const LedgerStripeJob as usize;
+                LEDGER_B_JOB_DONE.store(false, Ordering::Release);
+                LEDGER_B_JOB_PTR.store(job_b_addr, Ordering::Release);
+
+                ti = iprof(1, ti);
+                flush_shard_range(&self.store, s0, pending_slices, p0, blocks_slices, b0, a0, r0);
+                ti = iprof(2, ti);
+
+                if LEDGER_B_JOB_PTR
+                    .compare_exchange(job_b_addr, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    INSERT_PROF[6].fetch_add(1, Ordering::Relaxed);
+                    flush_shard_range(
+                        &self.store,
+                        s1,
+                        pending_slices,
+                        p1,
+                        blocks_slices,
+                        b1,
+                        a1,
+                        r1,
+                    );
+                    ti = iprof(3, ti);
+                } else {
+                    ti = iprof(3, ti);
+                    while !LEDGER_B_JOB_DONE.load(Ordering::Acquire) {
+                        core::hint::spin_loop();
+                    }
+                    ti = iprof(4, ti);
+                }
             } else {
-                flush_shard_half(
+                let sorted_accounts = deferred_accounts.entries_mut();
+                flush_shard_range(
                     &self.store,
-                    ext_succ_slice,
-                    pending_slice,
-                    &sorted_blocks,
-                    &sorted_blocks[..mid],
-                    accounts_slice,
-                    false,
-                );
-                flush_shard_half(
-                    &self.store,
-                    ext_succ_slice,
-                    pending_slice,
-                    &sorted_blocks,
-                    &sorted_blocks[mid..],
-                    accounts_slice,
-                    true,
+                    sorted_ext_succ,
+                    pending_slices,
+                    pending_sort_idx,
+                    blocks_slices,
+                    block_sort_idx,
+                    sorted_accounts,
+                    rep_deltas,
                 );
             }
 
-            for (_account, (first_old_info, target_info)) in deferred_accounts.entries() {
-                if !first_old_info.head.is_zero() {
-                    if first_old_info.representative != target_info.representative
-                        || first_old_info.balance != target_info.balance
-                    {
-                        self.rep_weights_updater.representation_add_dual(
-                            &mut (),
-                            first_old_info.representative,
-                            Amount::zero().wrapping_sub(first_old_info.balance),
-                            target_info.representative,
-                            target_info.balance,
-                        );
-                    }
-                } else if !target_info.balance.is_zero() {
-                    self.rep_weights_updater.representation_add(
-                        &mut (),
-                        target_info.representative,
-                        target_info.balance,
-                    );
-                }
+            ti = kernel_common::clint::mtime().max(ti);
+            if !rep_deltas.is_empty() {
+                self.rep_weights_updater.put_cache_batch(rep_deltas);
             }
+            let _ = iprof(5, ti);
             LEDGER_PROF[2].fetch_add(
                 kernel_common::clint::mtime() - tp3,
                 core::sync::atomic::Ordering::Relaxed,
@@ -1211,27 +3711,102 @@ impl Ledger {
         }
 
         #[cfg(not(test))]
-        if !old_tips.is_empty() {
-            for &(account, old_hash) in old_tips.entries() {
-                let current_info = self.store.account.get(&account);
-                let needs_heal = match &current_info {
-                    None => true,
-                    Some(info) => {
-                        info.head != old_hash
-                            && (!self.store.block.exists(&info.head)
-                                || self
-                                    .store
-                                    .block
-                                    .get(&old_hash)
-                                    .map(|b| b.height() > info.block_count)
-                                    .unwrap_or(false))
+        {
+            let heal_tip_slice = |tips: &[(Account, BlockHash)]| {
+                for &(account, old_hash) in tips {
+                    let current_info = self.store.account.get(&account);
+                    let needs_heal = match &current_info {
+                        None => true,
+                        Some(info) => {
+                            info.head != old_hash
+                                && (!self.store.block.exists(&info.head)
+                                    || self
+                                        .store
+                                        .block
+                                        .get(&old_hash)
+                                        .map(|b| b.height() > info.block_count)
+                                        .unwrap_or(false))
+                        }
+                    };
+                    if needs_heal {
+                        self.heal_account_from_block(&account, old_hash, current_info, batch_now);
                     }
-                };
-                if needs_heal {
-                    self.heal_account_from_block(&account, old_hash, current_info, batch_now);
                 }
+            };
+            if ran_stripe_val > 0 {
+                for st in stripes[..ran_stripe_val].iter() {
+                    if !st.old_tips.is_empty() {
+                        heal_tip_slice(st.old_tips.entries());
+                    }
+                }
+            } else if !old_tips.is_empty() {
+                heal_tip_slice(old_tips.entries());
             }
         }
+
+        let t_drain = kernel_common::clint::mtime();
+        if ran_stripe_val > 0 {
+            let [ref mut st0, ref mut st1, ref mut st2] = *stripes;
+            if all_unique_in_order {
+                let mut it0 = st0.deferred_blocks.drain_blocks();
+                let mut it1 = st1.deferred_blocks.drain_blocks();
+                let mut it2 = st2.deferred_blocks.drain_blocks();
+                for &(status, packed) in outcomes.iter() {
+                    let sb = if packed != u32::MAX {
+                        match packed >> 24 {
+                            0 => it0.next(),
+                            1 => it1.next(),
+                            _ => it2.next(),
+                        }
+                    } else {
+                        None
+                    };
+                    processed.push((status, sb));
+                }
+            } else {
+                let e0 = st0.deferred_blocks.entries();
+                let e1 = st1.deferred_blocks.entries();
+                let e2 = st2.deferred_blocks.entries();
+                for &(status, packed) in outcomes.iter() {
+                    let sb = if packed != u32::MAX {
+                        let d = (packed & 0x00FF_FFFF) as usize;
+                        let entry = match packed >> 24 {
+                            0 => &e0[d],
+                            1 => &e1[d],
+                            _ => &e2[d],
+                        };
+                        Some(entry.1.clone())
+                    } else {
+                        None
+                    };
+                    processed.push((status, sb));
+                }
+            }
+        } else if all_unique_in_order {
+            let mut sb_iter = deferred_blocks.drain_blocks();
+            for &(status, d_idx) in outcomes.iter() {
+                let sb = if d_idx != u32::MAX {
+                    sb_iter.next()
+                } else {
+                    None
+                };
+                processed.push((status, sb));
+            }
+        } else {
+            let entries = deferred_blocks.entries();
+            for &(status, d_idx) in outcomes.iter() {
+                let sb = if d_idx != u32::MAX {
+                    Some(entries[d_idx as usize].1.clone())
+                } else {
+                    None
+                };
+                processed.push((status, sb));
+            }
+        }
+        LEDGER_PROF[5].fetch_add(
+            sum_prof_inserter + (kernel_common::clint::mtime() - t_drain),
+            core::sync::atomic::Ordering::Relaxed,
+        );
 
         BatchProcessResult { processed }
     }
@@ -1909,14 +4484,14 @@ mod slotted_btree_tests {
     #[test]
     fn ledger_recount_merge_join_across_chunks() {
         let _guard = SHARD_TEST_LOCK.lock();
-        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(256)));
         for i in 0..kernel_common::storage::SHARD_COUNT {
             let bpm = BufferPool::new(storage.clone(), 256, 1 + i * 512);
             *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
         }
         let store = rsnano_ledger_store::BtreeStore::new();
 
-        // Accounts spread across all 16 shards; deterministic pseudo-random keys.
+        // Accounts spread across all shards; deterministic pseudo-random keys.
         let mut expected_blocks = 0u64;
         let mut expected_conf = 0u64;
         let mut expected_unconfirmed = 0u64;
@@ -1967,7 +4542,7 @@ mod slotted_btree_tests {
             let mut b = [0xFFu8; 32];
             b[24..].copy_from_slice(&i.to_be_bytes());
             if i < 50 {
-                b[0] = (i as u8) << 4 | 0x0F;
+                b[0] = (i as u8) << 2 | 0x03;
             }
             store.confirmation_height.put(
                 &rsnano_core::Account::from_bytes(b),
@@ -2001,7 +4576,7 @@ mod slotted_btree_tests {
     #[test]
     fn ledger_recount_repair_rebuilds_orphan_account_and_counters() {
         let _guard = SHARD_TEST_LOCK.lock();
-        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(16)));
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
         for i in 0..kernel_common::storage::SHARD_COUNT {
             let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 128);
             *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
@@ -2075,7 +4650,7 @@ mod slotted_btree_tests {
     #[test]
     fn embedded_block_successor_roundtrip() {
         let _guard = SHARD_TEST_LOCK.lock();
-        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(8)));
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(32)));
         for i in 0..kernel_common::storage::SHARD_COUNT {
             let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 64);
             *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
@@ -2166,7 +4741,7 @@ mod slotted_btree_tests {
     #[test]
     fn exact_unconfirmed_accounts_index_lifecycle() {
         let _guard = SHARD_TEST_LOCK.lock();
-        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(16)));
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
         for i in 0..kernel_common::storage::SHARD_COUNT {
             let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 128);
             *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
@@ -2177,7 +4752,7 @@ mod slotted_btree_tests {
         let mut expected_unconfirmed = alloc::collections::BTreeSet::new();
         for i in 0..200u64 {
             let mut b = [0u8; 32];
-            b[0] = ((i % 16) as u8) << 4;
+            b[0] = ((i % 64) as u8) << 2;
             b[24..32].copy_from_slice(&i.to_be_bytes());
             let acc = rsnano_core::Account::from_bytes(b);
             let mut info = rsnano_core::AccountInfo::default();
@@ -2236,6 +4811,620 @@ mod slotted_btree_tests {
 
         for i in 0..kernel_common::storage::SHARD_COUNT {
             *kernel_common::storage::SHARDS[i].lock() = None;
+        }
+    }
+
+    #[test]
+    fn concurrent_2_stripe_multi_hop_batch_validation() {
+        use super::{Amount, AtomicBool, Block, BlockError, Ordering};
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 128);
+            *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+
+        let ledger = crate::LedgerBuilder::new()
+            .constants(crate::ledger_constants::LEDGER_CONSTANTS_STUB.clone())
+            .finish()
+            .unwrap();
+        let gen_key = rsnano_core::DEV_GENESIS_KEY.clone();
+        let gen_acc = gen_key.account();
+        let mut gen_head = ledger.constants.genesis_block.hash();
+        let mut gen_bal = Amount::MAX;
+
+        // Deterministically find private keys mapping to Stripe 0 (<8), Stripe 1 (8..16), and a second Stripe 0 account.
+        let mut k_s0_a: Option<rsnano_core::PrivateKey> = None;
+        let mut k_s1: Option<rsnano_core::PrivateKey> = None;
+        let mut k_s0_b: Option<rsnano_core::PrivateKey> = None;
+        let mut seed = 1u64;
+        while k_s0_a.is_none() || k_s1.is_none() || k_s0_b.is_none() {
+            let k = rsnano_core::PrivateKey::from(seed);
+            let s = super::acct_stripe(&k.account());
+            if s == 0 && k_s0_a.is_none() {
+                k_s0_a = Some(k);
+            } else if s == 1 && k_s1.is_none() {
+                k_s1 = Some(k);
+            } else if s == 0 && k_s0_b.is_none() {
+                k_s0_b = Some(k);
+            }
+            seed += 1;
+        }
+        let (k0, k1, k2) = (k_s0_a.unwrap(), k_s1.unwrap(), k_s0_b.unwrap());
+
+        let mk_state = |key: &rsnano_core::PrivateKey,
+                        prev: BlockHash,
+                        bal: Amount,
+                        link: rsnano_core::Link|
+         -> Block {
+            rsnano_core::StateBlockArgs {
+                key,
+                previous: prev,
+                representative: key.public_key(),
+                balance: bal,
+                link,
+                work: 0.into(),
+            }
+            .into()
+        };
+
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut expected_ok: Vec<Result<(), BlockError>> = Vec::new();
+
+        // 0..3: Genesis sends 1000 to k0, k1, k2
+        gen_bal -= Amount::raw(1000);
+        let g_s0 = mk_state(&gen_key, gen_head, gen_bal, k0.account().into());
+        gen_head = g_s0.hash();
+        blocks.push(g_s0);
+        expected_ok.push(Ok(()));
+
+        gen_bal -= Amount::raw(1000);
+        let g_s1 = mk_state(&gen_key, gen_head, gen_bal, k1.account().into());
+        gen_head = g_s1.hash();
+        blocks.push(g_s1);
+        expected_ok.push(Ok(()));
+
+        gen_bal -= Amount::raw(1000);
+        let g_s2 = mk_state(&gen_key, gen_head, gen_bal, k2.account().into());
+        let _ = gen_acc;
+        blocks.push(g_s2);
+        expected_ok.push(Ok(()));
+
+        // 3..6: k0, k1, k2 open receiving 1000 from Genesis
+        let b0_open = mk_state(&k0, BlockHash::zero(), Amount::raw(1000), blocks[0].hash().into());
+        let mut h0 = b0_open.hash();
+        blocks.push(b0_open);
+        expected_ok.push(Ok(()));
+
+        let b1_open = mk_state(&k1, BlockHash::zero(), Amount::raw(1000), blocks[1].hash().into());
+        let mut h1 = b1_open.hash();
+        blocks.push(b1_open);
+        expected_ok.push(Ok(()));
+
+        let b2_open = mk_state(&k2, BlockHash::zero(), Amount::raw(1000), blocks[2].hash().into());
+        let mut h2 = b2_open.hash();
+        blocks.push(b2_open);
+        expected_ok.push(Ok(()));
+
+        // 6..12: 3-hop cross-stripe ping-pong inside ONE batch:
+        // k0 -> k1 (300) -> k1 -> k2 (500) -> k2 -> k0 (400)
+        let b0_s = mk_state(&k0, h0, Amount::raw(700), k1.account().into());
+        h0 = b0_s.hash();
+        blocks.push(b0_s);
+        expected_ok.push(Ok(()));
+
+        let b1_r = mk_state(&k1, h1, Amount::raw(1300), h0.into());
+        h1 = b1_r.hash();
+        blocks.push(b1_r);
+        expected_ok.push(Ok(()));
+
+        let b1_s = mk_state(&k1, h1, Amount::raw(800), k2.account().into());
+        h1 = b1_s.hash();
+        blocks.push(b1_s);
+        expected_ok.push(Ok(()));
+
+        let b2_r = mk_state(&k2, h2, Amount::raw(1500), h1.into());
+        h2 = b2_r.hash();
+        blocks.push(b2_r);
+        expected_ok.push(Ok(()));
+
+        let b2_s = mk_state(&k2, h2, Amount::raw(1100), k0.account().into());
+        h2 = b2_s.hash();
+        let cross_cancelled_send_hash = h2;
+        blocks.push(b2_s);
+        expected_ok.push(Ok(()));
+
+        let b0_r = mk_state(&k0, h0, Amount::raw(1100), h2.into());
+        h0 = b0_r.hash();
+        blocks.push(b0_r);
+        expected_ok.push(Ok(()));
+
+        // 12: k0 tries to double-receive `cross_cancelled_send_hash` in the same batch -> Unreceivable
+        let b0_double_recv = mk_state(
+            &k0,
+            h0,
+            Amount::raw(1500),
+            cross_cancelled_send_hash.into(),
+        );
+        blocks.push(b0_double_recv);
+        expected_ok.push(Err(BlockError::Unreceivable));
+
+        // 13..15: k1 submits bad-signature send, k2 tries to receive it -> BadSignature then GapSource
+        let mut b1_badsig = mk_state(&k1, h1, Amount::raw(700), k2.account().into());
+        let bad_send_hash = b1_badsig.hash();
+        let mut sig_bytes = *b1_badsig.signature().as_bytes();
+        sig_bytes[0] ^= 0xff;
+        b1_badsig.set_signature(rsnano_core::Signature::from_bytes(sig_bytes));
+        blocks.push(b1_badsig);
+        expected_ok.push(Err(BlockError::BadSignature));
+
+        let b2_bad_recv = mk_state(&k2, h2, Amount::raw(1200), bad_send_hash.into());
+        blocks.push(b2_bad_recv);
+        expected_ok.push(Err(BlockError::GapSource));
+
+        // 15: Valid unconsumed cross-stripe send (k2 -> k0, 100) that must remain in PendingStore
+        let b2_leftover_send = mk_state(&k2, h2, Amount::raw(1000), k0.account().into());
+        let leftover_send_hash = b2_leftover_send.hash();
+        blocks.push(b2_leftover_send);
+        expected_ok.push(Ok(()));
+
+        let stop = AtomicBool::new(false);
+        let b_before = super::LEDGER_B_JOBS_COMPLETED.load(Ordering::Relaxed);
+        super::FORCE_STRIPE_VAL_TEST.store(true, Ordering::SeqCst);
+        super::set_ledger_b_online(true);
+
+        let result = std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let tb = s.spawn(move || {
+                while !stop_ref.load(Ordering::Relaxed) {
+                    if !super::try_run_ledger_b_job() {
+                        core::hint::spin_loop();
+                    }
+                }
+            });
+
+            let res = ledger.process_batch(blocks.iter());
+            stop_ref.store(true, Ordering::Relaxed);
+            tb.join().unwrap();
+            res
+        });
+
+        super::set_ledger_b_online(false);
+        super::FORCE_STRIPE_VAL_TEST.store(false, Ordering::SeqCst);
+
+        assert!(
+            super::LEDGER_B_JOBS_COMPLETED.load(Ordering::Relaxed) > b_before,
+            "Stripe 1 worker thread must have executed jobs"
+        );
+
+        let actual_statuses: Vec<Result<(), BlockError>> =
+            result.processed.iter().map(|(st, _)| *st).collect();
+        assert_eq!(actual_statuses, expected_ok);
+
+        assert_eq!(
+            ledger.store.account.get(&k0.account()).unwrap().balance,
+            Amount::raw(1100)
+        );
+        assert_eq!(
+            ledger.store.account.get(&k1.account()).unwrap().balance,
+            Amount::raw(800)
+        );
+        assert_eq!(
+            ledger.store.account.get(&k2.account()).unwrap().balance,
+            Amount::raw(1000)
+        );
+
+        // Cancelled cross-stripe send must NOT exist in PendingStore; leftover send MUST exist.
+        assert!(ledger
+            .store
+            .pending
+            .get(&rsnano_core::PendingKey::new(
+                k0.account(),
+                cross_cancelled_send_hash
+            ))
+            .is_none());
+        assert_eq!(
+            ledger
+                .store
+                .pending
+                .get(&rsnano_core::PendingKey::new(
+                    k0.account(),
+                    leftover_send_hash
+                ))
+                .unwrap()
+                .amount,
+            Amount::raw(100)
+        );
+
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            *kernel_common::storage::SHARDS[i].lock() = None;
+        }
+    }
+
+    #[test]
+    fn concurrent_3_stripe_multi_hop_batch_validation() {
+        use super::{Amount, AtomicBool, Block, BlockError, Ordering};
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 128);
+            *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+
+        let ledger = crate::LedgerBuilder::new()
+            .constants(crate::ledger_constants::LEDGER_CONSTANTS_STUB.clone())
+            .finish()
+            .unwrap();
+        let gen_key = rsnano_core::DEV_GENESIS_KEY.clone();
+        let mut gen_head = ledger.constants.genesis_block.hash();
+        let mut gen_bal = Amount::MAX;
+
+        // Deterministically pick keys in Stripe 0 (0..5), Stripe 1 (5..11), and Stripe 2 (11..16).
+        let mut k_s0: Option<rsnano_core::PrivateKey> = None;
+        let mut k_s1: Option<rsnano_core::PrivateKey> = None;
+        let mut k_s2: Option<rsnano_core::PrivateKey> = None;
+        let mut seed = 1u64;
+        while k_s0.is_none() || k_s1.is_none() || k_s2.is_none() {
+            let k = rsnano_core::PrivateKey::from(seed);
+            let s = super::acct_stripe_3(&k.account());
+            if s == 0 && k_s0.is_none() {
+                k_s0 = Some(k);
+            } else if s == 1 && k_s1.is_none() {
+                k_s1 = Some(k);
+            } else if s == 2 && k_s2.is_none() {
+                k_s2 = Some(k);
+            }
+            seed += 1;
+        }
+        let (k0, k1, k2) = (k_s0.unwrap(), k_s1.unwrap(), k_s2.unwrap());
+
+        let mk_state = |key: &rsnano_core::PrivateKey,
+                        prev: BlockHash,
+                        bal: Amount,
+                        link: rsnano_core::Link|
+         -> Block {
+            rsnano_core::StateBlockArgs {
+                key,
+                previous: prev,
+                representative: key.public_key(),
+                balance: bal,
+                link,
+                work: 0.into(),
+            }
+            .into()
+        };
+
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut expected_ok: Vec<Result<(), BlockError>> = Vec::new();
+
+        gen_bal -= Amount::raw(1000);
+        let g_s0 = mk_state(&gen_key, gen_head, gen_bal, k0.account().into());
+        gen_head = g_s0.hash();
+        blocks.push(g_s0);
+        expected_ok.push(Ok(()));
+
+        gen_bal -= Amount::raw(1000);
+        let g_s1 = mk_state(&gen_key, gen_head, gen_bal, k1.account().into());
+        gen_head = g_s1.hash();
+        blocks.push(g_s1);
+        expected_ok.push(Ok(()));
+
+        gen_bal -= Amount::raw(1000);
+        let g_s2 = mk_state(&gen_key, gen_head, gen_bal, k2.account().into());
+        blocks.push(g_s2);
+        expected_ok.push(Ok(()));
+
+        let b0_open = mk_state(&k0, BlockHash::zero(), Amount::raw(1000), blocks[0].hash().into());
+        let mut h0 = b0_open.hash();
+        blocks.push(b0_open);
+        expected_ok.push(Ok(()));
+
+        let b1_open = mk_state(&k1, BlockHash::zero(), Amount::raw(1000), blocks[1].hash().into());
+        let mut h1 = b1_open.hash();
+        blocks.push(b1_open);
+        expected_ok.push(Ok(()));
+
+        let b2_open = mk_state(&k2, BlockHash::zero(), Amount::raw(1000), blocks[2].hash().into());
+        let mut h2 = b2_open.hash();
+        blocks.push(b2_open);
+        expected_ok.push(Ok(()));
+
+        // 3-hop cross-stripe cycle across all 3 stripes: k0 -> k1 (300) -> k2 (500) -> k0 (400)
+        let b0_s = mk_state(&k0, h0, Amount::raw(700), k1.account().into());
+        h0 = b0_s.hash();
+        blocks.push(b0_s);
+        expected_ok.push(Ok(()));
+
+        let b1_r = mk_state(&k1, h1, Amount::raw(1300), h0.into());
+        h1 = b1_r.hash();
+        blocks.push(b1_r);
+        expected_ok.push(Ok(()));
+
+        let b1_s = mk_state(&k1, h1, Amount::raw(800), k2.account().into());
+        h1 = b1_s.hash();
+        blocks.push(b1_s);
+        expected_ok.push(Ok(()));
+
+        let b2_r = mk_state(&k2, h2, Amount::raw(1500), h1.into());
+        h2 = b2_r.hash();
+        blocks.push(b2_r);
+        expected_ok.push(Ok(()));
+
+        let b2_s = mk_state(&k2, h2, Amount::raw(1100), k0.account().into());
+        h2 = b2_s.hash();
+        let cross_cancelled_send_hash = h2;
+        blocks.push(b2_s);
+        expected_ok.push(Ok(()));
+
+        let b0_r = mk_state(&k0, h0, Amount::raw(1100), h2.into());
+        blocks.push(b0_r);
+        expected_ok.push(Ok(()));
+
+        let b2_leftover_send = mk_state(&k2, h2, Amount::raw(1000), k0.account().into());
+        let leftover_send_hash = b2_leftover_send.hash();
+        blocks.push(b2_leftover_send);
+        expected_ok.push(Ok(()));
+
+        let stop = AtomicBool::new(false);
+        let b_before = super::LEDGER_B_JOBS_COMPLETED.load(Ordering::Relaxed);
+        let c_before = super::LEDGER_C_JOBS_COMPLETED.load(Ordering::Relaxed);
+        super::FORCE_STRIPE_VAL_TEST.store(true, Ordering::SeqCst);
+        super::set_ledger_b_online(true);
+        super::set_ledger_c_online(true);
+
+        let result = std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let tb = s.spawn(move || {
+                while !stop_ref.load(Ordering::Relaxed) {
+                    if !super::try_run_ledger_b_job() {
+                        core::hint::spin_loop();
+                    }
+                }
+            });
+            let tc = s.spawn(move || {
+                while !stop_ref.load(Ordering::Relaxed) {
+                    if !super::try_run_ledger_c_job() {
+                        core::hint::spin_loop();
+                    }
+                }
+            });
+
+            let res = ledger.process_batch(blocks.iter());
+            stop_ref.store(true, Ordering::Relaxed);
+            tb.join().unwrap();
+            tc.join().unwrap();
+            res
+        });
+
+        super::set_ledger_c_online(false);
+        super::set_ledger_b_online(false);
+        super::FORCE_STRIPE_VAL_TEST.store(false, Ordering::SeqCst);
+
+        assert!(super::LEDGER_B_JOBS_COMPLETED.load(Ordering::Relaxed) > b_before);
+        assert!(super::LEDGER_C_JOBS_COMPLETED.load(Ordering::Relaxed) > c_before);
+
+        let actual_statuses: Vec<Result<(), BlockError>> =
+            result.processed.iter().map(|(st, _)| *st).collect();
+        assert_eq!(actual_statuses, expected_ok);
+        assert_eq!(
+            ledger.store.account.get(&k0.account()).unwrap().balance,
+            Amount::raw(1100)
+        );
+        assert_eq!(
+            ledger.store.account.get(&k1.account()).unwrap().balance,
+            Amount::raw(800)
+        );
+        assert_eq!(
+            ledger.store.account.get(&k2.account()).unwrap().balance,
+            Amount::raw(1000)
+        );
+        assert!(ledger
+            .store
+            .pending
+            .get(&rsnano_core::PendingKey::new(
+                k0.account(),
+                cross_cancelled_send_hash
+            ))
+            .is_none());
+        assert_eq!(
+            ledger
+                .store
+                .pending
+                .get(&rsnano_core::PendingKey::new(
+                    k0.account(),
+                    leftover_send_hash
+                ))
+                .unwrap()
+                .amount,
+            Amount::raw(100)
+        );
+
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            *kernel_common::storage::SHARDS[i].lock() = None;
+        }
+    }
+
+    #[test]
+    fn wal_fair_waterfilling_and_cyclic_cursor_prevent_upper_shard_starvation() {
+        use core::sync::atomic::Ordering;
+        use kernel_common::storage::{bpm, wal, GLOBAL_STORAGE, SHARDS, SHARD_COUNT};
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        *GLOBAL_STORAGE.lock() = Some(storage.clone());
+
+        // Each shard gets 256 pages (`0..16` => `1 .. 4097`), WAL starts at page 4200 with
+        // `area_pages = 100` (`half_batch_limit = 40`, i.e. 5 pages/shard fair share across 8 shards).
+        for i in 0..SHARD_COUNT {
+            let mut pool = BufferPool::new(storage.clone(), 32, 1 + i * 256);
+            pool.set_shard_index(i);
+            *SHARDS[i].lock() = Some(BTree::new(pool));
+        }
+        wal::init(4200, 100, 1);
+        wal::set_wal_bg_online(true);
+
+        // Flood Shard 0 and Shard 8 with 80 dirty pages (> `half_max = 40`) while upper shards
+        // (including Shard 7 and Shard 15) each hold 24 dirty pages.
+        for i in 0..SHARD_COUNT {
+            let count = if i == 0 || i == 8 { 80 } else { 24 };
+            let mut g = SHARDS[i].lock();
+            let db = g.as_mut().unwrap();
+            for pid in 1..=count {
+                let mut pg = db.bpm.new_page(pid).unwrap();
+                pg.data_mut()[0] = 1; // cold leaf page
+                pg.data_mut()[16] = (pid & 0xFF) as u8;
+            }
+            assert_eq!(db.bpm.dirty_count(), count);
+        }
+
+        // Snapshot 1: even though Shard 0 & Shard 8 each want 80 > 40 pages, water-filling must
+        // grant Shard 7 and Shard 15 their fair quota (>= 5 pages) immediately.
+        assert!(wal::checkpoint_nonblocking());
+        assert!(wal::is_wal_bg_pending());
+
+        // Re-dirty hot pages 1..=4 in Shard 7 & Shard 15 while the async WAL flush is in flight.
+        for &s in &[7usize, 15usize] {
+            let mut g = SHARDS[s].lock();
+            let db = g.as_mut().unwrap();
+            for pid in 1..=4 {
+                let mut pg = db.bpm.fetch_page(pid).unwrap();
+                pg.data_mut()[32] = 0xAA;
+            }
+        }
+        assert!(wal::try_run_wal_bg_flush());
+        assert!(
+            SHARDS[7].lock().as_ref().unwrap().bpm.dirty_count() < 24,
+            "Shard 7 must not be starved by Shard 0"
+        );
+        assert!(
+            SHARDS[15].lock().as_ref().unwrap().bpm.dirty_count() < 24,
+            "Shard 15 must not be starved by Shard 8"
+        );
+
+        // Keep re-dirtying hot pages 1..=4 on every cycle; cyclic `dirty_cursor` must sweep past
+        // those 4 hot pages and clean all 20 cold pages (5..=24) in Shard 7 and Shard 15.
+        for round in 0..6 {
+            assert!(wal::checkpoint_nonblocking());
+            for &s in &[7usize, 15usize] {
+                let mut g = SHARDS[s].lock();
+                let db = g.as_mut().unwrap();
+                for pid in 1..=4 {
+                    let mut pg = db.bpm.fetch_page(pid).unwrap();
+                    pg.data_mut()[33] = round as u8;
+                }
+            }
+            assert!(wal::try_run_wal_bg_flush());
+        }
+
+        for &s in &[7usize, 15usize] {
+            let g = SHARDS[s].lock();
+            let db = g.as_ref().unwrap();
+            assert!(
+                db.bpm.dirty_count() <= 4,
+                "All 20 cold pages in shard {} must be cleaned despite continuous hot-page churn (dirty_count={})",
+                s,
+                db.bpm.dirty_count()
+            );
+        }
+
+        // Verify urgent synchronous relief clears `NEED_URGENT_CHECKPOINT` and drains remaining pages.
+        bpm::NEED_URGENT_CHECKPOINT.store(true, Ordering::Release);
+        let flushed = wal::checkpoint_urgent().unwrap();
+        assert!(flushed > 0);
+        assert!(!bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire));
+
+        let _ = wal::checkpoint().unwrap();
+        for i in 0..SHARD_COUNT {
+            let g = SHARDS[i].lock();
+            let db = g.as_ref().unwrap();
+            assert_eq!(db.bpm.dirty_count(), 0);
+            assert!(db.bpm.cached_page_count() <= db.bpm.target_frames());
+        }
+
+        wal::set_wal_bg_online(false);
+        bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+        bpm::NEED_URGENT_CHECKPOINT.store(false, Ordering::Release);
+        for i in 0..SHARD_COUNT {
+            bpm::SHARD_DIRTY_EST[i].store(0, Ordering::Relaxed);
+            *SHARDS[i].lock() = None;
+        }
+        *GLOBAL_STORAGE.lock() = None;
+    }
+
+    #[test]
+    fn btree_prefetch_keys_iter_resolves_and_loads_evicted_leaves_in_batch() {
+        use kernel_common::storage::btree::KEY_SIZE;
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        let pool = BufferPool::new(storage.clone(), 36, 1);
+        let mut tree = BTree::new(pool);
+
+        // Insert 800 216-byte block cells (> 55 4KB leaf pages > 36 target_frames), flushing
+        // periodically so Clock evicts cold leaf pages out to backing storage while keeping
+        // internal routing nodes (`prio = 4`) resident.
+        let make_key = |idx: u32| -> [u8; KEY_SIZE] {
+            let mut k = [0u8; KEY_SIZE];
+            k[0] = 2; // TABLE_BLOCKS (cold leaf priority = 1)
+            let h = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            k[1..9].copy_from_slice(&h.to_be_bytes());
+            k[9..13].copy_from_slice(&idx.to_be_bytes());
+            k
+        };
+
+        for idx in 0..800u32 {
+            let k = make_key(idx);
+            let mut val = [0u8; 216];
+            val[0..4].copy_from_slice(&idx.to_le_bytes());
+            val[212..216].copy_from_slice(&(!idx).to_le_bytes());
+            assert!(tree.insert(k, &val));
+            if idx % 80 == 79 {
+                tree.flush().unwrap();
+                tree.bpm.trim_excess();
+            }
+        }
+        tree.flush().unwrap();
+        tree.bpm.trim_excess();
+        assert!(tree.page_count() > tree.bpm.target_frames());
+
+        // Collect 16 keys whose leaf pages were evicted from `BufferPool`.
+        let mut evicted_indices = alloc::vec::Vec::new();
+        for idx in 0..800u32 {
+            let k = make_key(idx);
+            if tree.resolve_first_missing_page(&k).is_some() {
+                evicted_indices.push(idx);
+                if evicted_indices.len() == 16 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            evicted_indices.len() >= 10,
+            "Expected evicted leaf pages when tree_pages={} > target_frames={}",
+            tree.page_count(),
+            tree.bpm.target_frames()
+        );
+
+        // Batch-prefetch all `evicted_indices` (`<= 20 <= target_frames = 24`) in one call and
+        // verify every target leaf page is now resident in RAM and returns intact data.
+        tree.prefetch_keys_iter(evicted_indices.len(), |i| make_key(evicted_indices[i]));
+        for &idx in &evicted_indices {
+            let k = make_key(idx);
+            assert_eq!(
+                tree.resolve_first_missing_page(&k),
+                None,
+                "Key {} leaf page should be resident immediately after prefetch_keys_iter",
+                idx
+            );
+            let got = tree
+                .get_with(&k, |v| {
+                    (
+                        u32::from_le_bytes(v[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(v[212..216].try_into().unwrap()),
+                    )
+                })
+                .unwrap();
+            assert_eq!(got, (idx, !idx));
         }
     }
 }

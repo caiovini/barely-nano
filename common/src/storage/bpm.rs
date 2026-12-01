@@ -123,8 +123,20 @@ const PAGE_CHUNK_SIZE: usize = 1 << PAGE_CHUNK_SHIFT;
 const PAGE_CHUNK_MASK: usize = PAGE_CHUNK_SIZE - 1;
 const PAGE_DIR_CAP: usize = 16384;
 
-/// Set when a pool had to grow because every frame was dirty; asks the ledger writer to checkpoint.
+/// Set when a pool crosses its dirty-frame watermark or grows above `target_frames`; asks Hart 6
+/// to snapshot a transaction-consistent WAL checkpoint and hand it to Hart 7 (`WAL_BG`).
 pub static NEED_CHECKPOINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Set when any shard grows close to its hard `max_frames` ceiling because background NVMe flushing
+/// has not yet cleaned enough frames; instructs Hart 6 to synchronously flush one WAL batch before
+/// committing the next block batch so `claim_victim_frame()` never hits `StorageError::IoError`.
+pub static NEED_URGENT_CHECKPOINT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free per-shard dirty frame count published by each `BufferPool`, used by `wal.rs` to
+/// compute max-min fair water-filling checkpoint quotas across all 16 shards without extra locks.
+pub static SHARD_DIRTY_EST: [core::sync::atomic::AtomicUsize; crate::storage::SHARD_COUNT] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; crate::storage::SHARD_COUNT];
 
 /// A dirty page captured for a WAL checkpoint.
 pub struct DirtyPage {
@@ -155,10 +167,16 @@ pub struct BufferPool {
     page_to_frame: Vec<Option<alloc::boxed::Box<[u32; PAGE_CHUNK_SIZE]>>>,
     /// Unused frame IDs available in O(1) before running Clock eviction.
     free_list: Vec<usize>,
-    /// Frame IDs currently marked dirty, so checkpoints don't scan clean/empty frames.
+    /// Frame IDs currently in the dirty tracking list, scanned cyclically via `dirty_cursor`.
     dirty_frames: Vec<usize>,
+    /// Exact count of frames with `meta[fid].is_dirty == true`.
+    dirty_count: usize,
+    /// Cyclic cursor into `dirty_frames` so hot re-dirtied pages never starve cold pages behind them.
+    dirty_cursor: usize,
     /// Clock hand index into `meta` for Second-Chance replacement.
     clock_hand: usize,
+    /// Optional ledger shard index (`0..SHARD_COUNT`) for lock-free `SHARD_DIRTY_EST` publishing.
+    shard_idx: Option<usize>,
     /// When true, this buffer pool addresses the isolated `WALLET_STORAGE_LBA` region and
     /// never touches ledger blocks (`>= STORAGE_BASE_LBA`) or `NEED_CHECKPOINT`.
     is_wallet: bool,
@@ -226,6 +244,10 @@ impl BufferPool {
             page_to_frame.push(Some(alloc::boxed::Box::new([u32::MAX; PAGE_CHUNK_SIZE])));
         }
 
+        if shard_index < crate::storage::SHARD_COUNT {
+            SHARD_DIRTY_EST[shard_index].store(0, Ordering::Relaxed);
+        }
+
         Self {
             storage,
             base_page,
@@ -237,7 +259,10 @@ impl BufferPool {
             page_to_frame,
             free_list: Vec::new(),
             dirty_frames: Vec::with_capacity(8192),
+            dirty_count: 0,
+            dirty_cursor: 0,
             clock_hand: 0,
+            shard_idx: (shard_index < crate::storage::SHARD_COUNT).then_some(shard_index),
             is_wallet: false,
         }
     }
@@ -265,7 +290,10 @@ impl BufferPool {
             page_to_frame,
             free_list: Vec::new(),
             dirty_frames: Vec::with_capacity(max_frames),
+            dirty_count: 0,
+            dirty_cursor: 0,
             clock_hand: 0,
+            shard_idx: None,
             is_wallet: false,
         }
     }
@@ -291,9 +319,65 @@ impl BufferPool {
             page_to_frame,
             free_list: Vec::new(),
             dirty_frames: Vec::with_capacity(max_frames),
+            dirty_count: 0,
+            dirty_cursor: 0,
             clock_hand: 0,
+            shard_idx: None,
             is_wallet: true,
         }
+    }
+
+    /// Associates this `BufferPool` with a global ledger shard (`0..SHARD_COUNT`) so `dirty_count`
+    /// updates are mirrored into `SHARD_DIRTY_EST[shard_index]`.
+    #[inline]
+    pub fn set_shard_index(&mut self, shard_index: usize) {
+        if shard_index < crate::storage::SHARD_COUNT {
+            self.shard_idx = Some(shard_index);
+            SHARD_DIRTY_EST[shard_index].store(self.dirty_count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn publish_dirty_est(&self) {
+        if let Some(idx) = self.shard_idx {
+            SHARD_DIRTY_EST[idx].store(self.dirty_count, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn dirty_count(&self) -> usize {
+        self.dirty_count
+    }
+
+    #[inline]
+    pub fn target_frames(&self) -> usize {
+        self.target_frames
+    }
+
+    #[inline]
+    pub fn max_frames(&self) -> usize {
+        self.max_frames
+    }
+
+    #[inline]
+    fn urgent_margin(&self) -> usize {
+        if self.max_frames > self.target_frames {
+            ((self.max_frames - self.target_frames) / 4).clamp(64, 1024)
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn needs_checkpoint_watermark(&self) -> bool {
+        let dirty_limit = (self.target_frames / 2).max(2048);
+        self.dirty_count >= dirty_limit || self.meta.len() > self.target_frames
+    }
+
+    #[inline]
+    pub fn needs_urgent_checkpoint(&self) -> bool {
+        let margin = self.urgent_margin();
+        margin > 0 && self.meta.len() + margin >= self.max_frames && self.dirty_count >= self.target_frames
     }
 
     #[inline]
@@ -378,6 +462,8 @@ impl BufferPool {
             let buf = unsafe { &mut (*self.data_ptr.add(victim_frame_id)).bytes };
             if self.is_wallet {
                 self.storage.lock().read_wallet_block(page_id, buf)?;
+            } else if let Some(res) = crate::storage::fast_read_block(page_id + self.base_page, buf) {
+                res?;
             } else {
                 self.storage.lock().read_block(page_id + self.base_page, buf)?;
             }
@@ -453,9 +539,16 @@ impl BufferPool {
         let tr = crate::clint::mtime();
         // SAFETY: Each `ptrs[i]` points to a distinct, valid 4 KB `AlignedBlock` frame in Bank 1.
         let res = unsafe {
-            self.storage
-                .lock()
-                .read_contiguous_into_frames(start_page_id + self.base_page, &ptrs[..claimed])
+            if let Some(r) = crate::storage::fast_read_contiguous_into_frames(
+                start_page_id + self.base_page,
+                &ptrs[..claimed],
+            ) {
+                r
+            } else {
+                self.storage
+                    .lock()
+                    .read_contiguous_into_frames(start_page_id + self.base_page, &ptrs[..claimed])
+            }
         };
         if res.is_err() {
             for i in 0..claimed {
@@ -488,6 +581,127 @@ impl BufferPool {
         let hart = crate::storage::current_hart();
         MISS_N_HART[hart].fetch_add(claimed as u64, Ordering::Relaxed);
         MISS_TICKS_HART[hart].fetch_add(now - t0, Ordering::Relaxed);
+    }
+
+    /// Prefetches a batch of non-contiguous non-resident `page_id`s in `QD <= 63` multi-command
+    /// NVMe scatter bursts (`fast_read_scatter_frames`), turning serial `~108 µs` `QD=1` page
+    /// misses during `FlushWrites` / `PrefetchReads` into overlapped multi-channel NAND reads.
+    ///
+    /// Returns `true` if at least one newly loaded page was an internal B-Tree routing node
+    /// (`bytes[0] == 0`), signaling `BTree::prefetch_keys_iter` to run another in-RAM resolution
+    /// pass to prefetch the child/leaf level underneath it.
+    pub fn prefetch_pages_batch(&mut self, pids: &mut [usize]) -> bool {
+        if self.is_wallet || pids.is_empty() {
+            return false;
+        }
+        pids.sort_unstable();
+        let mut unique_len = 0usize;
+        for i in 0..pids.len() {
+            let pid = pids[i];
+            if (unique_len == 0 || pids[unique_len - 1] != pid)
+                && self.get_page_frame(pid) == u32::MAX
+            {
+                pids[unique_len] = pid;
+                unique_len += 1;
+            }
+        }
+        if unique_len == 0 {
+            return false;
+        }
+        // Cap per-call prefetch volume to half of `target_frames` (`40,960` on OrangePi RV2, so
+        // unconstrained for normal `<= 128`-page batches, while preventing self-eviction on tiny
+        // unit-test pools).
+        let max_batch = (self.target_frames / 2).max(1);
+        let non_resident = &pids[..unique_len.min(max_batch)];
+        let mut fids = [0usize; crate::nvme::MAX_SCATTER_BATCH];
+        let mut reqs: [(usize, *mut [u8; BLOCK_SIZE]); crate::nvme::MAX_SCATTER_BATCH] =
+            [(0, core::ptr::null_mut()); crate::nvme::MAX_SCATTER_BATCH];
+        let mut loaded_internal = false;
+
+        let mut off = 0usize;
+        while off < non_resident.len() {
+            let want = (non_resident.len() - off).min(crate::nvme::MAX_SCATTER_BATCH);
+            let t0 = crate::clint::mtime();
+            let mut claimed = 0usize;
+            while claimed < want {
+                if let Ok(fid) = self.claim_victim_frame() {
+                    // Pin temporarily so subsequent `claim_victim_frame()` calls in this chunk
+                    // cannot reclaim an earlier frame from the same chunk.
+                    self.meta[fid].pin_count = 1;
+                    fids[claimed] = fid;
+                    let pid = non_resident[off + claimed];
+                    // SAFETY: `fid < self.meta.len() <= self.max_frames`.
+                    let ptr = unsafe { &raw mut (*self.data_ptr.add(fid)).bytes };
+                    reqs[claimed] = (pid + self.base_page, ptr);
+                    claimed += 1;
+                } else {
+                    break;
+                }
+            }
+            if claimed == 0 {
+                break;
+            }
+
+            let tr = crate::clint::mtime();
+            // SAFETY: Each `reqs[k].1` points to a distinct, valid 4 KB `AlignedBlock` frame.
+            let io_res = unsafe {
+                if let Some(r) = crate::storage::fast_read_scatter_frames(&reqs[..claimed]) {
+                    r
+                } else {
+                    let mut guard = self.storage.lock();
+                    let mut ok = Ok(());
+                    for &(blk_id, ptr) in &reqs[..claimed] {
+                        if let Err(e) = guard.read_block(blk_id, &mut *ptr) {
+                            ok = Err(e);
+                            break;
+                        }
+                    }
+                    ok
+                }
+            };
+
+            if io_res.is_err() {
+                for k in 0..claimed {
+                    let fid = fids[k];
+                    self.meta[fid].pin_count = 0;
+                    self.meta[fid].set_page_id(None);
+                    self.free_list.push(fid);
+                }
+                break;
+            }
+
+            for k in 0..claimed {
+                let pid = non_resident[off + k];
+                let fid = fids[k];
+                // SAFETY: `reqs[k].1` was populated by the scatter read above.
+                let bytes = unsafe { &*reqs[k].1 };
+                if bytes[0] == 0 {
+                    loaded_internal = true;
+                }
+                let prio = Self::page_priority(pid, bytes);
+                let m = &mut self.meta[fid];
+                m.set_page_id(Some(pid));
+                m.is_dirty = false;
+                m.pin_count = 0;
+                m.ref_count = prio;
+                self.set_page_frame(pid, fid as u32);
+            }
+
+            let now = crate::clint::mtime();
+            STORAGE_PROF[0].fetch_add(claimed as u64, Ordering::Relaxed);
+            STORAGE_PROF[1].fetch_add(now - t0, Ordering::Relaxed);
+            STORAGE_PROF[2].fetch_add(claimed as u64, Ordering::Relaxed);
+            STORAGE_PROF[3].fetch_add(now - tr, Ordering::Relaxed);
+            let hart = crate::storage::current_hart();
+            MISS_N_HART[hart].fetch_add(claimed as u64, Ordering::Relaxed);
+            MISS_TICKS_HART[hart].fetch_add(now - t0, Ordering::Relaxed);
+
+            off += claimed;
+            if claimed < want {
+                break;
+            }
+        }
+        loaded_internal
     }
 
     /// Allocates or pins a frame for a newly allocated `page_id` without reading uninitialized
@@ -562,6 +776,25 @@ impl BufferPool {
         }
     }
 
+    /// Returns a reference to a resident page and refreshes `ref_count = 4` if it is a metadata or
+    /// internal B-Tree routing node (`page_id == 0 || bytes[0] == 0`), ensuring subsequent batch
+    /// leaf prefetches never evict the internal routing nodes just traversed.
+    #[inline]
+    pub fn peek_and_touch_internal(&mut self, page_id: usize) -> Option<&[u8; BLOCK_SIZE]> {
+        let fid = self.get_page_frame(page_id);
+        if fid != u32::MAX {
+            let frame_id = fid as usize;
+            // SAFETY: `frame_id < self.meta.len() <= self.max_frames`.
+            let bytes = unsafe { &(*self.data_ptr.add(frame_id)).bytes };
+            if (page_id == 0 || bytes[0] == 0) && self.meta[frame_id].ref_count < 4 {
+                self.meta[frame_id].ref_count = 4;
+            }
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
     #[inline]
     pub fn prefetch_page(&self, page_id: usize) {
         let fid = self.get_page_frame(page_id);
@@ -629,15 +862,27 @@ impl BufferPool {
         } else {
             let n = self.meta.len();
             let mut found = None;
-            for _ in 0..(n * 4) {
-                let idx = self.clock_hand % n;
-                self.clock_hand = (self.clock_hand + 1) % n;
-                let m = &mut self.meta[idx];
-                if m.pin_count == 0 && !m.is_dirty {
-                    if m.ref_count > 0 {
-                        m.ref_count -= 1;
-                    } else {
-                        found = Some(idx);
+            // O(1) fast-skip when every resident frame is dirty (`dirty_count >= n`), avoiding
+            // a futile 300k+ iteration Clock sweep while holding the shard spinlock.
+            if self.dirty_count < n && n > 0 {
+                let mut saw_clean_unpinned = false;
+                // Max priority is `4`, so 5 revolutions guarantees any clean unpinned frame
+                // (`4 -> 3 -> 2 -> 1 -> 0 -> claim`) is reclaimed. If revolution 0 sees zero
+                // clean unpinned frames (all clean frames are currently pinned), exit early.
+                for step in 0..(n * 5) {
+                    let idx = self.clock_hand % n;
+                    self.clock_hand = (self.clock_hand + 1) % n;
+                    let m = &mut self.meta[idx];
+                    if m.pin_count == 0 && !m.is_dirty {
+                        saw_clean_unpinned = true;
+                        if m.ref_count > 0 {
+                            m.ref_count -= 1;
+                        } else {
+                            found = Some(idx);
+                            break;
+                        }
+                    }
+                    if step + 1 == n && !saw_clean_unpinned {
                         break;
                     }
                 }
@@ -651,11 +896,14 @@ impl BufferPool {
                 if self.meta.len() >= self.max_frames {
                     return Err(crate::storage::StorageError::IoError);
                 }
-                if !self.is_wallet {
-                    NEED_CHECKPOINT.store(true, Ordering::Relaxed);
-                }
                 let fid = self.meta.len();
                 self.meta.push(FrameMeta::new());
+                if !self.is_wallet {
+                    NEED_CHECKPOINT.store(true, Ordering::Relaxed);
+                    if self.needs_urgent_checkpoint() {
+                        NEED_URGENT_CHECKPOINT.store(true, Ordering::Release);
+                    }
+                }
                 Ok(fid)
             }
         }
@@ -675,6 +923,8 @@ impl BufferPool {
         let buf = unsafe { &mut (*self.data_ptr.add(victim_frame_id)).bytes };
         if self.is_wallet {
             self.storage.lock().read_wallet_block(page_id, buf)?;
+        } else if let Some(res) = crate::storage::fast_read_block(page_id + self.base_page, buf) {
+            res?;
         } else {
             self.storage.lock().read_block(page_id + self.base_page, buf)?;
         }
@@ -703,22 +953,41 @@ impl BufferPool {
         } else {
             0
         };
-        let m = &mut self.meta[frame_id];
-        if m.pin_count > 0 {
-            m.pin_count -= 1;
-        }
-        if is_dirty {
-            if m.ref_count < prio {
-                m.ref_count = prio;
+        let mut became_dirty = false;
+        let mut push_dirty_list = false;
+        {
+            let m = &mut self.meta[frame_id];
+            if m.pin_count > 0 {
+                m.pin_count -= 1;
             }
-            m.is_dirty = true;
-            m.gen = m.gen.wrapping_add(1);
-            if !m.in_dirty_list {
-                m.in_dirty_list = true;
-                self.dirty_frames.push(frame_id);
-                let dirty_limit = (self.target_frames / 8).clamp(2048, 8192);
-                if !self.is_wallet && self.dirty_frames.len() >= dirty_limit {
+            if is_dirty {
+                if m.ref_count < prio {
+                    m.ref_count = prio;
+                }
+                if !m.is_dirty {
+                    m.is_dirty = true;
+                    became_dirty = true;
+                }
+                m.gen = m.gen.wrapping_add(1);
+                if !m.in_dirty_list {
+                    m.in_dirty_list = true;
+                    push_dirty_list = true;
+                }
+            }
+        }
+        if push_dirty_list {
+            self.dirty_frames.push(frame_id);
+        }
+        if became_dirty {
+            self.dirty_count += 1;
+            self.publish_dirty_est();
+            if !self.is_wallet {
+                let dirty_limit = (self.target_frames / 2).max(2048);
+                if self.dirty_count >= dirty_limit {
                     NEED_CHECKPOINT.store(true, Ordering::Relaxed);
+                }
+                if self.needs_urgent_checkpoint() {
+                    NEED_URGENT_CHECKPOINT.store(true, Ordering::Release);
                 }
             }
         }
@@ -727,6 +996,37 @@ impl BufferPool {
     #[inline]
     pub fn dirty_frame_ids(&self) -> &[usize] {
         &self.dirty_frames
+    }
+
+    /// Collects up to `max_take` dirty `(page_id, frame_id, gen)` entries starting from
+    /// `self.dirty_cursor` (wrapping around `self.dirty_frames`) so hot pages re-dirtied during
+    /// async NVMe I/O never starve cold pages behind them. Returns `true` if additional dirty
+    /// frames remain in this pool beyond `out`.
+    pub fn collect_dirty_batch(
+        &mut self,
+        max_take: usize,
+        out: &mut Vec<(usize, usize, u64)>,
+    ) -> bool {
+        out.clear();
+        let len = self.dirty_frames.len();
+        if len == 0 || self.dirty_count == 0 || max_take == 0 {
+            return self.dirty_count > 0;
+        }
+        let start = self.dirty_cursor % len;
+        let mut scanned = 0usize;
+        while scanned < len && out.len() < max_take {
+            let idx = (start + scanned) % len;
+            scanned += 1;
+            let fid = self.dirty_frames[idx];
+            let m = &self.meta[fid];
+            if m.is_dirty {
+                if let Some(pid) = m.page_id() {
+                    out.push((pid, fid, m.gen));
+                }
+            }
+        }
+        self.dirty_cursor = (start + scanned) % len;
+        self.dirty_count > out.len()
     }
 
     #[inline]
@@ -777,23 +1077,39 @@ impl BufferPool {
             let m = &mut self.meta[fid as usize];
             if m.is_dirty && m.gen == gen {
                 m.is_dirty = false;
+                self.dirty_count = self.dirty_count.saturating_sub(1);
+                self.publish_dirty_est();
             }
         }
     }
 
-    /// Reclaims any excess clean, unpinned frames above `target_frames`.
+    /// Reclaims any excess clean, unpinned frames above `target_frames` and compacts cleaned
+    /// entries out of `dirty_frames` while preserving `dirty_cursor` continuity.
     pub fn trim_excess(&mut self) {
+        let cursor_before = self.dirty_cursor;
+        let mut idx = 0usize;
+        let mut removed_before_cursor = 0usize;
         {
             let meta = &mut self.meta;
             self.dirty_frames.retain(|&fid| {
-                if meta[fid].is_dirty {
+                let keep = if meta[fid].is_dirty {
                     true
                 } else {
                     meta[fid].in_dirty_list = false;
                     false
+                };
+                if !keep && idx < cursor_before {
+                    removed_before_cursor += 1;
                 }
+                idx += 1;
+                keep
             });
         }
+        self.dirty_cursor = if self.dirty_frames.is_empty() {
+            0
+        } else {
+            cursor_before.saturating_sub(removed_before_cursor) % self.dirty_frames.len()
+        };
         while self.meta.len() > self.target_frames {
             let fid = self.meta.len() - 1;
             let m = &self.meta[fid];
@@ -835,6 +1151,8 @@ impl BufferPool {
                 m.in_dirty_list = false;
             }
             self.dirty_frames.clear();
+            self.dirty_count = 0;
+            self.dirty_cursor = 0;
             return Ok(());
         }
 
@@ -851,6 +1169,9 @@ impl BufferPool {
             m.in_dirty_list = false;
         }
         self.dirty_frames.clear();
+        self.dirty_count = 0;
+        self.dirty_cursor = 0;
+        self.publish_dirty_est();
         Ok(())
     }
 

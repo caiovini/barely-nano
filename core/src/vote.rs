@@ -62,6 +62,10 @@ impl VoteError {
     }
 }
 
+const VOTE_SIG_UNCHECKED: u8 = 0;
+const VOTE_SIG_VALID: u8 = 1;
+const VOTE_SIG_INVALID: u8 = 2;
+
 #[derive(Debug)]
 pub struct Vote {
     timestamp: VoteTimestamp,
@@ -75,7 +79,7 @@ pub struct Vote {
     // The hashes for which this vote directly covers
     pub hashes: Vec<BlockHash>,
 
-    validated: core::sync::atomic::AtomicBool,
+    sig_state: core::sync::atomic::AtomicU8,
 }
 
 impl Clone for Vote {
@@ -85,8 +89,8 @@ impl Clone for Vote {
             voter: self.voter,
             signature: self.signature.clone(),
             hashes: self.hashes.clone(),
-            validated: core::sync::atomic::AtomicBool::new(
-                self.validated.load(core::sync::atomic::Ordering::Relaxed),
+            sig_state: core::sync::atomic::AtomicU8::new(
+                self.sig_state.load(core::sync::atomic::Ordering::Relaxed),
             ),
         }
     }
@@ -102,7 +106,7 @@ impl Vote {
             voter: PublicKey::zero(),
             signature: Signature::new(),
             hashes: Vec::new(),
-            validated: core::sync::atomic::AtomicBool::new(false),
+            sig_state: core::sync::atomic::AtomicU8::new(VOTE_SIG_UNCHECKED),
         }
     }
 
@@ -123,7 +127,7 @@ impl Vote {
             timestamp: VoteTimestamp::new(timestamp, duration),
             signature: Signature::new(),
             hashes,
-            validated: core::sync::atomic::AtomicBool::new(true),
+            sig_state: core::sync::atomic::AtomicU8::new(VOTE_SIG_VALID),
         };
         result.signature = priv_key.sign(result.hash().as_bytes());
         result
@@ -177,17 +181,121 @@ impl Vote {
         while stream.in_avail()? > 0 && self.hashes.len() < Self::MAX_HASHES {
             self.hashes.push(BlockHash::deserialize(stream)?);
         }
-        self.validated.store(false, core::sync::atomic::Ordering::Relaxed);
+        self.sig_state
+            .store(VOTE_SIG_UNCHECKED, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
+    #[inline]
+    pub fn is_signature_checked(&self) -> bool {
+        self.sig_state.load(core::sync::atomic::Ordering::Acquire) != VOTE_SIG_UNCHECKED
+    }
+
+    #[inline]
+    pub fn set_signature_result(&self, valid: bool) {
+        self.sig_state.store(
+            if valid {
+                VOTE_SIG_VALID
+            } else {
+                VOTE_SIG_INVALID
+            },
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.validated.load(core::sync::atomic::Ordering::Relaxed) {
-            return Ok(());
+        match self.sig_state.load(core::sync::atomic::Ordering::Acquire) {
+            VOTE_SIG_VALID => return Ok(()),
+            VOTE_SIG_INVALID => return Err(anyhow!("invalid vote signature")),
+            _ => {}
         }
-        self.voter.verify(self.hash().as_bytes(), &self.signature)?;
-        self.validated.store(true, core::sync::atomic::Ordering::Relaxed);
-        Ok(())
+        match self.voter.verify(self.hash().as_bytes(), &self.signature) {
+            Ok(()) => {
+                self.sig_state
+                    .store(VOTE_SIG_VALID, core::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                self.sig_state
+                    .store(VOTE_SIG_INVALID, core::sync::atomic::Ordering::Release);
+                Err(e)
+            }
+        }
+    }
+
+    /// Batch-hashes and Ed25519-verifies a slice of `Vote` references using 4-way `VLEN=256`
+    /// (`hash_batch_4` + `verify_batch_4`) on SpacemiT K1 X60 harts and host targets, caching
+    /// the result atomically in `sig_state`.
+    pub fn verify_batch(votes: &[&Self]) {
+        let unchecked: Vec<&Self> = votes
+            .iter()
+            .copied()
+            .filter(|v| !v.is_signature_checked())
+            .collect();
+        if unchecked.is_empty() {
+            return;
+        }
+
+        let mut offset = 0usize;
+        while offset < unchecked.len() {
+            let rem = unchecked.len() - offset;
+            if rem >= 4 {
+                let chunk = &unchecked[offset..offset + 4];
+                let hlen0 = chunk[0].hashes.len();
+                let digests: [BlockHash; 4] =
+                    if hlen0 <= 3 && chunk.iter().all(|v| v.hashes.len() == hlen0) {
+                        let msg_len = 5 + hlen0 * 32 + 8;
+                        let mut bufs = [[0u8; 5 + 3 * 32 + 8]; 4];
+                        for i in 0..4 {
+                            bufs[i][0..5].copy_from_slice(HASH_PREFIX.as_bytes());
+                            for (hi, bh) in chunk[i].hashes.iter().enumerate() {
+                                let off = 5 + hi * 32;
+                                bufs[i][off..off + 32].copy_from_slice(bh.as_bytes());
+                            }
+                            let ts_off = 5 + hlen0 * 32;
+                            bufs[i][ts_off..ts_off + 8]
+                                .copy_from_slice(&chunk[i].timestamp.to_ne_bytes());
+                        }
+                        let refs: [&[u8]; 4] = core::array::from_fn(|i| &bufs[i][..msg_len]);
+                        let raw = tools::blake2b::hash_batch_4(refs);
+                        core::array::from_fn(|i| BlockHash::from_bytes(raw[i]))
+                    } else {
+                        [
+                            chunk[0].hash(),
+                            chunk[1].hash(),
+                            chunk[2].hash(),
+                            chunk[3].hash(),
+                        ]
+                    };
+
+                let keys = [
+                    chunk[0].voter.as_bytes(),
+                    chunk[1].voter.as_bytes(),
+                    chunk[2].voter.as_bytes(),
+                    chunk[3].voter.as_bytes(),
+                ];
+                let msgs = [
+                    digests[0].as_bytes() as &[u8],
+                    digests[1].as_bytes() as &[u8],
+                    digests[2].as_bytes() as &[u8],
+                    digests[3].as_bytes() as &[u8],
+                ];
+                let sigs = [
+                    chunk[0].signature.as_bytes(),
+                    chunk[1].signature.as_bytes(),
+                    chunk[2].signature.as_bytes(),
+                    chunk[3].signature.as_bytes(),
+                ];
+                let results = tools::ed25519::verify_batch_4(keys, msgs, sigs);
+                for i in 0..4 {
+                    chunk[i].set_signature_result(results[i]);
+                }
+                offset += 4;
+            } else {
+                let _ = unchecked[offset].validate();
+                offset += 1;
+            }
+        }
     }
 
     pub fn serialized_size(count: usize) -> usize {

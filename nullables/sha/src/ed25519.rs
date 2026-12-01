@@ -67,6 +67,12 @@ pub struct PrecomputedPoint {
 }
 
 impl PrecomputedPoint {
+    pub const ZERO: Self = PrecomputedPoint {
+        yplusx: FieldElement::ZERO,
+        yminusx: FieldElement::ZERO,
+        xy2d: FieldElement::ZERO,
+    };
+
     pub const IDENTITY: Self = PrecomputedPoint {
         yplusx: FieldElement::ONE,
         yminusx: FieldElement::ONE,
@@ -74,26 +80,57 @@ impl PrecomputedPoint {
     };
 }
 
-static mut RADIX16_PRECOMP: [[PrecomputedPoint; 15]; 64] = [[PrecomputedPoint::IDENTITY; 15]; 64];
-static RADIX16_PRECOMP_INIT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[repr(align(64))]
+struct AlignedCombTable([[PrecomputedPoint; 8]; 16]);
 
-pub fn init_radix16_precomp() {
-    if RADIX16_PRECOMP_INIT.load(core::sync::atomic::Ordering::Acquire) {
+static mut RADIX16_PRECOMP: [[PrecomputedPoint; 15]; 64] = [[PrecomputedPoint::ZERO; 15]; 64];
+static mut COMB_B_PRECOMP: AlignedCombTable = AlignedCombTable([[PrecomputedPoint::ZERO; 8]; 16]);
+static RADIX16_PRECOMP_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn ensure_radix16_precomp() {
+    if RADIX16_PRECOMP_STATE.load(core::sync::atomic::Ordering::Acquire) == 2 {
         return;
     }
-    unsafe {
-        for j in 0..64 {
-            for i in 0..15 {
-                let pt = &RADIX16_B[j][i];
-                RADIX16_PRECOMP[j][i] = PrecomputedPoint {
-                    yplusx: pt.y.add(&pt.x),
-                    yminusx: pt.y.sub(&pt.x),
-                    xy2d: pt.t.mul(&D_TIMES_TWO),
-                };
+    init_radix16_precomp();
+}
+
+pub fn init_radix16_precomp() {
+    use core::sync::atomic::Ordering;
+    loop {
+        match RADIX16_PRECOMP_STATE.load(Ordering::Acquire) {
+            2 => return,
+            0 => {
+                if RADIX16_PRECOMP_STATE
+                    .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    // SAFETY: Only the single hart/thread that won the 0 -> 1 CAS writes
+                    // `RADIX16_PRECOMP` and `COMB_B_PRECOMP` before publishing state = 2 with `Release`.
+                    unsafe {
+                        for j in 0..64 {
+                            for i in 0..15 {
+                                let pt = &RADIX16_B[j][i];
+                                RADIX16_PRECOMP[j][i] = PrecomputedPoint {
+                                    yplusx: pt.y.add(&pt.x).reduce(),
+                                    yminusx: pt.y.sub(&pt.x).reduce(),
+                                    xy2d: pt.t.mul(&D_TIMES_TWO).reduce(),
+                                };
+                            }
+                        }
+                        for m in 0..16 {
+                            for i in 0..8 {
+                                COMB_B_PRECOMP.0[m][i] = RADIX16_PRECOMP[4 * m][i];
+                            }
+                        }
+                    }
+                    RADIX16_PRECOMP_STATE.store(2, Ordering::Release);
+                    return;
+                }
             }
+            _ => core::hint::spin_loop(),
         }
     }
-    RADIX16_PRECOMP_INIT.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// Point in standard Projective Coordinates (X : Y : Z)
@@ -210,40 +247,194 @@ pub struct PubkeyPointCache {
 
 const EMPTY_PUBKEY_CACHE: PubkeyPointCache = PubkeyPointCache {
     key: [0; 32],
-    point: Point { x: FieldElement::ZERO, y: FieldElement::ONE, z: FieldElement::ONE, t: FieldElement::ZERO },
-    neg_table_a: [PrecomputedPoint::IDENTITY; 8],
+    point: Point { x: FieldElement::ZERO, y: FieldElement::ZERO, z: FieldElement::ZERO, t: FieldElement::ZERO },
+    neg_table_a: [PrecomputedPoint::ZERO; 8],
     valid: false,
 };
 
-const PUBKEY_CACHE_SETS: usize = 16;
+const PUBKEY_CACHE_SETS: usize = 32;
 const PUBKEY_CACHE_WAYS: usize = 4;
+const COMB_CACHE_SETS: usize = 64;
+const COMB_CACHE_WAYS: usize = 4;
+
+pub const HEAP_COMB_SETS: usize = 512;
+pub const HEAP_COMB_WAYS: usize = 8;
 
 const COMB_STATE_EMPTY: u8 = 0;
 const COMB_STATE_BUILDING: u8 = 1;
 const COMB_STATE_READY: u8 = 2;
 
-struct CombCacheSlot {
+#[repr(align(64))]
+pub struct CombCacheSlot {
     state: core::sync::atomic::AtomicU8,
-    key: core::cell::UnsafeCell<[u8; 32]>,
-    comb: core::cell::UnsafeCell<[[PrecomputedPoint; 8]; 16]>,
+    pins: core::sync::atomic::AtomicUsize,
+    key_tag: core::sync::atomic::AtomicU64,
+    key: core::cell::UnsafeCell<core::mem::MaybeUninit<[u8; 32]>>,
+    comb: core::cell::UnsafeCell<core::mem::MaybeUninit<[[PrecomputedPoint; 8]; 16]>>,
 }
 
-// SAFETY: `CombCacheSlot` transitions monotonically `EMPTY -> BUILDING -> READY`.
-// Only the single hart that wins the `EMPTY -> BUILDING` CAS mutates `key` and `comb`,
-// publishing with `Release` before setting `state = READY`. Readers only access `key`
-// and `comb` after observing `state == READY` with `Acquire` ordering.
+// SAFETY: `CombCacheSlot` uses a `SeqCst` Dekker protocol between `state` and (`HART_COMB_PINS` + `pins`):
+// - Readers record `slot_addr` in their per-hart hazard slot (or increment `pins` with `SeqCst`)
+//   and re-verify `state == COMB_STATE_READY` (`SeqCst`) before reading `key` or `comb`.
+// - Writers only mutate `key`, `key_tag`, and `comb` after winning `EMPTY -> BUILDING` or
+//   (`READY -> BUILDING` with `SeqCst` followed by confirming `pins == 0` and zero matching
+//   `HART_COMB_PINS` entries with `SeqCst`).
 unsafe impl Sync for CombCacheSlot {}
 
 impl CombCacheSlot {
     const EMPTY: Self = Self {
         state: core::sync::atomic::AtomicU8::new(COMB_STATE_EMPTY),
-        key: core::cell::UnsafeCell::new([0u8; 32]),
-        comb: core::cell::UnsafeCell::new([[PrecomputedPoint::IDENTITY; 8]; 16]),
+        pins: core::sync::atomic::AtomicUsize::new(0),
+        key_tag: core::sync::atomic::AtomicU64::new(0),
+        key: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        comb: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+    };
+
+    #[inline]
+    unsafe fn init_header_empty(ptr: *mut Self) {
+        core::ptr::addr_of_mut!((*ptr).state)
+            .write(core::sync::atomic::AtomicU8::new(COMB_STATE_EMPTY));
+        core::ptr::addr_of_mut!((*ptr).pins).write(core::sync::atomic::AtomicUsize::new(0));
+        core::ptr::addr_of_mut!((*ptr).key_tag).write(core::sync::atomic::AtomicU64::new(0));
+    }
+}
+
+#[repr(align(64))]
+struct HartCombPins {
+    lanes: [core::sync::atomic::AtomicUsize; 4],
+}
+
+impl HartCombPins {
+    const EMPTY: Self = Self {
+        lanes: [const { core::sync::atomic::AtomicUsize::new(0) }; 4],
     };
 }
 
-static COMB_CACHE: [[CombCacheSlot; PUBKEY_CACHE_WAYS]; PUBKEY_CACHE_SETS] =
-    [const { [CombCacheSlot::EMPTY; PUBKEY_CACHE_WAYS] }; PUBKEY_CACHE_SETS];
+static HART_COMB_PINS: [HartCombPins; 8] = [const { HartCombPins::EMPTY }; 8];
+
+#[repr(C, align(64))]
+pub struct HeapCombArena {
+    sets: [[CombCacheSlot; HEAP_COMB_WAYS]; HEAP_COMB_SETS],
+    clocks: [core::sync::atomic::AtomicU8; HEAP_COMB_SETS],
+}
+
+impl HeapCombArena {
+    /// Initializes only the atomic headers (`state`, `pins`, `key_tag`, `clocks`) of an uninitialized
+    /// heap allocation (`~48.5 MiB`), leaving `MaybeUninit` `key`/`comb` payloads untouched until built.
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid, 64-byte-aligned allocation of `size_of::<HeapCombArena>()` bytes
+    /// with exclusive access prior to registration.
+    pub unsafe fn init_in_place(ptr: *mut Self) {
+        let sets_ptr = core::ptr::addr_of_mut!((*ptr).sets) as *mut CombCacheSlot;
+        for i in 0..(HEAP_COMB_SETS * HEAP_COMB_WAYS) {
+            CombCacheSlot::init_header_empty(sets_ptr.add(i));
+        }
+        let clocks_ptr = core::ptr::addr_of_mut!((*ptr).clocks) as *mut u8;
+        core::ptr::write_bytes(clocks_ptr, 0, HEAP_COMB_SETS);
+    }
+}
+
+static HEAP_COMB_ARENA: core::sync::atomic::AtomicPtr<HeapCombArena> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Registers a `'static` 4,096-slot (`512 × 8`) `HeapCombArena` initialized via [`HeapCombArena::init_in_place`].
+///
+/// # Safety
+/// `arena` must remain valid for `'static` and have been initialized via [`HeapCombArena::init_in_place`].
+pub unsafe fn register_heap_comb_cache(arena: *mut HeapCombArena) {
+    HEAP_COMB_ARENA.store(arena, core::sync::atomic::Ordering::Release);
+}
+
+const PIN_KIND_SHARED_ATOMIC: u8 = 0xFF;
+
+pub struct CombGuard {
+    slot: &'static CombCacheSlot,
+    pin_kind: u8,
+}
+
+impl CombGuard {
+    #[inline(always)]
+    fn try_claim_hazard(slot: &'static CombCacheSlot) -> Self {
+        #[cfg(target_arch = "riscv64")]
+        {
+            let h = current_hart_idx();
+            let slot_addr = slot as *const CombCacheSlot as usize;
+            let hp = &HART_COMB_PINS[h].lanes;
+            for l in 0..4 {
+                if hp[l].load(Ordering::Relaxed) == 0
+                    && hp[l]
+                        .compare_exchange(0, slot_addr, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    return Self {
+                        slot,
+                        pin_kind: ((h as u8) << 2) | (l as u8),
+                    };
+                }
+            }
+        }
+        slot.pins.fetch_add(1, Ordering::SeqCst);
+        Self {
+            slot,
+            pin_kind: PIN_KIND_SHARED_ATOMIC,
+        }
+    }
+
+    #[inline(always)]
+    fn slot_has_any_reader(slot: &CombCacheSlot) -> bool {
+        if slot.pins.load(Ordering::SeqCst) != 0 {
+            return true;
+        }
+        let addr = slot as *const CombCacheSlot as usize;
+        for h in 0..8 {
+            for l in 0..4 {
+                if HART_COMB_PINS[h].lanes[l].load(Ordering::SeqCst) == addr {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl Clone for CombGuard {
+    #[inline]
+    fn clone(&self) -> Self {
+        // `self` already holds a live pin on `self.slot`, so `self.slot` cannot leave `READY`
+        // while `Self::try_claim_hazard` records a second independent pin for the clone.
+        Self::try_claim_hazard(self.slot)
+    }
+}
+
+impl core::ops::Deref for CombGuard {
+    type Target = [[PrecomputedPoint; 8]; 16];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `self` holds an active hazard pointer or `pins >= 1` acquired while
+        // `state == COMB_STATE_READY`, preventing eviction until `Drop` releases the pin.
+        unsafe { (*self.slot.comb.get()).assume_init_ref() }
+    }
+}
+
+impl Drop for CombGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.pin_kind == PIN_KIND_SHARED_ATOMIC {
+            self.slot.pins.fetch_sub(1, Ordering::SeqCst);
+        } else {
+            let h = (self.pin_kind >> 2) as usize;
+            let l = (self.pin_kind & 3) as usize;
+            HART_COMB_PINS[h].lanes[l].store(0, Ordering::Release);
+        }
+    }
+}
+
+static COMB_CACHE: [[CombCacheSlot; COMB_CACHE_WAYS]; COMB_CACHE_SETS] =
+    [const { [CombCacheSlot::EMPTY; COMB_CACHE_WAYS] }; COMB_CACHE_SETS];
+static COMB_CACHE_CLOCK: [core::sync::atomic::AtomicU8; COMB_CACHE_SETS] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; COMB_CACHE_SETS];
 
 #[derive(Clone, Copy)]
 struct HartPubkeyCache {
@@ -267,18 +458,24 @@ static PUBKEY_POINT_CACHE: [TinyLock<HartPubkeyCache>; 8] = [
     TinyLock::new(EMPTY_HART_PUBKEY_CACHE),
 ];
 
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+fn current_hart_idx() -> usize {
+    let tp: usize;
+    // SAFETY: Reading the RISC-V thread pointer register `tp` is side-effect-free;
+    // each bare-metal hart sets `tp` to its `hart_id` (0..7) at boot.
+    unsafe {
+        core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
+    }
+    tp & 7
+}
+
 #[inline(always)]
 fn pubkey_cache_shard(bytes: &[u8; 32]) -> usize {
     #[cfg(target_arch = "riscv64")]
     {
-        let tp: usize;
-        // SAFETY: Reading the RISC-V thread pointer register `tp` is side-effect-free;
-        // each bare-metal hart sets `tp` to its `hart_id` (0..7) at boot.
-        unsafe {
-            core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack, preserves_flags));
-        }
         let _ = bytes;
-        tp & 7
+        current_hart_idx()
     }
     #[cfg(not(target_arch = "riscv64"))]
     {
@@ -289,6 +486,22 @@ fn pubkey_cache_shard(bytes: &[u8; 32]) -> usize {
 #[inline(always)]
 fn pubkey_cache_set(bytes: &[u8; 32]) -> usize {
     ((bytes[0] as usize) ^ (bytes[15] as usize) ^ (bytes[30] as usize)) & (PUBKEY_CACHE_SETS - 1)
+}
+
+#[inline(always)]
+fn comb_key_tag(bytes: &[u8; 32]) -> u64 {
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+#[inline(always)]
+fn comb_cache_hash(bytes: &[u8; 32]) -> usize {
+    let w0 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let w1 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let w2 = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    let h = (w0 ^ w1.rotate_left(11) ^ w2.rotate_left(23)).wrapping_mul(0x9E37_79B9);
+    (h >> 20) as usize
 }
 
 impl PartialEq for Point {
@@ -506,6 +719,36 @@ impl Point {
         }
     }
 
+    /// Branchless signed mixed addition (`neg == false` -> `madd`, `neg == true` -> `msub`),
+    /// compiling pointer/limb swaps via `Zicond` `czero` without sign-branch mispredictions.
+    #[inline(always)]
+    pub fn madd_signed(&self, q: &PrecomputedPoint, neg: bool) -> CompletedPoint {
+        let y_plus_x = self.y.add(&self.x);
+        let y_minus_x = self.y.sub(&self.x);
+        let (q_pos, q_neg) = if neg {
+            (&q.yminusx, &q.yplusx)
+        } else {
+            (&q.yplusx, &q.yminusx)
+        };
+        let a = y_plus_x.mul(q_pos);
+        let b = y_minus_x.mul(q_neg);
+        let c = q.xy2d.mul(&self.t);
+        let d = self.z.add(&self.z);
+        let dc_add = d.add(&c);
+        let dc_sub = d.sub(&c);
+        let (z, t) = if neg {
+            (dc_sub, dc_add)
+        } else {
+            (dc_add, dc_sub)
+        };
+        CompletedPoint {
+            x: a.sub(&b),
+            y: a.add(&b),
+            z,
+            t,
+        }
+    }
+
     pub fn double(&self) -> Self {
         // Dedicated point doubling for a = -1 (Ed25519) in Extended Coordinates (Hisil et al. 2008)
         let a = self.x.square();
@@ -550,9 +793,7 @@ impl Point {
     /// Fast scalar multiplication with the fixed basepoint B using precomputed 4-bit window table.
     /// Eliminates all point doublings and uses precomputed mixed additions (~60 additions average).
     pub fn mul_base(scalar: &[u8; 32]) -> Self {
-        if !RADIX16_PRECOMP_INIT.load(core::sync::atomic::Ordering::Acquire) {
-            init_radix16_precomp();
-        }
+        ensure_radix16_precomp();
         let mut last_j = 0;
         for j in (0..64).rev() {
             if ((scalar[j / 2] >> ((j % 2) * 4)) & 0x0F) != 0 {
@@ -646,9 +887,9 @@ impl Point {
             let ax = proj_table[i].x.mul(&z_invs[i]);
             let ay = proj_table[i].y.mul(&z_invs[i]);
             precomp_table[i] = PrecomputedPoint {
-                yplusx: ay.add(&ax),
-                yminusx: ay.sub(&ax),
-                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO),
+                yplusx: ay.add(&ax).reduce(),
+                yminusx: ay.sub(&ax).reduce(),
+                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO).reduce(),
             };
         }
 
@@ -702,63 +943,117 @@ impl Point {
             .flatten()
     }
 
-    /// Lock-free lookup or one-time construction of a 16-comb (`[[PrecomputedPoint; 8]; 16]`)
-    /// for `-A` in the 64-slot shared `COMB_CACHE`. Returns a zero-copy `'static` reference.
+    /// Lock-free lookup, construction, or unpinned round-robin eviction of a 16-comb
+    /// (`[[PrecomputedPoint; 8]; 16]`) for `-A` in the 4,096-slot `HeapCombArena` (when registered)
+    /// or the 256-slot `.bss` fallback `COMB_CACHE`.
     #[inline]
-    pub fn get_or_create_comb(bytes: &[u8; 32]) -> Option<&'static [[PrecomputedPoint; 8]; 16]> {
-        let set_idx = pubkey_cache_set(bytes);
-        let set = &COMB_CACHE[set_idx];
+    pub fn get_or_create_comb(bytes: &[u8; 32]) -> Option<CombGuard> {
+        let hash = comb_cache_hash(bytes);
+        let tag = comb_key_tag(bytes);
+        let arena_ptr = HEAP_COMB_ARENA.load(Ordering::Acquire);
 
-        for slot in set.iter() {
-            if slot.state.load(Ordering::Acquire) == COMB_STATE_READY {
-                // SAFETY: `state == COMB_STATE_READY` is terminal and observed with `Acquire`,
-                // so `slot.key` and `slot.comb` are immutable and initialized.
-                let k = unsafe { &*slot.key.get() };
-                if k == bytes {
-                    return Some(unsafe { &*slot.comb.get() });
+        let (set, clock, ways_mask): (&'static [CombCacheSlot], &'static core::sync::atomic::AtomicU8, usize) =
+            if !arena_ptr.is_null() {
+                // SAFETY: `arena_ptr` was initialized via `HeapCombArena::init_in_place` and registered
+                // with `'static` lifetime before publishing with `Ordering::Release`.
+                let arena = unsafe { &*arena_ptr };
+                let set_idx = hash & (HEAP_COMB_SETS - 1);
+                (&arena.sets[set_idx], &arena.clocks[set_idx], HEAP_COMB_WAYS - 1)
+            } else {
+                let set_idx = hash & (COMB_CACHE_SETS - 1);
+                (&COMB_CACHE[set_idx], &COMB_CACHE_CLOCK[set_idx], COMB_CACHE_WAYS - 1)
+            };
+
+        let try_pin_slot = |slot: &'static CombCacheSlot| -> Option<CombGuard> {
+            if slot.state.load(Ordering::Acquire) != COMB_STATE_READY
+                || slot.key_tag.load(Ordering::Relaxed) != tag
+            {
+                return None;
+            }
+            let guard = CombGuard::try_claim_hazard(slot);
+            if slot.state.load(Ordering::SeqCst) == COMB_STATE_READY {
+                // SAFETY: `guard` holds a `SeqCst`-published hazard pointer (or `pins >= 1`)
+                // verified against `state == COMB_STATE_READY` (`SeqCst`), so no writer can mutate
+                // `key` or `comb` until `guard` drops.
+                let matched = unsafe { (*slot.key.get()).assume_init_ref() } == bytes;
+                if matched {
+                    return Some(guard);
                 }
             }
-        }
+            drop(guard);
+            None
+        };
 
-        // Check if any slot in this 4-way set is still empty before decompressing/building.
-        let has_empty = set
-            .iter()
-            .any(|s| s.state.load(Ordering::Relaxed) == COMB_STATE_EMPTY);
-        if !has_empty {
-            return None;
+        for slot in set.iter() {
+            if let Some(guard) = try_pin_slot(slot) {
+                return Some(guard);
+            }
         }
 
         let pt = Self::from_bytes(bytes)?;
 
         for slot in set.iter() {
-            let st = slot.state.load(Ordering::Acquire);
-            if st == COMB_STATE_READY {
-                // SAFETY: `state == COMB_STATE_READY` observed with `Acquire`.
-                if unsafe { &*slot.key.get() } == bytes {
-                    return Some(unsafe { &*slot.comb.get() });
-                }
-                continue;
+            if let Some(guard) = try_pin_slot(slot) {
+                return Some(guard);
             }
-            if st == COMB_STATE_EMPTY
+            if slot.state.load(Ordering::Acquire) == COMB_STATE_EMPTY
                 && slot
                     .state
                     .compare_exchange(
                         COMB_STATE_EMPTY,
                         COMB_STATE_BUILDING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
                     )
                     .is_ok()
             {
                 let comb = Self::build_comb_16(&pt);
-                // SAFETY: This hart exclusively owns `slot` while `state == COMB_STATE_BUILDING`.
+                // SAFETY: This hart exclusively owns `slot` (`EMPTY -> BUILDING`, zero readers).
                 unsafe {
-                    *slot.key.get() = *bytes;
-                    *slot.comb.get() = comb;
+                    (*slot.key.get()).write(*bytes);
+                    (*slot.comb.get()).write(comb);
                 }
-                slot.state.store(COMB_STATE_READY, Ordering::Release);
-                // SAFETY: `slot` is now in terminal `COMB_STATE_READY` state.
-                return Some(unsafe { &*slot.comb.get() });
+                slot.key_tag.store(tag, Ordering::Relaxed);
+                let guard = CombGuard::try_claim_hazard(slot);
+                slot.state.store(COMB_STATE_READY, Ordering::SeqCst);
+                return Some(guard);
+            }
+        }
+
+        // All ways in the set are occupied: evict an unpinned slot round-robin.
+        let ways_len = ways_mask + 1;
+        let start_way = (clock.fetch_add(1, Ordering::Relaxed) as usize) & ways_mask;
+        for off in 0..ways_len {
+            let slot = &set[(start_way + off) & ways_mask];
+            if slot.pins.load(Ordering::Relaxed) != 0 {
+                continue;
+            }
+            if slot
+                .state
+                .compare_exchange(
+                    COMB_STATE_READY,
+                    COMB_STATE_BUILDING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                if CombGuard::slot_has_any_reader(slot) {
+                    // A concurrent reader holds a hazard pin or atomic pin; restore `READY` untouched.
+                    slot.state.store(COMB_STATE_READY, Ordering::SeqCst);
+                    continue;
+                }
+                let comb = Self::build_comb_16(&pt);
+                // SAFETY: `state == COMB_STATE_BUILDING` and zero active readers verified under `SeqCst`;
+                // no reader holds or can acquire a pin until `state` returns to `READY`.
+                unsafe {
+                    (*slot.key.get()).write(*bytes);
+                    (*slot.comb.get()).write(comb);
+                }
+                slot.key_tag.store(tag, Ordering::Relaxed);
+                let guard = CombGuard::try_claim_hazard(slot);
+                slot.state.store(COMB_STATE_READY, Ordering::SeqCst);
+                return Some(guard);
             }
         }
 
@@ -822,9 +1117,9 @@ impl Point {
                 let ax = proj[m][j].x.mul(&z_inv);
                 let ay = proj[m][j].y.mul(&z_inv);
                 out[m][j] = PrecomputedPoint {
-                    yplusx: ay.add(&ax),
-                    yminusx: ay.sub(&ax),
-                    xy2d: ax.mul(&ay).mul(&D_TIMES_TWO),
+                    yplusx: ay.add(&ax).reduce(),
+                    yminusx: ay.sub(&ax).reduce(),
+                    xy2d: ax.mul(&ay).mul(&D_TIMES_TWO).reduce(),
                 };
             }
         }
@@ -967,9 +1262,7 @@ impl Point {
         comb_a: &[[PrecomputedPoint; 8]; 16],
         k: &[u8; 32],
     ) -> ProjectivePoint {
-        if !RADIX16_PRECOMP_INIT.load(Ordering::Acquire) {
-            init_radix16_precomp();
-        }
+        ensure_radix16_precomp();
 
         let mut da = [0i8; 64];
         let mut db = [0i8; 64];
@@ -1027,14 +1320,11 @@ impl Point {
                     has_point = true;
                     d -= 8;
                 }
-                if d > 0 {
+                if d != 0 {
                     let u = if step_has_t { t.to_p3() } else { Point::identity() };
-                    t = u.madd(&comb_a[m][(d as usize) - 1]);
-                    step_has_t = true;
-                    has_point = true;
-                } else if d < 0 {
-                    let u = if step_has_t { t.to_p3() } else { Point::identity() };
-                    t = u.msub(&comb_a[m][((-d) as usize) - 1]);
+                    let neg = d < 0;
+                    let abs_idx = (d.unsigned_abs() as usize) - 1;
+                    t = u.madd_signed(&comb_a[m][abs_idx], neg);
                     step_has_t = true;
                     has_point = true;
                 }
@@ -1042,24 +1332,19 @@ impl Point {
                 let mut sb = db[idx];
                 if idx == 63 && sb > 8 {
                     let u = if step_has_t { t.to_p3() } else { Point::identity() };
-                    // SAFETY: `RADIX16_PRECOMP` is initialized before this loop.
-                    t = u.madd(unsafe { &RADIX16_PRECOMP[60][7] });
+                    // SAFETY: `COMB_B_PRECOMP` is initialized by `ensure_radix16_precomp` above.
+                    t = u.madd(unsafe { &COMB_B_PRECOMP.0[15][7] });
                     step_has_t = true;
                     has_point = true;
                     sb -= 8;
                 }
-                if sb > 0 {
+                if sb != 0 {
                     let u = if step_has_t { t.to_p3() } else { Point::identity() };
-                    // SAFETY: `RADIX16_PRECOMP` is initialized before this loop,
-                    // `4 * m <= 60 < 64`, and `(sb as usize) - 1 < 8 < 15`.
-                    t = u.madd(unsafe { &RADIX16_PRECOMP[4 * m][(sb as usize) - 1] });
-                    step_has_t = true;
-                    has_point = true;
-                } else if sb < 0 {
-                    let u = if step_has_t { t.to_p3() } else { Point::identity() };
-                    // SAFETY: `RADIX16_PRECOMP` is initialized before this loop,
-                    // `4 * m <= 60 < 64`, and `((-sb) as usize) - 1 < 8 < 15`.
-                    t = u.msub(unsafe { &RADIX16_PRECOMP[4 * m][((-sb) as usize) - 1] });
+                    let neg = sb < 0;
+                    let abs_idx = (sb.unsigned_abs() as usize) - 1;
+                    // SAFETY: `COMB_B_PRECOMP` is initialized by `ensure_radix16_precomp` above,
+                    // `m < 16`, and `abs_idx < 8`.
+                    t = u.madd_signed(unsafe { &COMB_B_PRECOMP.0[m][abs_idx] }, neg);
                     step_has_t = true;
                     has_point = true;
                 }
@@ -1096,9 +1381,9 @@ impl Point {
             let ax = table_a[i].x.mul(&z_invs[i]);
             let ay = table_a[i].y.mul(&z_invs[i]);
             precomp_table[i] = PrecomputedPoint {
-                yplusx: ay.add(&ax),
-                yminusx: ay.sub(&ax),
-                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO),
+                yplusx: ay.add(&ax).reduce(),
+                yminusx: ay.sub(&ax).reduce(),
+                xy2d: ax.mul(&ay).mul(&D_TIMES_TWO).reduce(),
             };
         }
         Self::double_scalar_mul_base_and_point_with_table(s, &precomp_table, k)
@@ -1598,9 +1883,7 @@ pub fn derive_stealth_public_key(
 ) -> Option<[u8; 32]> {
     let s_point = Point::from_bytes(spend_pub_key)?;
     let c_i = stealth_invoice_scalar(scan_key, index);
-    if !RADIX16_PRECOMP_INIT.load(core::sync::atomic::Ordering::Acquire) {
-        init_radix16_precomp();
-    }
+    ensure_radix16_precomp();
     let mut res = s_point;
     for j in 0..64 {
         let nibble = ((c_i[j / 2] >> ((j % 2) * 4)) & 0x0F) as usize;
@@ -1697,7 +1980,7 @@ pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bo
     let k_bytes = sc_reduce(&k_hash);
 
 
-    let sb_minus_ka = if let Some(c) = comb {
+    let sb_minus_ka = if let Some(ref c) = comb {
         Point::double_scalar_mul_comb(&s_le, c, &k_bytes)
     } else {
         Point::double_scalar_mul_base_and_point_with_table(&s_le, neg_table.as_ref().unwrap(), &k_bytes)
@@ -1717,14 +2000,14 @@ pub fn verify_batch_4(
     let all_match = messages[1].len() == len0 && messages[2].len() == len0 && messages[3].len() == len0;
 
     if all_match && len0 <= 128 {
-        let mut combs: [Option<&'static [[PrecomputedPoint; 8]; 16]>; 4] = [None; 4];
+        let mut combs: [Option<CombGuard>; 4] = [const { None }; 4];
         let mut fallback_tables: [Option<[PrecomputedPoint; 8]>; 4] = [None; 4];
 
         for i in 0..4 {
             let mut reused = false;
             for j in 0..i {
                 if public_keys[i] == public_keys[j] {
-                    combs[i] = combs[j];
+                    combs[i] = combs[j].clone();
                     fallback_tables[i] = fallback_tables[j];
                     reused = true;
                     break;
@@ -1738,6 +2021,9 @@ pub fn verify_batch_4(
             } else if let Some(t) = Point::get_or_create_neg_table(public_keys[i]) {
                 fallback_tables[i] = Some(t);
             } else {
+                for k in 0..4 {
+                    results[k] = verify(public_keys[k], messages[k], signatures[k]);
+                }
                 return results;
             }
         }
@@ -1771,7 +2057,7 @@ pub fn verify_batch_4(
                 s_le = [0u8; 32];
             }
 
-            sb_minus_ka[i] = if let Some(c) = combs[i] {
+            sb_minus_ka[i] = if let Some(ref c) = combs[i] {
                 Point::double_scalar_mul_comb(&s_le, c, &k_bytes)
             } else {
                 Point::double_scalar_mul_base_and_point_with_table(
@@ -2148,7 +2434,7 @@ mod tests {
 
         for s in &scalars {
             for k in &scalars {
-                let p_comb = Point::double_scalar_mul_comb(s, comb, k);
+                let p_comb = Point::double_scalar_mul_comb(s, &comb, k);
                 let p_ref = Point::double_scalar_mul_base_and_point_with_table(s, &neg_table, k);
                 assert_eq!(p_comb.to_bytes(), p_ref.to_bytes());
             }
@@ -2188,6 +2474,75 @@ mod tests {
                 "Standard Ed25519 verify failed for stealth scalar signature at index {}",
                 index
             );
+        }
+    }
+
+    #[test]
+    fn test_verify_batch_4_isolates_invalid_pubkey_lane() {
+        let priv0 = hex_to_32("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        let pub0 = derive_public_key(&priv0);
+        let msg = [0x55u8; 32];
+        let sig0 = sign(&priv0, &msg);
+
+        // Find a 32-byte value whose y-coordinate is not on Curve25519 (`Point::from_bytes == None`).
+        let mut bad_pub = [0u8; 32];
+        bad_pub[0] = 2;
+        while Point::from_bytes(&bad_pub).is_some() {
+            bad_pub[0] = bad_pub[0].wrapping_add(1);
+        }
+
+        let res = verify_batch_4(
+            [&pub0, &bad_pub, &pub0, &pub0],
+            [&msg[..], &msg[..], &msg[..], &msg[..]],
+            [&sig0, &sig0, &sig0, &sig0],
+        );
+        assert_eq!(res, [true, false, true, true]);
+    }
+
+    #[test]
+    fn test_comb_cache_evicts_and_verifies_across_set_collisions() {
+        let msg = [0xA5u8; 32];
+        let mut target_pubs = [[0u8; 32]; 16];
+        let mut target_sigs = [[0u8; 64]; 16];
+        let mut found = 0usize;
+        let mut seed = 1u64;
+        let target_set = 0usize;
+        while found < 16 {
+            let mut priv_k = [0u8; 32];
+            priv_k[0..8].copy_from_slice(&seed.to_le_bytes());
+            seed += 1;
+            let pub_k = derive_public_key(&priv_k);
+            if (comb_cache_hash(&pub_k) & (COMB_CACHE_SETS - 1)) == target_set {
+                target_pubs[found] = pub_k;
+                target_sigs[found] = sign(&priv_k, &msg);
+                found += 1;
+            }
+        }
+
+        // All 16 keys map to the same 4-way set (`COMB_CACHE_WAYS = 4`), exercising round-robin
+        // unpinned eviction and re-insertion across multiple passes.
+        for _ in 0..3 {
+            for base in (0..16).step_by(4) {
+                let g0 = Point::get_or_create_comb(&target_pubs[base]);
+                assert!(g0.is_some());
+                drop(g0);
+                let res = verify_batch_4(
+                    [
+                        &target_pubs[base],
+                        &target_pubs[base + 1],
+                        &target_pubs[base + 2],
+                        &target_pubs[base + 3],
+                    ],
+                    [&msg[..], &msg[..], &msg[..], &msg[..]],
+                    [
+                        &target_sigs[base],
+                        &target_sigs[base + 1],
+                        &target_sigs[base + 2],
+                        &target_sigs[base + 3],
+                    ],
+                );
+                assert_eq!(res, [true, true, true, true]);
+            }
         }
     }
 }

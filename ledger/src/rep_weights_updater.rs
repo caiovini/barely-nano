@@ -42,6 +42,9 @@ impl RepWeightsUpdater {
         representative: PublicKey,
         amount: Amount,
     ) {
+        if amount.is_zero() {
+            return;
+        }
         let previous_weight = self.store.get(&(), &representative).unwrap_or_default();
         let new_weight = previous_weight.wrapping_add(amount);
         self.put_store(&(), representative, previous_weight, new_weight);
@@ -76,6 +79,18 @@ impl RepWeightsUpdater {
             }
         } else {
             self.store.put(representative, new_weight);
+        }
+    }
+
+    /// Updates the in-memory `RepWeightCache` for a batch of `(representative, new_weight)` pairs
+    /// under a single `RwLock::write()` acquisition after parallel shard B-Tree persistence.
+    pub fn put_cache_batch(&self, items: &[(PublicKey, Amount)]) {
+        if items.is_empty() {
+            return;
+        }
+        let mut guard = self.weight_cache.write();
+        for &(rep, new_weight) in items {
+            self.put_cache(&mut guard, rep, new_weight);
         }
     }
 

@@ -15,20 +15,85 @@ use rsnano_core::{
 use rsnano_ledger::{BlockError, Ledger};
 use rsnano_stats::{StatsCollection, StatsSource};
 
-use super::{BlockContext, BlockSource, LedgerEvent, UncheckedMap};
-use crate::block_processing::ProcessedResult;
+use super::{BlockContext, BlockSource, LedgerEvent, ProcessedBlock, ProcessedResult, UncheckedMap};
+
+type DeferredBatchGarbage = (
+    VecDeque<Arc<BlockContext>>,
+    Vec<Arc<BlockContext>>,
+    Vec<(Result<(), BlockError>, Option<rsnano_core::SavedBlock>)>,
+);
+
+const MAX_DEFERRED_BATCH_DROPS: usize = 8;
+
+static DEFERRED_BATCH_DROP: spin::Mutex<VecDeque<DeferredBatchGarbage>> =
+    spin::Mutex::new(VecDeque::new());
+static DEFERRED_BATCH_DROP_LEN: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn defer_batch_drop(
+    batch: VecDeque<Arc<BlockContext>>,
+    verification_tasks: Vec<Arc<BlockContext>>,
+    processed_buf: Vec<(Result<(), BlockError>, Option<rsnano_core::SavedBlock>)>,
+) {
+    if DEFERRED_BATCH_DROP_LEN.load(core::sync::atomic::Ordering::Relaxed)
+        >= MAX_DEFERRED_BATCH_DROPS
+    {
+        return;
+    }
+    if let Some(mut q) = DEFERRED_BATCH_DROP.try_lock() {
+        if q.len() < MAX_DEFERRED_BATCH_DROPS {
+            q.push_back((batch, verification_tasks, processed_buf));
+            DEFERRED_BATCH_DROP_LEN.fetch_add(1, core::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Pops and frees at most one completed batch's `Arc<BlockContext>` buffers off Hart 6.
+#[inline]
+pub fn try_drop_deferred_batch() -> bool {
+    if DEFERRED_BATCH_DROP_LEN.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    let item = {
+        let Some(mut q) = DEFERRED_BATCH_DROP.try_lock() else {
+            return false;
+        };
+        let popped = q.pop_front();
+        if popped.is_some() {
+            DEFERRED_BATCH_DROP_LEN.fetch_sub(1, core::sync::atomic::Ordering::Release);
+        }
+        popped
+    };
+    if let Some(garbage) = item {
+        drop(garbage);
+        true
+    } else {
+        false
+    }
+}
 
 /// Profiling counters (CLINT ticks) for process_blocks stages:
-/// [0]=signature wait, [1]=ledger process, [2]=post-processing/unchecked, [3]=batches, [4]=blocks, [5]=blocks needing verification
-pub static PROF: [AtomicU64; 8] = [
+/// [0]=pre-scan + signature wait (legacy aggregate, kept for dashboard compatibility),
+/// [1]=ledger process, [2]=post-processing/unchecked, [3]=batches, [4]=blocks,
+/// [5]=blocks needing verification, [6]=send, [7]=loop,
+/// [8]=batch pre-scan only (gap hints, prefetch, signature dispatch),
+/// [9]=lazy signature wait only (Hart 6 blocked on `sig_state`, incl. self-help),
+/// [10]=ticks Hart 6 spent verifying itself (`help_verify_sync`) inside [9],
+/// [11]=number of blocks for which Hart 6 had to wait on a signature,
+/// [12]=post: result assembly (`ProcessedResult` / `result_meta` build, epoch-open fixups),
+/// [13]=post tail: waiter/callback results + dropping the batch's `BlockContext`s
+///      (not covered by [2]; previously unaccounted Hart 6 time).
+pub static PROF: [AtomicU64; 14] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
     AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
-    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
 ];
 
-const FAST_HASH_SLOTS: usize = 1024;
+const FAST_HASH_SLOTS: usize = 4096;
 const FAST_HASH_MASK: usize = FAST_HASH_SLOTS - 1;
-const FAST_HASH_MAX_INDEXED: usize = 768;
+const FAST_HASH_MAX_INDEXED: usize = 3072;
 
 struct FastBlockHashMap<V> {
     slots: [u16; FAST_HASH_SLOTS],
@@ -144,14 +209,54 @@ impl BlockBatchProcessor {
 
         // Parallel signature verification across harts (skipping blocks guaranteed to fail as GapPrevious)
         let batch_len = batch.len();
-        let any_unverified = batch
-            .iter()
-            .any(|ctx| !ctx.block.is_signature_verified() && ctx.source != BlockSource::Local);
+        let mut any_unclaimed = false;
+        let mut any_in_progress = false;
+        for ctx in &batch {
+            if !ctx.block.is_signature_verified() && ctx.source != BlockSource::Local {
+                let st = ctx.sig_state.load(core::sync::atomic::Ordering::Acquire);
+                if st == crate::block_processing::SIG_STATE_UNCLAIMED {
+                    any_unclaimed = true;
+                    break;
+                } else if st != crate::block_processing::SIG_STATE_DONE {
+                    any_in_progress = true;
+                }
+            }
+        }
+        let any_unverified = any_unclaimed && cfg!(test);
         let mut playable_hashes: FastBlockHashMap<Option<rsnano_core::Amount>> =
             FastBlockHashMap::with_capacity(if any_unverified { batch_len } else { 0 });
         let mut verification_tasks = alloc::vec::Vec::new();
 
-        if any_unverified {
+        if any_unclaimed && !cfg!(test) {
+            let mut to_verify = alloc::vec::Vec::with_capacity(64);
+            for ctx in &batch {
+                let b = &ctx.block;
+                if b.is_signature_verified()
+                    || ctx.source == BlockSource::Local
+                    || ctx.sig_state.load(core::sync::atomic::Ordering::Acquire)
+                        != crate::block_processing::SIG_STATE_UNCLAIMED
+                {
+                    continue;
+                }
+                let verify_account = b
+                    .link_field()
+                    .and_then(|link| self.ledger.constants.epochs.epoch_signer(&link))
+                    .or_else(|| b.account_field())
+                    .or(ctx.account)
+                    .filter(|a| !a.is_zero());
+                if verify_account.is_some() {
+                    to_verify.push((ctx.clone(), verify_account));
+                } else {
+                    ctx.sig_state.store(
+                        crate::block_processing::SIG_STATE_DONE,
+                        core::sync::atomic::Ordering::Release,
+                    );
+                }
+            }
+            if !to_verify.is_empty() {
+                verification_tasks = self.signature_checker.push_batch_front(to_verify);
+            }
+        } else if any_unclaimed {
             let mut to_verify = alloc::vec::Vec::with_capacity(batch_len.min(32));
             for (idx, ctx) in batch.iter().enumerate() {
                 if idx + 4 < batch_len {
@@ -171,21 +276,10 @@ impl BlockBatchProcessor {
                         == crate::block_processing::SIG_STATE_DONE
                     || ctx.source == BlockSource::Local;
 
-                if !already_verified
-                    && !cfg!(test)
-                    && self.ledger.store.block.may_exist(&hash)
-                    && self.ledger.store.block.exists(&hash)
-                {
-                    playable_hashes.insert(hash, b.balance_field());
-                    continue;
-                }
-
                 if !prev.is_zero()
                     && !playable_hashes.contains_key(&prev)
                     && !self.ledger.store.block.may_exist(&prev)
                 {
-                    // Predecessor does not exist in the ledger or earlier in this batch;
-                    // BlockValidator::validate() will reject as GapPrevious before checking signature.
                     continue;
                 }
 
@@ -212,26 +306,6 @@ impl BlockBatchProcessor {
                                     true
                                 } else if let Some(Some(prev_bal)) = playable_hashes.get(&prev) {
                                     s.balance() >= *prev_bal
-                                } else if !cfg!(test) {
-                                    if let Some(acc_info) =
-                                        self.ledger.store.account.get(&s.account())
-                                    {
-                                        if acc_info.head == prev {
-                                            s.balance() >= acc_info.balance
-                                        } else if let Some(prev_block) =
-                                            self.ledger.store.block.get(&prev)
-                                        {
-                                            s.balance() >= prev_block.balance()
-                                        } else {
-                                            true
-                                        }
-                                    } else if let Some(prev_block) =
-                                        self.ledger.store.block.get(&prev)
-                                    {
-                                        s.balance() >= prev_block.balance()
-                                    } else {
-                                        true
-                                    }
                                 } else {
                                     false
                                 };
@@ -244,7 +318,7 @@ impl BlockBatchProcessor {
                     _ => {}
                 }
 
-                if !b.is_signature_verified()
+                if !already_verified
                     && ctx.source != BlockSource::Local
                     && (cfg!(test) || !gap_source)
                 {
@@ -274,146 +348,305 @@ impl BlockBatchProcessor {
         }
 
         let verification_count = verification_tasks.len();
-        if !verification_tasks.is_empty() {
+        if cfg!(test) && !verification_tasks.is_empty() {
             while verification_tasks.iter().any(|ctx| {
                 ctx.sig_state.load(core::sync::atomic::Ordering::Acquire)
                     != crate::block_processing::SIG_STATE_DONE
                     && !ctx.block.is_signature_verified()
             }) {
-                if self.signature_checker.help_verify_sync() == 0 {
-                    core::hint::spin_loop();
+                if self.signature_checker.help_verify_sync() > 0 {
+                    continue;
                 }
+                core::hint::spin_loop();
             }
         }
 
         PROF[5].fetch_add(verification_count as u64, Relaxed);
         let t1 = kernel_common::clint::mtime();
-        PROF[0].fetch_add(t1 - t0, Relaxed);
-        let ledger_input: Vec<(&Block, bool)> = batch
-            .iter()
-            .map(|ctx| {
-                let is_valid = ctx.block.is_signature_verified() || ctx.source == BlockSource::Local;
+        let sig_wait_ticks = AtomicU64::new(0);
+        let sig_help_ticks = AtomicU64::new(0);
+        let sig_wait_blocks = AtomicU64::new(0);
+        let need_lazy_wait = !cfg!(test) && (!verification_tasks.is_empty() || any_in_progress);
+
+        let mut result = self.ledger.process_batch_with_lazy_verifications(
+            batch.iter().map(|ctx| {
+                let is_valid =
+                    ctx.block.is_signature_verified() || ctx.source == BlockSource::Local;
                 (&ctx.block, is_valid)
-            })
-            .collect();
-
-        let mut result = self.ledger.process_batch_with_verifications(ledger_input);
+            }),
+            |idx, initial_verified, is_primary| {
+                if initial_verified || !need_lazy_wait {
+                    return (initial_verified, 0);
+                }
+                let ctx = &batch[idx];
+                if ctx.block.is_signature_verified() || ctx.source == BlockSource::Local {
+                    return (true, 0);
+                }
+                let mut waited = 0u64;
+                if ctx.sig_state.load(core::sync::atomic::Ordering::Acquire)
+                    != crate::block_processing::SIG_STATE_DONE
+                {
+                    let ts0 = kernel_common::clint::mtime();
+                    while ctx.sig_state.load(core::sync::atomic::Ordering::Acquire)
+                        != crate::block_processing::SIG_STATE_DONE
+                        && !ctx.block.is_signature_verified()
+                    {
+                        if self.signature_checker.sync_len() > 0 {
+                            let th0 = kernel_common::clint::mtime();
+                            let helped = self.signature_checker.help_verify_sync();
+                            if helped > 0 {
+                                if is_primary {
+                                    sig_help_ticks
+                                        .fetch_add(kernel_common::clint::mtime() - th0, Relaxed);
+                                }
+                                continue;
+                            }
+                        }
+                        core::hint::spin_loop();
+                    }
+                    waited = kernel_common::clint::mtime() - ts0;
+                    if is_primary {
+                        sig_wait_ticks.fetch_add(waited, Relaxed);
+                    }
+                    sig_wait_blocks.fetch_add(1, Relaxed);
+                }
+                (ctx.block.is_signature_verified(), waited)
+            },
+        );
         let t2 = kernel_common::clint::mtime();
-        PROF[1].fetch_add(t2 - t1, Relaxed);
+        let sw_ticks = sig_wait_ticks.load(Relaxed);
+        PROF[0].fetch_add((t1 - t0) + sw_ticks, Relaxed);
+        PROF[1].fetch_add((t2 - t1).saturating_sub(sw_ticks), Relaxed);
+        PROF[8].fetch_add(t1 - t0, Relaxed);
+        PROF[9].fetch_add(sw_ticks, Relaxed);
+        PROF[10].fetch_add(sig_help_ticks.load(Relaxed), Relaxed);
+        PROF[11].fetch_add(sig_wait_blocks.load(Relaxed), Relaxed);
 
-        let processed_result: Vec<_> = result
-            .processed
-            .iter()
-            .zip(&batch)
-            .enumerate()
-            .filter(|(_, ((status, _), ctx))| {
-                cfg!(test)
-                    || !matches!(status, Err(BlockError::GapPrevious))
-                    || ctx.source == BlockSource::Live
-            })
-            .map(|(idx, ((status, block), ctx))| {
-                if !cfg!(test) && matches!(status, Err(BlockError::GapEpochOpenPending)) {
-                    let acc = ctx
+        assert_eq!(result.processed.len(), batch.len());
+
+        // Single-pass fast path when every block in the batch committed cleanly with no blocking
+        // waiter or bootstrap callback: skips allocating/scanning `result_meta`, unwraps `Block`
+        // out of `Arc<BlockContext>` without cloning when unique, and coalesces stats atomics.
+        let all_ok_fast = !cfg!(test)
+            && !batch.is_empty()
+            && result
+                .processed
+                .iter()
+                .all(|(st, sb)| st.is_ok() && sb.is_some())
+            && batch
+                .iter()
+                .all(|ctx| ctx.waiter.is_none() && ctx.callback.is_none());
+
+        if all_ok_fast {
+            let batch_n = batch.len();
+            let unchecked_empty = self.unchecked.is_empty();
+            let mut processed_result = alloc::vec::Vec::with_capacity(batch_n);
+            let mut batch_triggers = if unchecked_empty {
+                alloc::vec::Vec::new()
+            } else {
+                alloc::vec::Vec::with_capacity(batch_n * 2)
+            };
+            let mut skipped_triggers = 0u64;
+            let mut source_counts = [0u64; BlockSource::COUNT];
+
+            for ((status, saved_block), block_ctx) in
+                result.processed.drain(..).zip(batch.iter())
+            {
+                let sb = saved_block.unwrap();
+                let is_epoch_open_trigger = sb.block_type() == BlockType::LegacySend
+                    || (sb.block_type() == BlockType::State
+                        && sb.is_send()
+                        && sb.epoch() < Epoch::MAX);
+                let hash = sb.hash();
+                let epoch_dest = if is_epoch_open_trigger && !unchecked_empty {
+                    Some(sb.destination_or_link())
+                } else {
+                    None
+                };
+
+                let account = block_ctx.account;
+                let source = block_ctx.source;
+                let channel_id = block_ctx.channel_id;
+
+                source_counts[source as usize] += 1;
+                if unchecked_empty {
+                    skipped_triggers += 1 + u64::from(is_epoch_open_trigger);
+                } else {
+                    batch_triggers.push(hash.into());
+                    if let Some(dest) = epoch_dest {
+                        batch_triggers.push(dest.into());
+                    }
+                }
+
+                processed_result.push(ProcessedResult {
+                    block_data: ProcessedBlock::Saved(sb),
+                    account,
+                    source,
+                    status,
+                    channel_id,
+                });
+            }
+
+            let t_send = kernel_common::clint::mtime();
+            PROF[12].fetch_add(t_send - t2, Relaxed);
+            let _ = self
+                .event_publisher
+                .try_send(LedgerEvent::BlocksProcessed(processed_result));
+            PROF[6].fetch_add(kernel_common::clint::mtime() - t_send, Relaxed);
+
+            let t_loop = kernel_common::clint::mtime();
+            if timer.elapsed(self.clock.now()) > Duration::from_millis(100) {
+                debug!(
+                    "Processed {} blocks in {} ms",
+                    batch_n,
+                    timer.elapsed(self.clock.now()).as_millis(),
+                );
+            }
+            self.stats.progress.fetch_add(batch_n as u64, Relaxed);
+            for (s_idx, &cnt) in source_counts.iter().enumerate() {
+                if cnt > 0 {
+                    self.stats.sources[s_idx].fetch_add(cnt, Relaxed);
+                }
+            }
+            if skipped_triggers > 0 {
+                self.unchecked.record_triggers(skipped_triggers);
+            }
+            if !batch_triggers.is_empty() {
+                self.unchecked.trigger_batch(&batch_triggers);
+            }
+            PROF[2].fetch_add(kernel_common::clint::mtime() - t2, Relaxed);
+            PROF[7].fetch_add(kernel_common::clint::mtime() - t_loop, Relaxed);
+            let t_tail = kernel_common::clint::mtime();
+            defer_batch_drop(batch, verification_tasks, result.processed);
+            PROF[13].fetch_add(kernel_common::clint::mtime() - t_tail, Relaxed);
+            return;
+        }
+
+        let mut has_gap_previous = false;
+        let mut has_unchecked_err = false;
+        let mut has_gap_epoch_open = false;
+        let mut processed_result = alloc::vec::Vec::with_capacity(batch.len());
+        let mut result_meta = alloc::vec::Vec::with_capacity(batch.len());
+
+        for ((status, mut saved_block), block_ctx) in
+            result.processed.drain(..).zip(batch.drain(..))
+        {
+            if saved_block.is_some() && (cfg!(test) || block_ctx.waiter.is_some()) {
+                *block_ctx.saved_block.lock() = saved_block.clone().map(alloc::boxed::Box::new);
+            }
+            match status {
+                Err(BlockError::GapPrevious) => {
+                    if !cfg!(test) {
+                        has_gap_previous = true;
+                    }
+                    has_unchecked_err = true;
+                }
+                Err(BlockError::GapSource) => {
+                    has_unchecked_err = true;
+                }
+                Err(BlockError::GapEpochOpenPending) => {
+                    has_unchecked_err = true;
+                    has_gap_epoch_open = true;
+                }
+                _ => {}
+            }
+
+            let is_epoch_open_trigger = saved_block.as_ref().is_some_and(|block| {
+                block.block_type() == BlockType::LegacySend
+                    || (block.block_type() == BlockType::State
+                        && block.is_send()
+                        && block.epoch() < Epoch::MAX)
+            });
+            let had_saved_block = saved_block.is_some();
+
+            if cfg!(test)
+                || !matches!(status, Err(BlockError::GapPrevious))
+                || block_ctx.source == BlockSource::Live
+            {
+                let block_data = match saved_block.take() {
+                    Some(sb) => ProcessedBlock::Saved(sb),
+                    None => ProcessedBlock::Unsaved(block_ctx.block.clone()),
+                };
+                processed_result.push(ProcessedResult {
+                    block_data,
+                    account: block_ctx.account,
+                    source: block_ctx.source,
+                    status,
+                    channel_id: block_ctx.channel_id,
+                });
+            }
+
+            result_meta.push((status, had_saved_block, is_epoch_open_trigger, block_ctx));
+        }
+
+        if !cfg!(test) && has_gap_epoch_open {
+            for item in &mut processed_result {
+                if matches!(item.status, Err(BlockError::GapEpochOpenPending)) {
+                    let acc = item
                         .account
-                        .or_else(|| ctx.block.account_field())
+                        .or_else(|| item.block().account_field())
                         .unwrap_or_default();
                     if !acc.is_zero() {
-                        if let Some(next_recv) = batch.iter().skip(idx + 1).find(|next_ctx| {
-                            let same_acc = next_ctx.account == Some(acc)
-                                || next_ctx.block.account_field() == Some(acc);
-                            let link = next_ctx.block.source_or_link();
-                            same_acc
-                                && !link.is_zero()
-                                && !self.ledger.constants.epochs.is_epoch_link(&link.into())
-                        }) {
-                            return ProcessedResult {
-                                block: next_recv.block.clone(),
+                        if let Some((_, _, _, next_ctx)) =
+                            result_meta.iter().find(|(_, _, _, next_ctx)| {
+                                let same_acc = next_ctx.account == Some(acc)
+                                    || next_ctx.block.account_field() == Some(acc);
+                                let link = next_ctx.block.source_or_link();
+                                same_acc
+                                    && !link.is_zero()
+                                    && !self.ledger.constants.epochs.is_epoch_link(&link.into())
+                            })
+                        {
+                            *item = ProcessedResult {
+                                block_data: ProcessedBlock::Unsaved(next_ctx.block.clone()),
                                 account: Some(acc),
-                                source: ctx.source,
+                                source: item.source,
                                 status: Err(BlockError::GapSource),
-                                saved_block: None,
-                                channel_id: ctx.channel_id,
+                                channel_id: item.channel_id,
                             };
                         }
                     }
                 }
-                ProcessedResult {
-                    block: ctx.block.clone(),
-                    account: ctx.account,
-                    source: ctx.source,
-                    status: *status,
-                    saved_block: block.clone(),
-                    channel_id: ctx.channel_id,
-                }
-            })
-            .collect();
+            }
+        }
 
         let t_send = kernel_common::clint::mtime();
+        PROF[12].fetch_add(t_send - t2, Relaxed);
         if !processed_result.is_empty() {
             // Use try_send to avoid deadlocking Hart 2 if the event consumer is busy.
             // Diagnostic events should never stall the block processor.
-            let _ = self.event_publisher.try_send(LedgerEvent::BlocksProcessed(processed_result));
+            let _ = self
+                .event_publisher
+                .try_send(LedgerEvent::BlocksProcessed(processed_result));
         }
 
         PROF[6].fetch_add(kernel_common::clint::mtime() - t_send, Relaxed);
         let t_loop = kernel_common::clint::mtime();
         let _ = t_loop;
-        if result.processed.len() > 0
+        if !result_meta.is_empty()
             && timer.elapsed(self.clock.now()) > Duration::from_millis(100)
         {
             debug!(
                 "Processed {} blocks in {} ms",
-                result.processed.len(),
+                result_meta.len(),
                 timer.elapsed(self.clock.now()).as_millis(),
             );
         }
 
-        assert_eq!(result.processed.len(), batch.len());
-        let mut has_gap_previous = false;
-        let mut has_unchecked_err = false;
-        let result: Vec<(
-            Result<(), BlockError>,
-            Option<rsnano_core::SavedBlock>,
-            Arc<BlockContext>,
-        )> = result
-            .processed
-            .drain(..)
-            .zip(batch.drain(..))
-            .map(|((status, saved_block), block_ctx)| {
-                if saved_block.is_some() && (cfg!(test) || block_ctx.waiter.is_some()) {
-                    *block_ctx.saved_block.lock() = saved_block.clone();
-                }
-                match status {
-                    Err(BlockError::GapPrevious) => {
-                        if !cfg!(test) {
-                            has_gap_previous = true;
-                        }
-                        has_unchecked_err = true;
-                    }
-                    Err(BlockError::GapSource) | Err(BlockError::GapEpochOpenPending) => {
-                        has_unchecked_err = true;
-                    }
-                    _ => {}
-                }
-
-                (status, saved_block, block_ctx)
-            })
-            .collect();
-
         let keep_in_unchecked = if has_gap_previous {
             if !any_unverified {
-                for (status, _, block_ctx) in &result {
+                for (status, _, _, block_ctx) in &result_meta {
                     if status.is_ok() || matches!(status, Err(BlockError::Old)) {
                         playable_hashes
                             .insert(block_ctx.block.hash(), block_ctx.block.balance_field());
                     }
                 }
             }
-            let mut keep_vec = alloc::vec::Vec::with_capacity(result.len());
+            let mut keep_vec = alloc::vec::Vec::with_capacity(result_meta.len());
             let mut in_batch_failed: FastBlockHashMap<(usize, Option<rsnano_core::Amount>)> =
-                FastBlockHashMap::with_capacity(result.len());
+                FastBlockHashMap::with_capacity(result_meta.len());
 
-            for (status, _, block_ctx) in &result {
+            for (status, _, _, block_ctx) in &result_meta {
                 let b = &block_ctx.block;
                 let hash = b.hash();
                 let prev = b.previous();
@@ -473,11 +706,13 @@ impl BlockBatchProcessor {
         let mut batch_triggers = if unchecked_empty {
             alloc::vec::Vec::new()
         } else {
-            alloc::vec::Vec::with_capacity(result.len() * 2)
+            alloc::vec::Vec::with_capacity(result_meta.len() * 2)
         };
         let mut skipped_triggers = 0u64;
 
-        for (idx, (status, saved_block, block_ctx)) in result.iter().enumerate() {
+        for (idx, (status, had_saved_block, is_epoch_open_trigger, block_ctx)) in
+            result_meta.iter().enumerate()
+        {
             if let Some(ref keep_vec) = keep_in_unchecked {
                 if !keep_vec[idx] {
                     continue;
@@ -498,32 +733,21 @@ impl BlockBatchProcessor {
             match status {
                 Ok(()) => {
                     let hash = block_ctx.block.hash();
-                    if unchecked_empty && self.unchecked.is_empty() {
+                    if unchecked_empty {
                         skipped_triggers += 1;
                     } else {
                         batch_triggers.push(hash.into());
                     }
 
-                    /*
-                     * For send blocks check epoch open unchecked (gap pending).
-                     * For state blocks check only send subtype and only if block epoch is not last epoch.
-                     * If epoch is last, then pending entry shouldn't trigger same epoch open block for destination account.
-                     * */
-                    let block = if let Some(b) = saved_block.as_ref() {
-                        b
-                    } else {
+                    if !*had_saved_block {
                         warn!("Saved block was missing after Ok process result");
                         continue;
-                    };
-                    if block.block_type() == BlockType::LegacySend
-                        || block.block_type() == BlockType::State
-                            && block.is_send()
-                            && block.epoch() < Epoch::MAX
-                    {
-                        if unchecked_empty && self.unchecked.is_empty() {
+                    }
+                    if *is_epoch_open_trigger {
+                        if unchecked_empty {
                             skipped_triggers += 1;
                         } else {
-                            batch_triggers.push(block.destination_or_link().into());
+                            batch_triggers.push(block_ctx.block.destination_or_link().into());
                         }
                     }
                 }
@@ -539,7 +763,6 @@ impl BlockBatchProcessor {
                 Err(BlockError::Conflict) => {
                     debug!("Block conflict: {}", block_ctx.block.hash())
                 }
-                // These are unexpected and indicate erroneous/malicious behavior, log debug info to highlight the issue
                 Err(BlockError::BadSignature) => {
                     debug!("Block signature is invalid: {}", block_ctx.block.hash())
                 }
@@ -580,7 +803,21 @@ impl BlockBatchProcessor {
         // Insert unchecked blocks in reverse batch order so that if UncheckedMap ever overflows
         // and evicts via FIFO (pop_front), tail blocks (B_k..B_2) are evicted before the head block (B_1).
         if has_unchecked_err {
-            for (idx, (status, _, block_ctx)) in result.iter().enumerate().rev() {
+            if !cfg!(test) && !verification_tasks.is_empty() {
+                while verification_tasks.iter().any(|ctx| {
+                    ctx.sig_state.load(core::sync::atomic::Ordering::Acquire)
+                        != crate::block_processing::SIG_STATE_DONE
+                        && !ctx.block.is_signature_verified()
+                }) {
+                    if self.signature_checker.sync_len() > 16
+                        && self.signature_checker.help_verify_sync() > 0
+                    {
+                        continue;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            for (idx, (status, _, _, block_ctx)) in result_meta.iter().enumerate().rev() {
                 if let Some(ref keep_vec) = keep_in_unchecked {
                     if !keep_vec[idx] {
                         continue;
@@ -614,16 +851,17 @@ impl BlockBatchProcessor {
 
         PROF[2].fetch_add(kernel_common::clint::mtime() - t2, Relaxed);
         PROF[7].fetch_add(kernel_common::clint::mtime() - t_loop, Relaxed);
+        let t_tail = kernel_common::clint::mtime();
         // Set results for futures when not holding the lock
-        for idx in 0..result.len() {
-            let res = result[idx].0;
+        for idx in 0..result_meta.len() {
+            let res = result_meta[idx].0;
             let cb_res = if !cfg!(test)
-                && result[idx].2.callback.is_some()
-                && result[idx].2.source == BlockSource::Bootstrap
+                && result_meta[idx].3.callback.is_some()
+                && result_meta[idx].3.source == BlockSource::Bootstrap
             {
-                let acc = result[idx].2.account;
+                let acc = result_meta[idx].3.account;
                 let has_source_gap = acc.is_some()
-                    && result.iter().any(|(s, _, c)| {
+                    && result_meta.iter().any(|(s, _, _, c)| {
                         c.account == acc
                             && matches!(
                                 s,
@@ -631,12 +869,14 @@ impl BlockBatchProcessor {
                             )
                     });
                 let has_ok = acc.is_some()
-                    && result.iter().any(|(s, _, c)| c.account == acc && s.is_ok());
-                let all_old = acc.is_some()
-                    && result
+                    && result_meta
                         .iter()
-                        .filter(|(_, _, c)| c.account == acc)
-                        .all(|(s, _, _)| matches!(s, Err(BlockError::Old)));
+                        .any(|(s, _, _, c)| c.account == acc && s.is_ok());
+                let all_old = acc.is_some()
+                    && result_meta
+                        .iter()
+                        .filter(|(_, _, _, c)| c.account == acc)
+                        .all(|(s, _, _, _)| matches!(s, Err(BlockError::Old)));
                 if has_source_gap {
                     Err(BlockError::GapSource)
                 } else if res.is_ok() || (has_ok && matches!(res, Err(BlockError::Old))) {
@@ -649,11 +889,15 @@ impl BlockBatchProcessor {
             } else {
                 res
             };
-            if let Some(cb) = &result[idx].2.callback {
+            if let Some(cb) = &result_meta[idx].3.callback {
                 cb(cb_res);
             }
-            result[idx].2.set_result(res);
+            result_meta[idx].3.set_result(res);
         }
+        // Explicit drops so the `BlockContext` deallocation cost is measured in PROF[13].
+        drop(result_meta);
+        drop(verification_tasks);
+        PROF[13].fetch_add(kernel_common::clint::mtime() - t_tail, Relaxed);
     }
 
     fn roll_back_competitor_blocks(&self, batch: &VecDeque<Arc<BlockContext>>) {

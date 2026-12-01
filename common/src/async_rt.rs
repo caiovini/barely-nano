@@ -168,13 +168,13 @@ impl Executor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        // Hart 0 is dedicated to VoteProc (VoteProcessor, VoteCacheProcessor, VoteRebroadcaster),
-        // Hart 1 is dedicated to Network/RPC polling, Harts 2 & 3 are dedicated to lock-free
-        // Crypto (Ed25519) & MessageProcessor draining, and Harts 5 & 6 are dedicated to
-        // Sharded Ledger Commit (Ledger-B / Ledger-A), so schedule async tasks across worker harts [4, 7].
-        const WORKER_HARTS: [u8; 2] = [4, 7];
-        let idx = (self.next_spawn_hart.fetch_add(1, Ordering::Relaxed) as usize) % WORKER_HARTS.len();
-        let hart_id = WORKER_HARTS[idx];
+        // Hart 0 (Cluster 0, sharing 512 KB L2 with Hart 1 NIC/smoltcp and Harts 2/3 Crypto),
+        // Hart 4 (Cluster 1 Consensus), and Hart 7 (Cluster 1 Monitor/WAL) drive `Executor::run_once`.
+        // Spawning across [0, 4] keeps TCP socket reads warm in Cluster 0 L2 while allowing
+        // [0, 4, 7] to work-steal seamlessly even while Hart 7 performs synchronous NVMe WAL DMA.
+        const SPAWN_HARTS: [u8; 2] = [0, 4];
+        let idx = (self.next_spawn_hart.fetch_add(1, Ordering::Relaxed) as usize) % SPAWN_HARTS.len();
+        let hart_id = SPAWN_HARTS[idx];
         
         let task = Arc::new(Task {
             future: Mutex::new(Some(Box::pin(future))),
@@ -204,7 +204,7 @@ impl Executor {
         let future = match future_guard.as_mut() {
             Some(f) => f,
             None => {
-                task.state.store(STATE_SUSPENDED, Ordering::SeqCst);
+                task.state.store(STATE_IDLE, Ordering::SeqCst);
                 return true;
             }
         };
@@ -214,8 +214,7 @@ impl Executor {
         match poll {
             Poll::Ready(_) => {
                 *future_guard = None;
-                task.state.store(STATE_SUSPENDED, Ordering::SeqCst);
-                drop(future_guard);
+                task.state.store(STATE_IDLE, Ordering::SeqCst);
                 self.completed_count.fetch_add(1, Ordering::SeqCst);
             }
             Poll::Pending => {
@@ -252,8 +251,8 @@ impl Executor {
             return Some(task);
         }
 
-        // 3. Work Stealing: Try other worker queues
-        const WORKER_HARTS: [usize; 2] = [4, 7];
+        // 3. Work Stealing: Try other active executor worker queues ([0, 4, 7])
+        const WORKER_HARTS: [usize; 3] = [0, 4, 7];
         for &victim_id in &WORKER_HARTS {
             if victim_id == hart_id {
                 continue;

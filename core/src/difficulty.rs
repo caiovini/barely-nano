@@ -42,6 +42,31 @@ pub trait Difficulty: Send + Sync {
             self.get_difficulty(roots[3], work[3]),
         ]
     }
+    fn pow_search_batch(
+        &self,
+        root: &Root,
+        start_nonce: u64,
+        min_difficulty: u64,
+        iterations: u32,
+    ) -> Option<WorkNonce> {
+        let mut base = start_nonce;
+        for _ in 0..iterations {
+            let nonces = [
+                WorkNonce::from(base),
+                WorkNonce::from(base.wrapping_add(1)),
+                WorkNonce::from(base.wrapping_add(2)),
+                WorkNonce::from(base.wrapping_add(3)),
+            ];
+            let diffs = self.get_difficulties_batch_4(root, nonces);
+            for i in 0..4 {
+                if diffs[i] >= min_difficulty {
+                    return Some(nonces[i]);
+                }
+            }
+            base = base.wrapping_add(4);
+        }
+        None
+    }
     fn clone(&self) -> Box<dyn Difficulty>;
 }
 
@@ -64,6 +89,20 @@ impl DifficultyV1 {
         } else {
             u64::MAX
         }
+    }
+}
+
+impl DifficultyV1 {
+    /// Zero-repack 4-way RVV (`VLEN=256`) Proof-of-Work search over `4 * iterations` nonces.
+    #[inline]
+    pub fn pow_search_4(
+        root: &Root,
+        start_nonce: u64,
+        min_difficulty: u64,
+        iterations: u32,
+    ) -> Option<WorkNonce> {
+        tools::blake2b::pow_search_4(root.as_bytes(), start_nonce, min_difficulty, iterations)
+            .map(WorkNonce::from)
     }
 }
 
@@ -112,6 +151,16 @@ impl Difficulty for DifficultyV1 {
             &inputs[3][..],
         ];
         tools::blake2b::hash8_batch_4(inputs_refs)
+    }
+
+    fn pow_search_batch(
+        &self,
+        root: &Root,
+        start_nonce: u64,
+        min_difficulty: u64,
+        iterations: u32,
+    ) -> Option<WorkNonce> {
+        Self::pow_search_4(root, start_nonce, min_difficulty, iterations)
     }
 
     fn clone(&self) -> Box<dyn Difficulty> {

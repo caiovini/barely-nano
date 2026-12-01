@@ -32,7 +32,8 @@ pub(crate) struct BlockValidator<'a> {
 }
 
 impl<'a> BlockValidator<'a> {
-    pub(crate) fn validate(&self) -> Result<BlockInsertInstructions, BlockError> {
+    #[inline]
+    fn run_checks(&self) -> Result<(), BlockError> {
         self.epoch_block_pre_checks()?;
         self.ensure_block_does_not_exist_yet()?;
         self.ensure_valid_predecessor()?;
@@ -47,14 +48,115 @@ impl<'a> BlockValidator<'a> {
         self.ensure_sufficient_work()?;
         self.ensure_no_negative_amount_sent()?;
         self.ensure_valid_epoch_block()?;
-
-        Ok(self.create_instructions())
+        Ok(())
     }
 
-    fn create_instructions(&self) -> BlockInsertInstructions {
+    #[allow(dead_code)]
+    pub(crate) fn validate(&self) -> Result<BlockInsertInstructions, BlockError> {
+        self.run_checks()?;
+        Ok(self.build_instructions(self.old_account_info.clone().unwrap_or_default()))
+    }
+
+    #[inline]
+    pub(crate) fn validate_owned(self) -> Result<BlockInsertInstructions, BlockError> {
+        self.run_checks()?;
+        Ok(self.into_instructions())
+    }
+
+    #[inline]
+    fn into_instructions(mut self) -> BlockInsertInstructions {
+        let is_send = self.is_send();
+        let is_recv = self.is_receive();
+        let is_epoch = self.is_epoch_block();
+        let src_epoch = self.source_epoch();
+        let epoch = if is_epoch {
+            self.block_epoch_version()
+        } else {
+            let old_ep = self
+                .old_account_info
+                .as_ref()
+                .map(|i| i.epoch)
+                .unwrap_or(rsnano_core::Epoch::Epoch0);
+            core::cmp::max(old_ep, src_epoch)
+        };
+        let old_bal = self
+            .old_account_info
+            .as_ref()
+            .map(|i| i.balance)
+            .unwrap_or_default();
+        let new_bal = self.new_balance();
+        let height = self.new_block_count();
+        let rep = self.new_representative();
+        let open_blk = self.open_block();
+        let details = rsnano_core::BlockDetails::new(epoch, is_send, is_recv, is_epoch);
+
+        let delete_pending = if is_recv {
+            Some(rsnano_core::PendingKey::new(
+                self.account,
+                self.block.source_or_link(),
+            ))
+        } else {
+            None
+        };
+        let insert_pending = match self.block {
+            Block::State(_) => {
+                if is_send {
+                    let amount = if old_bal > new_bal {
+                        old_bal - new_bal
+                    } else {
+                        new_bal - old_bal
+                    };
+                    Some((
+                        rsnano_core::PendingKey::for_send_block(self.block),
+                        PendingInfo::new(self.account, amount, epoch),
+                    ))
+                } else {
+                    None
+                }
+            }
+            Block::LegacySend(send) => {
+                let amount_sent = self.amount_sent();
+                Some((
+                    rsnano_core::PendingKey::new(send.destination(), rsnano_core::BlockBase::hash(send)),
+                    PendingInfo::new(self.account, amount_sent, rsnano_core::Epoch::Epoch0),
+                ))
+            }
+            _ => None,
+        };
+        let set_sideband = rsnano_core::BlockSideband {
+            height,
+            timestamp: self.now,
+            account: self.account,
+            balance: new_bal,
+            details,
+            source_epoch: src_epoch,
+        };
+        let set_account_info = AccountInfo {
+            head: self.block.hash(),
+            representative: rep,
+            open_block: open_blk,
+            balance: new_bal,
+            modified: self.now.into(),
+            block_count: height,
+            epoch,
+        };
+        let old_account_info = self.old_account_info.take().unwrap_or_default();
+
         BlockInsertInstructions {
             account: self.account,
-            old_account_info: self.old_account_info.clone().unwrap_or_default(),
+            old_account_info,
+            set_account_info,
+            delete_pending,
+            insert_pending,
+            set_sideband,
+            is_epoch_block: is_epoch,
+        }
+    }
+
+    fn build_instructions(&self, old_account_info: AccountInfo) -> BlockInsertInstructions {
+        BlockInsertInstructions {
+            account: self.account,
+            old_account_info,
             set_account_info: self.new_account_info(),
             delete_pending: self.delete_received_pending_info(),
             insert_pending: self.new_pending_info(),

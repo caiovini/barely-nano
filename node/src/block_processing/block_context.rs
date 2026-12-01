@@ -18,7 +18,7 @@ pub const SIG_STATE_DONE: u8 = 2;
 pub struct BlockContext {
     pub block: Block,
     pub account: Option<Account>,
-    pub saved_block: Mutex<Option<SavedBlock>>,
+    pub saved_block: Mutex<Option<Box<SavedBlock>>>,
     pub source: BlockSource,
     pub callback: Option<BlockProcessorCallback>,
     pub waiter: Option<Arc<BlockProcessorWaiter>>,
@@ -91,6 +91,33 @@ impl BlockContext {
     pub fn set_result(&self, result: Result<(), BlockError>) {
         if let Some(waiter) = &self.waiter {
             waiter.set_result(result);
+        }
+    }
+
+    /// Consumes `self` into `(block, account, source, channel_id)` without cloning `Block`,
+    /// preserving `Drop`'s waiter-cancel invariant.
+    #[allow(dead_code)]
+    #[inline]
+    pub fn into_parts(self) -> (Block, Option<Account>, BlockSource, ChannelId) {
+        let this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is wrapped in `ManuallyDrop`, so `Drop::drop` will not run. Every
+        // owned field (`block`, `saved_block`, `callback`, `waiter`) is read via `ptr::read`
+        // exactly once, and any waiter is cancelled just as `Drop::drop` would do.
+        unsafe {
+            let block = core::ptr::read(&this.block);
+            let account = this.account;
+            let source = this.source;
+            let channel_id = this.channel_id;
+            let saved_block = core::ptr::read(&this.saved_block);
+            let callback = core::ptr::read(&this.callback);
+            let waiter = core::ptr::read(&this.waiter);
+            if let Some(w) = &waiter {
+                w.cancel();
+            }
+            drop(saved_block);
+            drop(callback);
+            drop(waiter);
+            (block, account, source, channel_id)
         }
     }
 }

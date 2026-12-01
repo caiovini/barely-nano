@@ -1,65 +1,97 @@
 use rsnano_core::{
     utils::{BufferReader, Deserialize, MutStreamAdapter, Serialize},
-    Account, ConfirmationHeightInfo,
+    Account, BlockHash, ConfirmationHeightInfo,
 };
 use alloc::boxed::Box;
 use core::sync::atomic::Ordering;
 use kernel_common::storage::{SHARDS, get_shard_index, SHARD_COUNT};
 use kernel_common::storage::btree::KEY_SIZE;
 
-const HOT_CONF_SLOTS: usize = 32; // 16 shards * 32 slots = 512 hot confirmation heights (~32 KB)
+const HOT_CONF_SLOTS: usize = 64; // 16 shards * 64 slots = 1,024 hot confirmation heights (in .bss)
 
 #[derive(Clone)]
 struct HotConfEntry {
     gen: u32,
+    present: u32,
     account: Account,
     info: ConfirmationHeightInfo,
 }
 
-static HOT_CONF_HEIGHT: [spin::Mutex<[Option<HotConfEntry>; HOT_CONF_SLOTS]>; SHARD_COUNT] =
-    [const { spin::Mutex::new([const { None }; HOT_CONF_SLOTS]) }; SHARD_COUNT];
+impl HotConfEntry {
+    const EMPTY: Self = Self {
+        gen: 0,
+        present: 0,
+        account: Account::zero(),
+        info: ConfirmationHeightInfo {
+            height: 0,
+            frontier: BlockHash::zero(),
+        },
+    };
+}
+
+static HOT_CONF_HEIGHT: [spin::Mutex<[HotConfEntry; HOT_CONF_SLOTS]>; SHARD_COUNT] =
+    [const { spin::Mutex::new([const { HotConfEntry::EMPTY }; HOT_CONF_SLOTS]) }; SHARD_COUNT];
 
 #[inline]
 fn hot_conf_slot(account: &Account) -> (usize, usize) {
     let b = account.as_bytes();
     let shard = (b[0] >> 4) as usize;
-    let slot = (u16::from_ne_bytes([b[1], b[2]]) as usize) & (HOT_CONF_SLOTS - 1);
+    let w = u32::from_ne_bytes([b[1], b[2], b[3], b[4]]);
+    let slot = (w.wrapping_mul(0x9E37_79B9) >> 26) as usize & (HOT_CONF_SLOTS - 1);
     (shard, slot)
 }
 
 #[inline]
 pub(crate) fn hot_conf_height_get(account: &Account) -> Option<ConfirmationHeightInfo> {
+    hot_conf_height_lookup(account).flatten()
+}
+
+#[inline]
+fn hot_conf_height_lookup(account: &Account) -> Option<Option<ConfirmationHeightInfo>> {
     let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
     let (shard, slot) = hot_conf_slot(account);
     let guard = HOT_CONF_HEIGHT[shard].lock();
-    if let Some(entry) = &guard[slot] {
-        if entry.gen == gen && entry.account == *account {
-            return Some(entry.info.clone());
-        }
+    let entry = &guard[slot];
+    if entry.gen == gen && entry.account == *account {
+        return Some(if entry.present != 0 {
+            Some(entry.info.clone())
+        } else {
+            None
+        });
     }
     None
 }
 
 #[inline]
 pub(crate) fn hot_conf_height_put(account: &Account, info: &ConfirmationHeightInfo) {
+    hot_conf_height_put_opt(account, Some(info.clone()));
+}
+
+#[inline]
+fn hot_conf_height_put_opt(account: &Account, info: Option<ConfirmationHeightInfo>) {
     let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
     let (shard, slot) = hot_conf_slot(account);
-    HOT_CONF_HEIGHT[shard].lock()[slot] = Some(HotConfEntry {
+    let (present, val) = match info {
+        Some(i) => (1u32, i),
+        None => (
+            0u32,
+            ConfirmationHeightInfo {
+                height: 0,
+                frontier: BlockHash::zero(),
+            },
+        ),
+    };
+    HOT_CONF_HEIGHT[shard].lock()[slot] = HotConfEntry {
         gen,
+        present,
         account: *account,
-        info: info.clone(),
-    });
+        info: val,
+    };
 }
 
 #[inline]
 pub(crate) fn hot_conf_height_del(account: &Account) {
-    let (shard, slot) = hot_conf_slot(account);
-    let mut guard = HOT_CONF_HEIGHT[shard].lock();
-    if let Some(entry) = &guard[slot] {
-        if entry.account == *account {
-            guard[slot] = None;
-        }
-    }
+    hot_conf_height_put_opt(account, None);
 }
 
 pub struct BtreeConfirmationHeightStore {}
@@ -80,7 +112,7 @@ impl BtreeConfirmationHeightStore {
 
     pub fn put(&self, account: &Account, info: &ConfirmationHeightInfo) {
         let key = self.make_key(account);
-        let mut buffer = [0u8; 512];
+        let mut buffer = [0u8; 64];
         let mut adapter = MutStreamAdapter::new(&mut buffer);
         info.serialize(&mut adapter);
         let len = adapter.bytes_written();
@@ -94,6 +126,60 @@ impl BtreeConfirmationHeightStore {
                 hot_conf_height_put(account, info);
             }
             crate::unconfirmed_account_on_conf_put(account, info.height);
+        }
+    }
+
+    /// Applies a key-sorted slice of `(Account, ConfirmationHeightInfo)`, acquiring each shard
+    /// B-Tree lock and `HOT_CONF_HEIGHT` shard lock at most once per shard.
+    pub fn put_batch(&self, items: &[(Account, ConfirmationHeightInfo)]) {
+        if items.is_empty() {
+            return;
+        }
+        let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
+        let mut buffer = [0u8; 64];
+        let mut i = 0;
+        let n = items.len();
+        while i < n {
+            let shard_idx = (items[i].0.as_bytes()[0] >> 4) as usize;
+            let mut j = i + 1;
+            while j < n && ((items[j].0.as_bytes()[0] >> 4) as usize) == shard_idx {
+                j += 1;
+            }
+            let shard_items = &items[i..j];
+            let mut has_db = false;
+            {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    has_db = true;
+                    for (account, info) in shard_items {
+                        key[1..33].copy_from_slice(account.as_bytes());
+                        let mut adapter = MutStreamAdapter::new(&mut buffer);
+                        info.serialize(&mut adapter);
+                        let len = adapter.bytes_written();
+                        db.insert(key, &buffer[0..len]);
+                    }
+                }
+            }
+            if has_db {
+                if !cfg!(test) {
+                    let mut hot_guard = HOT_CONF_HEIGHT[shard_idx].lock();
+                    for (account, info) in shard_items {
+                        let (_, slot) = hot_conf_slot(account);
+                        hot_guard[slot] = HotConfEntry {
+                            gen,
+                            present: 1,
+                            account: *account,
+                            info: info.clone(),
+                        };
+                    }
+                }
+                for (account, info) in shard_items {
+                    crate::unconfirmed_account_on_conf_put(account, info.height);
+                }
+            }
+            i = j;
         }
     }
 
@@ -111,26 +197,27 @@ impl BtreeConfirmationHeightStore {
 
     pub fn get(&self, account: &Account) -> Option<ConfirmationHeightInfo> {
         if !cfg!(test) {
-            if let Some(cached) = hot_conf_height_get(account) {
-                return Some(cached);
+            if let Some(cached) = hot_conf_height_lookup(account) {
+                return cached;
             }
         }
         let key = self.make_key(account);
         let shard_idx = get_shard_index(&key);
         let mut lock = SHARDS[shard_idx].lock();
+        let mut found = None;
         if let Some(db) = lock.as_mut() {
-            if let Some(Some(info)) = db.get_with(&key, |value| {
-                let mut stream = BufferReader::new(value);
-                ConfirmationHeightInfo::deserialize(&mut stream).ok()
-            }) {
-                drop(lock);
-                if !cfg!(test) {
-                    hot_conf_height_put(account, &info);
-                }
-                return Some(info);
-            }
+            found = db
+                .get_with(&key, |value| {
+                    let mut stream = BufferReader::new(value);
+                    ConfirmationHeightInfo::deserialize(&mut stream).ok()
+                })
+                .flatten();
         }
-        None
+        drop(lock);
+        if !cfg!(test) {
+            hot_conf_height_put_opt(account, found.clone());
+        }
+        found
     }
 
     pub fn exists(&self, account: &Account) -> bool {

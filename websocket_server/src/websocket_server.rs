@@ -204,7 +204,7 @@ impl NodeEventHandler for NodeEventProcessor {
                 if self.server.any_subscriber(Topic::NewUnconfirmedBlock) {
                     for result in results {
                         if result.status.is_ok() {
-                            if let Some(block) = result.saved_block.as_ref() {
+                            if let Some(block) = result.saved_block() {
                                 self.server.broadcast(&new_block_arrived_message(block));
                             }
                         }

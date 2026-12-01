@@ -82,27 +82,10 @@ where
 {
     /// Tries to create PoW in a batch of iterations
     fn try_create_batch(&mut self, item: &Root, min_difficulty: u64) -> Option<WorkNonce> {
-        let mut iteration = self.iteration_size;
-
-        while iteration > 0 {
-            let nonces = [
-                WorkNonce::from(self.rng.next_work()),
-                WorkNonce::from(self.rng.next_work()),
-                WorkNonce::from(self.rng.next_work()),
-                WorkNonce::from(self.rng.next_work()),
-            ];
-
-            let difficulties = self.difficulty.get_difficulties_batch_4(item, nonces);
-
-            for i in 0..4 {
-                if difficulties[i] >= min_difficulty {
-                    return Some(nonces[i]);
-                }
-            }
-
-            iteration -= 4;
-        }
-        None
+        let chunks = (self.iteration_size / 4).max(1) as u32;
+        let start_nonce = self.rng.next_work();
+        self.difficulty
+            .pow_search_batch(item, start_nonce, min_difficulty, chunks)
     }
 }
 

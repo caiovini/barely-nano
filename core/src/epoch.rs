@@ -1,6 +1,5 @@
 use crate::{Account, Block, Link, PrivateKey, PublicKey, DEV_GENESIS_KEY};
 use num_traits::FromPrimitive;
-use hashbrown::HashMap;
 
 /**
  * Tag for which epoch an entry belongs to
@@ -20,6 +19,7 @@ pub enum Epoch {
 impl Epoch {
     pub const EPOCH_BEGIN: Epoch = Epoch::Epoch0;
     pub const MAX: Epoch = Epoch::Epoch2;
+    pub const COUNT: usize = (Epoch::MAX as usize) + 1;
     pub fn epoch_number(&self) -> u8 {
         match self {
             Epoch::Epoch1 => 1,
@@ -29,15 +29,17 @@ impl Epoch {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct EpochInfo {
     pub signer: PublicKey,
     pub link: Link,
 }
 
-#[derive(Clone, Default, Debug, PartialEq)]
+/// Inline fixed-capacity table indexed directly by `Epoch as usize` (`0..=4`), avoiding heap
+/// allocation and `HashMap` bucket scans on every block's `is_epoch_link` / `epoch_signer` check.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub struct Epochs {
-    epochs: HashMap<Epoch, EpochInfo>,
+    slots: [Option<EpochInfo>; Epoch::COUNT],
 }
 
 impl Epochs {
@@ -46,7 +48,7 @@ impl Epochs {
     }
 
     pub fn add(&mut self, epoch: Epoch, signer: PublicKey, link: Link) {
-        self.epochs.insert(epoch, EpochInfo { signer, link });
+        self.slots[epoch as usize] = Some(EpochInfo { signer, link });
     }
 
     /// Returns true if link matches one of the released epoch links.
@@ -59,25 +61,48 @@ impl Epochs {
     ///     epoch blocks always have a link field that starts with the ascii bytes "epoch v1 block" or "epoch v2 block" (and possibly others in the future)
     ///     epoch blocks never change the representative
     ///     epoch blocks are not signed by the account key, they are signed either by genesis or by special epoch keys
+    #[inline]
     pub fn is_epoch_link(&self, link: &Link) -> bool {
-        self.epochs.values().any(|x| &x.link == link)
-    }
-
-    pub fn link(&self, epoch: Epoch) -> Option<&Link> {
-        self.epochs.get(&epoch).map(|x| &x.link)
-    }
-
-    pub fn signer(&self, epoch: Epoch) -> Option<&PublicKey> {
-        self.epochs.get(&epoch).map(|x| &x.signer)
-    }
-
-    pub fn epoch(&self, link: &Link) -> Option<Epoch> {
-        for (k, v) in &self.epochs {
-            if &v.link == link {
-                return Some(*k);
+        // Fast path: check Epoch1 and Epoch2 first (the only epochs normally populated), then 0..3.
+        if let Some(info) = &self.slots[Epoch::Epoch2 as usize] {
+            if &info.link == link {
+                return true;
             }
         }
+        if let Some(info) = &self.slots[Epoch::Epoch1 as usize] {
+            if &info.link == link {
+                return true;
+            }
+        }
+        for idx in 0..(Epoch::Epoch1 as usize) {
+            if let Some(info) = &self.slots[idx] {
+                if &info.link == link {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 
+    #[inline]
+    pub fn link(&self, epoch: Epoch) -> Option<&Link> {
+        self.slots[epoch as usize].as_ref().map(|x| &x.link)
+    }
+
+    #[inline]
+    pub fn signer(&self, epoch: Epoch) -> Option<&PublicKey> {
+        self.slots[epoch as usize].as_ref().map(|x| &x.signer)
+    }
+
+    #[inline]
+    pub fn epoch(&self, link: &Link) -> Option<Epoch> {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(info) = slot {
+                if &info.link == link {
+                    return FromPrimitive::from_usize(idx);
+                }
+            }
+        }
         None
     }
 

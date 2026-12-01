@@ -17,12 +17,14 @@ pub(crate) struct BlockInsertInstructions {
 }
 
 /// Inserts a new block into the ledger
+#[allow(dead_code)]
 pub(crate) struct BlockInserter<'a> {
     ledger: &'a Ledger,
     block: &'a Block,
     instructions: &'a BlockInsertInstructions,
 }
 
+#[allow(dead_code)]
 impl<'a> BlockInserter<'a> {
     pub(crate) fn new(
         ledger: &'a Ledger,

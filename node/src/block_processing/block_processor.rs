@@ -98,6 +98,11 @@ impl BlockProcessor {
         self.queue.stop();
     }
 
+    #[inline]
+    pub fn approx_queue_len(&self) -> usize {
+        self.queue.approx_queue_len()
+    }
+
     pub fn total_queue_len(&self) -> usize {
         self.queue.total_queue_len()
     }

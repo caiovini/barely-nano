@@ -425,6 +425,9 @@ impl FieldElement {
     /// Invert 8 field elements simultaneously using Montgomery's trick.
     /// Uses 1 inversion and 21 multiplications instead of 8 full inversions.
     pub fn batch_invert_8(elements: [&FieldElement; 8]) -> [FieldElement; 8] {
+        if elements.iter().any(|e| *e == &FieldElement::ZERO) {
+            return core::array::from_fn(|i| elements[i].invert());
+        }
         let mut c = [FieldElement::ZERO; 8];
         c[0] = *elements[0];
         for i in 1..8 {
