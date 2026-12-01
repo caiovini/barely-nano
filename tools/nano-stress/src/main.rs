@@ -283,39 +283,33 @@ async fn main() -> Result<()> {
 
         while overall_start.elapsed() < target_duration {
             let batch = generator.generate_batch(args.batch_size, args.strategy);
-            match session.send_blocks(&batch.blocks, args.rate).await {
-                Ok((sent, _dur)) => {
-                    total_sent += sent as u64;
-                    expected_count += sent as u64;
-                }
-                Err(e) => {
-                    println!("  [!] Send error ({}), reconnecting P2P session...", e);
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    if let Ok(new_sess) = PeerSession::connect(target_addr, network, genesis_hash).await {
-                        session = new_sess;
+            loop {
+                match session.send_blocks(&batch.blocks, args.rate).await {
+                    Ok((sent, _dur)) => {
+                        total_sent += sent as u64;
+                        expected_count += sent as u64;
+                        break;
                     }
-                    if let Ok(info) = rpc.get_account_info(&genesis_acc).await {
-                        if let (Ok(fh), Ok(bal)) = (
-                            BlockHash::decode_hex(&info.frontier),
-                            info.balance.parse::<u128>(),
-                        ) {
-                            generator.set_frontier(fh, Amount::raw(bal));
-                            if let Ok(bc) = info.block_count.parse::<u64>() {
-                                expected_count = bc;
-                            }
+                    Err(e) => {
+                        println!("  [!] Send error ({}), reconnecting P2P session and retrying batch...", e);
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        if let Ok(new_sess) = PeerSession::connect(target_addr, network, genesis_hash).await {
+                            session = new_sess;
+                        }
+                        if overall_start.elapsed() >= target_duration {
+                            break;
                         }
                     }
-                    continue;
                 }
             }
 
-            // Backpressure check: keep in-flight blocks <= batch_size so queues never overflow
+            // Backpressure check: keep in-flight blocks <= 2 * batch_size so queues never overflow
             let wait_bp = Instant::now();
             let mut synced = false;
-            while wait_bp.elapsed() < std::time::Duration::from_secs(5) {
+            while wait_bp.elapsed() < std::time::Duration::from_secs(60) {
                 if let Ok(c) = rpc.get_block_count().await {
                     let current_c: u64 = c.count.parse().unwrap_or(0);
-                    if current_c + (args.batch_size as u64) >= expected_count {
+                    if current_c + (args.batch_size as u64) * 2 >= expected_count {
                         synced = true;
                         if last_log.elapsed() >= std::time::Duration::from_secs(30) {
                             let dt = last_log.elapsed().as_secs_f64();
@@ -339,19 +333,12 @@ async fn main() -> Result<()> {
                         break;
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             if !synced {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                if let Ok(info) = rpc.get_account_info(&genesis_acc).await {
-                    if let (Ok(fh), Ok(bal)) = (
-                        BlockHash::decode_hex(&info.frontier),
-                        info.balance.parse::<u128>(),
-                    ) {
-                        generator.set_frontier(fh, Amount::raw(bal));
-                        if let Ok(bc) = info.block_count.parse::<u64>() {
-                            expected_count = bc;
-                        }
+                if let Ok(c) = rpc.get_block_count().await {
+                    if let Ok(current_c) = c.count.parse::<u64>() {
+                        expected_count = current_c;
                     }
                 }
             }
@@ -470,7 +457,7 @@ async fn main() -> Result<()> {
                 }
                 if current_c == last_c && current_c > 0 {
                     stable_iterations += 1;
-                    if stable_iterations >= 600
+                    if stable_iterations >= 6000
                         && wait_start.elapsed() > std::time::Duration::from_secs(30)
                     {
                         break;
@@ -480,7 +467,7 @@ async fn main() -> Result<()> {
                 }
             } else if current_c == last_c && current_c > 0 {
                 stable_iterations += 1;
-                if stable_iterations >= 60 {
+                if stable_iterations >= 600 {
                     break;
                 }
             } else {
@@ -488,7 +475,7 @@ async fn main() -> Result<()> {
             }
             last_c = current_c;
         }
-        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
     }
 
     let e2e_dur = overall_start.elapsed();

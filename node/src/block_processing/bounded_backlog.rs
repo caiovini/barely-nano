@@ -123,7 +123,7 @@ impl BoundedBacklog {
         let any = self.backlog_impl.ledger.any();
         for result in batch {
             if result.status.is_ok() {
-                if let Some(block) = &result.saved_block {
+                if let Some(block) = result.saved_block() {
                     self.insert(&any, block);
                 }
             }

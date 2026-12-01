@@ -34,7 +34,7 @@ impl BloomDelta {
     fn new() -> Self {
         let layout = alloc::alloc::Layout::from_size_align(
             MAX_DELTA_PAGES * core::mem::size_of::<kernel_common::storage::AlignedBlock>(),
-            64,
+            4096,
         )
         .expect("valid bloom delta layout");
         // SAFETY: `layout` has non-zero size (`MAX_DELTA_PAGES * 4096`) and 64-byte alignment;
@@ -75,7 +75,7 @@ impl BlockBloomFilter {
         let len = BLOOM_BUCKETS * 4;
         let layout = alloc::alloc::Layout::from_size_align(
             len * core::mem::size_of::<AtomicU64>(),
-            64,
+            4096,
         )
         .expect("valid bloom layout");
         // SAFETY: `layout` has non-zero size (`len * 8`) and 64-byte alignment; `AtomicU64` has the
@@ -385,36 +385,72 @@ fn get_block_bloom() -> &'static BlockBloomFilter {
     BLOCK_BLOOM.call_once(BlockBloomFilter::new)
 }
 
-const HOT_BLOCK_SLOTS: usize = 64; // 16 shards * 64 slots = 1,024 hot blocks
+const HOT_BLOCK_WAYS: usize = 8;
+const HOT_BLOCK_SETS: usize = 32; // 16 shards * 32 sets * 8 ways = 4,096 hot blocks (8-way in .bss)
 
-#[derive(Clone)]
-struct HotBlockEntry {
-    gen: u32,
-    hash: BlockHash,
-    block: SavedBlock,
-    successor: Option<BlockHash>,
+const _: () = assert!(!core::mem::needs_drop::<SavedBlock>());
+
+#[repr(C, align(64))]
+struct HotBlockSet {
+    gens: [u32; HOT_BLOCK_WAYS],
+    tags: [u32; HOT_BLOCK_WAYS],
+    has_successor: [u8; HOT_BLOCK_WAYS],
+    hashes: [BlockHash; HOT_BLOCK_WAYS],
+    blocks: [core::mem::MaybeUninit<SavedBlock>; HOT_BLOCK_WAYS],
+    successors: [BlockHash; HOT_BLOCK_WAYS],
 }
 
-static HOT_BLOCKS: [spin::Mutex<[Option<HotBlockEntry>; HOT_BLOCK_SLOTS]>; SHARD_COUNT] =
-    [const { spin::Mutex::new([const { None }; HOT_BLOCK_SLOTS]) }; SHARD_COUNT];
+impl HotBlockSet {
+    const EMPTY: Self = Self {
+        gens: [0; HOT_BLOCK_WAYS],
+        tags: [0; HOT_BLOCK_WAYS],
+        has_successor: [0; HOT_BLOCK_WAYS],
+        hashes: [BlockHash::zero(); HOT_BLOCK_WAYS],
+        blocks: [const { core::mem::MaybeUninit::zeroed() }; HOT_BLOCK_WAYS],
+        successors: [BlockHash::zero(); HOT_BLOCK_WAYS],
+    };
+}
+
+static HOT_BLOCKS: [spin::Mutex<[HotBlockSet; HOT_BLOCK_SETS]>; SHARD_COUNT] =
+    [const { spin::Mutex::new([const { HotBlockSet::EMPTY }; HOT_BLOCK_SETS]) }; SHARD_COUNT];
 
 #[inline]
-fn hot_block_slot(hash: &BlockHash) -> (usize, usize) {
+fn hot_block_set(hash: &BlockHash) -> (usize, usize, usize, u32) {
     let b = hash.as_bytes();
     let shard = (b[0] >> 4) as usize;
-    let slot = (u16::from_ne_bytes([b[1], b[2]]) as usize) & (HOT_BLOCK_SLOTS - 1);
-    (shard, slot)
+    let w = u32::from_ne_bytes([b[1], b[2], b[3], b[4]])
+        ^ u32::from_ne_bytes([b[5], b[6], b[7], b[8]]).rotate_left(13);
+    let h = w.wrapping_mul(0x9E37_79B9);
+    let set_idx = (h >> 27) as usize & (HOT_BLOCK_SETS - 1);
+    let victim_way = ((h >> 24) as usize) & (HOT_BLOCK_WAYS - 1);
+    (shard, set_idx, victim_way, h)
+}
+
+#[inline]
+fn hot_block_prefetch(hash: &BlockHash) {
+    let (shard, set_idx, _, _) = hot_block_set(hash);
+    // SAFETY: `set_idx < HOT_BLOCK_SETS`; `prefetch_read` issues a non-faulting Zicbop
+    // `prefetch.r` cache hint for the 64-byte `(gens, tags)` header of `HotBlockSet[set_idx]`.
+    let ptr = unsafe {
+        (&HOT_BLOCKS[shard] as *const _ as *const HotBlockSet).add(set_idx) as *const u8
+    };
+    kernel_common::storage::prefetch_read(ptr);
 }
 
 #[inline]
 fn hot_block_get(hash: &BlockHash) -> Option<SavedBlock> {
     let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
-    let (shard, slot) = hot_block_slot(hash);
+    let (shard, set_idx, _, tag) = hot_block_set(hash);
     let guard = HOT_BLOCKS[shard].lock();
-    if let Some(entry) = &guard[slot] {
-        if entry.gen == gen && entry.hash == *hash {
-            return Some(entry.block.clone());
+    let set = &guard[set_idx];
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
+            // SAFETY: `set.blocks[way]` was initialized with a valid `SavedBlock` before `set.gens[way]` was set to `gen > 0`.
+            return Some(unsafe { set.blocks[way].assume_init_ref().clone() });
         }
+        mask &= mask - 1;
     }
     None
 }
@@ -422,10 +458,16 @@ fn hot_block_get(hash: &BlockHash) -> Option<SavedBlock> {
 #[inline]
 fn hot_block_exists(hash: &BlockHash) -> bool {
     let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
-    let (shard, slot) = hot_block_slot(hash);
+    let (shard, set_idx, _, tag) = hot_block_set(hash);
     let guard = HOT_BLOCKS[shard].lock();
-    if let Some(entry) = &guard[slot] {
-        return entry.gen == gen && entry.hash == *hash;
+    let set = &guard[set_idx];
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
+            return true;
+        }
+        mask &= mask - 1;
     }
     false
 }
@@ -433,14 +475,17 @@ fn hot_block_exists(hash: &BlockHash) -> bool {
 #[inline]
 pub(crate) fn hot_block_get_successor(hash: &BlockHash) -> Option<Option<BlockHash>> {
     let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
-    let (shard, slot) = hot_block_slot(hash);
+    let (shard, set_idx, _, tag) = hot_block_set(hash);
     let guard = HOT_BLOCKS[shard].lock();
-    if let Some(entry) = &guard[slot] {
-        if entry.gen == gen && entry.hash == *hash {
-            if let Some(succ) = entry.successor {
-                return Some(if succ.is_zero() { None } else { Some(succ) });
-            }
+    let set = &guard[set_idx];
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.has_successor[way] != 0 && set.hashes[way] == *hash {
+            let succ = set.successors[way];
+            return Some(if succ.is_zero() { None } else { Some(succ) });
         }
+        mask &= mask - 1;
     }
     None
 }
@@ -448,13 +493,83 @@ pub(crate) fn hot_block_get_successor(hash: &BlockHash) -> Option<Option<BlockHa
 #[inline]
 pub(crate) fn hot_block_set_successor(hash: &BlockHash, successor: BlockHash) {
     let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
-    let (shard, slot) = hot_block_slot(hash);
+    let (shard, set_idx, _, tag) = hot_block_set(hash);
     let mut guard = HOT_BLOCKS[shard].lock();
-    if let Some(entry) = &mut guard[slot] {
-        if entry.gen == gen && entry.hash == *hash {
-            entry.successor = Some(successor);
+    let set = &mut guard[set_idx];
+    let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
+            set.has_successor[way] = 1;
+            set.successors[way] = successor;
+            return;
+        }
+        mask &= mask - 1;
+    }
+}
+
+#[inline]
+pub(crate) fn hot_block_set_successor_batch(shard_idx: usize, items: &[(BlockHash, BlockHash)]) {
+    let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+    let mut guard = HOT_BLOCKS[shard_idx].lock();
+    for (hash, successor) in items {
+        let (_, set_idx, _, tag) = hot_block_set(hash);
+        let set = &mut guard[set_idx];
+        let mut mask = kernel_common::storage::match_8way_gen_tag(&set.gens, &set.tags, gen, tag);
+        while mask != 0 {
+            let way = mask.trailing_zeros() as usize;
+            if set.hashes[way] == *hash {
+                set.has_successor[way] = 1;
+                set.successors[way] = *successor;
+                break;
+            }
+            mask &= mask - 1;
         }
     }
+}
+
+#[inline]
+fn hot_block_put_in_shard(
+    guard: &mut [HotBlockSet; HOT_BLOCK_SETS],
+    gen: u32,
+    hash: &BlockHash,
+    block: &SavedBlock,
+    successor: Option<BlockHash>,
+) {
+    let (_, set_idx, victim_way, tag) = hot_block_set(hash);
+    let set = &mut guard[set_idx];
+    let (mut hit_mask, free_mask) =
+        kernel_common::storage::match_8way_gen_tag_and_free(&set.gens, &set.tags, gen, tag);
+    let mut target_way = if free_mask != 0 {
+        free_mask.trailing_zeros() as usize
+    } else {
+        victim_way
+    };
+    while hit_mask != 0 {
+        let way = hit_mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
+            target_way = way;
+            break;
+        }
+        hit_mask &= hit_mask - 1;
+    }
+    let (has_succ, succ_val) = match successor {
+        Some(s) => (1u8, s),
+        None if set.gens[target_way] == gen
+            && set.tags[target_way] == tag
+            && set.has_successor[target_way] != 0
+            && set.hashes[target_way] == *hash =>
+        {
+            (1u8, set.successors[target_way])
+        }
+        None => (0u8, BlockHash::zero()),
+    };
+    set.gens[target_way] = gen;
+    set.tags[target_way] = tag;
+    set.has_successor[target_way] = has_succ;
+    set.hashes[target_way] = *hash;
+    set.blocks[target_way] = core::mem::MaybeUninit::new(block.clone());
+    set.successors[target_way] = succ_val;
 }
 
 #[inline]
@@ -464,37 +579,51 @@ fn hot_block_put(
     successor: Option<BlockHash>,
 ) {
     let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
-    let (shard, slot) = hot_block_slot(hash);
+    let (shard, _, _, _) = hot_block_set(hash);
     let mut guard = HOT_BLOCKS[shard].lock();
-    let final_succ = match successor {
-        Some(s) => Some(s),
-        None => guard[slot]
-            .as_ref()
-            .filter(|e| e.gen == gen && e.hash == *hash)
-            .and_then(|e| e.successor),
-    };
-    guard[slot] = Some(HotBlockEntry {
-        gen,
-        hash: *hash,
-        block: block.clone(),
-        successor: final_succ,
-    });
+    hot_block_put_in_shard(&mut guard, gen, hash, block, successor);
 }
 
 #[inline]
 fn hot_block_del(hash: &BlockHash) {
-    let (shard, slot) = hot_block_slot(hash);
+    let (shard, set_idx, _, tag) = hot_block_set(hash);
     let mut guard = HOT_BLOCKS[shard].lock();
-    if let Some(entry) = &guard[slot] {
-        if entry.hash == *hash {
-            guard[slot] = None;
+    let set = &mut guard[set_idx];
+    let mut mask = kernel_common::storage::match_8way_tag(&set.tags, tag);
+    while mask != 0 {
+        let way = mask.trailing_zeros() as usize;
+        if set.hashes[way] == *hash {
+            set.gens[way] = 0;
         }
+        mask &= mask - 1;
     }
 }
 
 pub struct BtreeBlockStore {
     #[allow(dead_code)]
     cache: Arc<LedgerCache>,
+}
+
+/// Compact 16-byte sort/partition handle for deferred batch block insertions so neither
+/// stripe partitioning nor per-stripe quicksort ever moves ~288-byte `SavedBlock` tuples.
+#[derive(Clone, Copy)]
+pub struct BlockSortEntry {
+    pub key_hi: u64,
+    pub idx: u32,
+}
+
+impl BlockSortEntry {
+    #[inline]
+    pub fn new(hash: &BlockHash, idx: u32) -> Self {
+        let b = hash.as_bytes();
+        let key_hi = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        Self { key_hi, idx }
+    }
+
+    #[inline]
+    pub fn shard(self) -> usize {
+        (self.key_hi >> 60) as usize
+    }
 }
 
 impl BtreeBlockStore {
@@ -570,6 +699,8 @@ impl BtreeBlockStore {
         }
         let bloom = get_block_bloom();
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
         let mut buffer = [0u8; 272];
         let mut i = 0;
         let n = items.len();
@@ -586,13 +717,14 @@ impl BtreeBlockStore {
                 let mut lock = SHARDS[shard_idx].lock();
                 if let Some(db) = lock.as_mut() {
                     has_db = true;
-                    for (k, (hash, block, successor)) in shard_items.iter().enumerate() {
-                        if k + 2 < shard_items.len() {
-                            let ahead_key = self.make_key(&shard_items[k + 2].0);
-                            db.prefetch_key_write(&ahead_key);
-                        }
-                        bloom.insert(hash.as_bytes());
-                        let key = self.make_key(hash);
+                    db.prefetch_keys_iter(shard_items.len(), |idx| {
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(shard_items[idx].0.as_bytes());
+                        k
+                    });
+                    for (hash, block, successor) in shard_items.iter() {
+                        key[1..33].copy_from_slice(hash.as_bytes());
                         let total_len = block.serialize_compact(successor, &mut buffer);
                         if db.insert_compact_block(
                             key,
@@ -604,6 +736,9 @@ impl BtreeBlockStore {
                     }
                 }
             }
+            for (hash, _, _) in shard_items {
+                bloom.insert(hash.as_bytes());
+            }
             if new_in_shard > 0 {
                 BLOCK_COUNT.fetch_add(new_in_shard, Ordering::Relaxed);
                 self.cache.block_count.fetch_add(new_in_shard, Ordering::Relaxed);
@@ -611,18 +746,203 @@ impl BtreeBlockStore {
             if has_db && !cfg!(test) {
                 let mut hot_guard = HOT_BLOCKS[shard_idx].lock();
                 for (hash, block, successor) in shard_items {
-                    let b = hash.as_bytes();
-                    let slot = (u16::from_ne_bytes([b[1], b[2]]) as usize) & (HOT_BLOCK_SLOTS - 1);
-                    hot_guard[slot] = Some(HotBlockEntry {
-                        gen,
-                        hash: *hash,
-                        block: block.clone(),
-                        successor: Some(*successor),
+                    hot_block_put_in_shard(&mut hot_guard, gen, hash, block, Some(*successor));
+                }
+            }
+            i = j;
+        }
+    }
+
+    /// Inserts blocks referenced by `sorted_indices` (already sorted by full `BlockHash`)
+    /// directly from `blocks_raw` without moving any `SavedBlock` tuples in memory.
+    #[inline]
+    pub fn put_batch_indexed(
+        &self,
+        blocks_raw: &[(BlockHash, SavedBlock, BlockHash)],
+        sorted_indices: &[BlockSortEntry],
+    ) {
+        self.put_batch_indexed_multi(&[blocks_raw], sorted_indices);
+    }
+
+    /// Multi-stripe variant of `put_batch_indexed` where `entry.idx` packs `(stripe << 24) | local_idx`,
+    /// flushing directly from per-stripe `deferred_blocks` without copying `SavedBlock`s.
+    pub fn put_batch_indexed_multi(
+        &self,
+        blocks_slices: &[&[(BlockHash, SavedBlock, BlockHash)]],
+        sorted_indices: &[BlockSortEntry],
+    ) {
+        if sorted_indices.is_empty() {
+            return;
+        }
+        #[inline(always)]
+        fn get_entry<'a>(
+            slices: &[&'a [(BlockHash, SavedBlock, BlockHash)]],
+            packed_idx: u32,
+        ) -> &'a (BlockHash, SavedBlock, BlockHash) {
+            &slices[(packed_idx >> 24) as usize][(packed_idx & 0x00FF_FFFF) as usize]
+        }
+
+        let bloom = get_block_bloom();
+        let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
+        let mut buffer = [0u8; 272];
+        let mut i = 0;
+        let n = sorted_indices.len();
+        while i < n {
+            let shard_idx = sorted_indices[i].shard();
+            let mut j = i + 1;
+            while j < n && sorted_indices[j].shard() == shard_idx {
+                j += 1;
+            }
+            let shard_indices = &sorted_indices[i..j];
+            let mut new_in_shard = 0u64;
+            let mut has_db = false;
+            {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    has_db = true;
+                    let sn = shard_indices.len();
+                    db.prefetch_keys_iter(sn, |idx| {
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(
+                            get_entry(&blocks_slices, shard_indices[idx].idx)
+                                .0
+                                .as_bytes(),
+                        );
+                        k
+                    });
+                    for (k, entry) in shard_indices.iter().enumerate() {
+                        if !cfg!(test) && k + 3 < sn {
+                            let p = get_entry(&blocks_slices, shard_indices[k + 3].idx) as *const _
+                                as *const u8;
+                            // SAFETY: `p`..`p + 256` lies within the valid 360-byte `(BlockHash, SavedBlock, BlockHash)` tuple.
+                            unsafe {
+                                kernel_common::storage::prefetch_read(p);
+                                kernel_common::storage::prefetch_read(p.add(64));
+                                kernel_common::storage::prefetch_read(p.add(128));
+                                kernel_common::storage::prefetch_read(p.add(192));
+                                kernel_common::storage::prefetch_read(p.add(256));
+                            }
+                        }
+                        let (hash, block, successor) = get_entry(&blocks_slices, entry.idx);
+                        key[1..33].copy_from_slice(hash.as_bytes());
+                        let total_len = block.serialize_compact(successor, &mut buffer);
+                        if db.insert_compact_block(
+                            key,
+                            &buffer[0..total_len],
+                            successor.is_zero(),
+                        ) {
+                            new_in_shard += 1;
+                        }
+                    }
+                }
+            }
+            {
+                let sn = shard_indices.len();
+                for (k, entry) in shard_indices.iter().enumerate() {
+                    if !cfg!(test) && k + 4 < sn {
+                        bloom.prefetch(get_entry(&blocks_slices, shard_indices[k + 4].idx).0.as_bytes());
+                    }
+                    bloom.insert(get_entry(&blocks_slices, entry.idx).0.as_bytes());
+                }
+            }
+            if new_in_shard > 0 {
+                BLOCK_COUNT.fetch_add(new_in_shard, Ordering::Relaxed);
+                self.cache.block_count.fetch_add(new_in_shard, Ordering::Relaxed);
+            }
+            if has_db && !cfg!(test) {
+                let mut hot_guard = HOT_BLOCKS[shard_idx].lock();
+                let sn = shard_indices.len();
+                for (k, entry) in shard_indices.iter().enumerate() {
+                    if k + 3 < sn {
+                        let ahead_hash = &get_entry(&blocks_slices, shard_indices[k + 3].idx).0;
+                        let (_, ahead_set, _, _) = hot_block_set(ahead_hash);
+                        // SAFETY: `ahead_set < HOT_BLOCK_SETS` within `hot_guard`.
+                        let set_ptr = unsafe {
+                            (hot_guard.as_ptr()).add(ahead_set) as *const u8
+                        };
+                        kernel_common::storage::prefetch_read(set_ptr);
+                    }
+                    let (hash, block, successor) = get_entry(&blocks_slices, entry.idx);
+                    hot_block_put_in_shard(&mut hot_guard, gen, hash, block, Some(*successor));
+                }
+            }
+            i = j;
+        }
+    }
+
+    #[inline]
+    pub fn prefetch_hot(&self, hash: &BlockHash) {
+        if !cfg!(test) && !hash.is_zero() {
+            hot_block_prefetch(hash);
+        }
+    }
+
+    /// Batch-prefetches non-resident B-Tree leaf pages for a sorted slice of `BlockHash`es using
+    /// `QD <= 63` multi-queue NVMe scatter reads.
+    pub fn prefetch_sorted_hashes(&self, sorted_hashes: &[BlockHash]) {
+        if sorted_hashes.len() <= 1 {
+            return;
+        }
+        let mut i = 0;
+        let n = sorted_hashes.len();
+        while i < n {
+            let shard_idx = (sorted_hashes[i].as_bytes()[0] >> 4) as usize;
+            let mut j = i + 1;
+            while j < n && ((sorted_hashes[j].as_bytes()[0] >> 4) as usize) == shard_idx {
+                j += 1;
+            }
+            let slice = &sorted_hashes[i..j];
+            if slice.len() > 1 {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    db.prefetch_keys_iter(slice.len(), |idx| {
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(slice[idx].as_bytes());
+                        k
                     });
                 }
             }
             i = j;
         }
+    }
+
+    /// Batch-prefetches non-resident B-Tree leaf pages for a sorted slice of `(BlockHash, flags)`
+    /// `PrefetchReads` queries using `QD <= 63` multi-queue NVMe scatter reads.
+    pub fn prefetch_sorted_query_hashes(&self, sorted_queries: &[(BlockHash, u8)]) {
+        if sorted_queries.len() <= 1 {
+            return;
+        }
+        let mut i = 0;
+        let n = sorted_queries.len();
+        while i < n {
+            let shard_idx = (sorted_queries[i].0.as_bytes()[0] >> 4) as usize;
+            let mut j = i + 1;
+            while j < n && ((sorted_queries[j].0.as_bytes()[0] >> 4) as usize) == shard_idx {
+                j += 1;
+            }
+            let slice = &sorted_queries[i..j];
+            if slice.len() > 1 {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    db.prefetch_keys_iter(slice.len(), |idx| {
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(slice[idx].0.as_bytes());
+                        k
+                    });
+                }
+            }
+            i = j;
+        }
+    }
+
+    #[inline]
+    pub fn is_hot(&self, hash: &BlockHash) -> bool {
+        !cfg!(test) && hot_block_exists(hash)
     }
 
     #[inline]

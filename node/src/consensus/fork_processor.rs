@@ -37,7 +37,7 @@ impl ForkProcessor {
     pub fn handle_forks(&self, batch: &[ProcessedResult]) {
         for result in batch {
             if result.status == Err(BlockError::Fork) {
-                self.handle_fork(&result.block);
+                self.handle_fork(result.block());
             }
         }
     }

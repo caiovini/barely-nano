@@ -32,9 +32,13 @@ static WAL_B_JOB_PTR: AtomicUsize = AtomicUsize::new(0);
 static WAL_B_JOB_DONE: AtomicBool = AtomicBool::new(false);
 static WAL_BG_ONLINE: AtomicBool = AtomicBool::new(false);
 static WAL_BG_PENDING: AtomicBool = AtomicBool::new(false);
+static WAL_MORE_DIRTY: AtomicBool = AtomicBool::new(false);
+static WAL_FAIR_ROT: AtomicUsize = AtomicUsize::new(0);
 
 enum WalBJob {
     Snapshot {
+        max_pages_b: usize,
+        rot_b: usize,
         entries_b: *mut Vec<DirtyPage>,
         data_b: *mut Vec<AlignedBlock>,
         scratch_b: *mut Vec<(usize, usize, u64)>,
@@ -63,43 +67,134 @@ pub fn is_wal_bg_pending() -> bool {
     WAL_BG_PENDING.load(Ordering::Acquire)
 }
 
+/// Returns `true` if the last non-blocking checkpoint reached `MAX_CHECKPOINT_PAGES` and left
+/// cleanable dirty pages in upper shards to drain once the block-processor burst subsides.
+#[inline]
+pub fn has_more_dirty() -> bool {
+    WAL_MORE_DIRTY.load(Ordering::Relaxed)
+}
+
+/// Computes max-min fair water-filling dirty-page quotas across `start_shard..end_shard` (up to 8
+/// shards) on the stack with zero heap allocations. Guarantees that heavy lower-numbered shards
+/// (`0`, `8`) can never starve upper shards (`1..7`, `9..15`), while still allowing light shards
+/// to donate unused capacity to heavy shards so the full `max_pages` WAL batch is utilized.
+#[inline]
+fn compute_fair_caps(
+    start_shard: usize,
+    end_shard: usize,
+    max_pages: usize,
+    rot: usize,
+) -> [usize; 8] {
+    let count = (end_shard - start_shard).min(8);
+    if count == 0 || max_pages == 0 {
+        return [0; 8];
+    }
+    let mut est = [0usize; 8];
+    let mut total_est = 0usize;
+    for k in 0..count {
+        let d = super::bpm::SHARD_DIRTY_EST[start_shard + k].load(Ordering::Relaxed);
+        est[k] = d;
+        total_est = total_est.saturating_add(d);
+    }
+    // Fallback for unit-test BufferPools that did not register `set_shard_index`.
+    if total_est == 0 {
+        for k in 0..count {
+            let guard = SHARDS[start_shard + k].lock();
+            if let Some(db) = guard.as_ref() {
+                est[k] = db.bpm.dirty_count();
+                total_est = total_est.saturating_add(est[k]);
+            }
+        }
+    }
+    if total_est <= max_pages {
+        return [max_pages; 8];
+    }
+
+    let mut caps = [0usize; 8];
+    let mut active = [false; 8];
+    let mut active_n = 0usize;
+    for k in 0..count {
+        if est[k] > 0 {
+            active[k] = true;
+            active_n += 1;
+        }
+    }
+    let mut rem = max_pages;
+    while active_n > 0 {
+        let share = rem / active_n;
+        let mut progressed = false;
+        for k in 0..count {
+            if active[k] && est[k] <= share {
+                caps[k] = est[k];
+                rem -= est[k];
+                active[k] = false;
+                active_n -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            let base = rem / active_n;
+            let mut extra = rem % active_n;
+            for step in 0..count {
+                let k = (rot + step) % count;
+                if active[k] {
+                    caps[k] = base + usize::from(extra > 0);
+                    if extra > 0 {
+                        extra -= 1;
+                    }
+                }
+            }
+            break;
+        }
+    }
+    caps
+}
+
 #[inline]
 fn snapshot_shard_range(
     start_shard: usize,
     end_shard: usize,
     max_pages: usize,
+    rot: usize,
     entries: &mut Vec<DirtyPage>,
     data: &mut Vec<AlignedBlock>,
     scratch: &mut Vec<(usize, usize, u64)>,
 ) -> bool {
+    let caps = compute_fair_caps(start_shard, end_shard, max_pages, rot);
     let mut more_dirty = false;
-    for i in start_shard..end_shard {
-        let guard = SHARDS[i].lock();
-        if let Some(db) = guard.as_ref() {
-            let dirty_ids = db.bpm.dirty_frame_ids();
-            if dirty_ids.is_empty() {
-                continue;
-            }
-            scratch.clear();
-            for &fid in dirty_ids {
-                let m = db.bpm.frame_meta(fid);
-                if m.is_dirty {
-                    if let Some(pid) = m.page_id() {
-                        scratch.push((pid, fid, m.gen));
-                    }
+    let mut unused_slack = 0usize;
+    for (k, i) in (start_shard..end_shard).enumerate() {
+        let avail = max_pages.saturating_sub(entries.len());
+        if avail == 0 {
+            let guard = SHARDS[i].lock();
+            if let Some(db) = guard.as_ref() {
+                if db.bpm.dirty_count() > 0 {
+                    more_dirty = true;
                 }
             }
+            continue;
+        }
+        let shard_budget = caps[k].saturating_add(unused_slack).min(avail);
+        let mut guard = SHARDS[i].lock();
+        if let Some(db) = guard.as_mut() {
+            if db.bpm.dirty_count() == 0 {
+                unused_slack = shard_budget;
+                continue;
+            }
+            if shard_budget == 0 {
+                more_dirty = true;
+                continue;
+            }
+            if db.bpm.collect_dirty_batch(shard_budget, scratch) {
+                more_dirty = true;
+            }
+            unused_slack = shard_budget.saturating_sub(scratch.len());
             if scratch.is_empty() {
                 continue;
             }
-            // Sort by page_id within each shard so `entries` and `data` are emitted in strictly
-            // ascending `home` LBA order across the entire shard range without any post-copy sort.
+            // Sort only the selected `<= shard_budget` entries by `page_id` so `entries` and `data`
+            // are emitted in strictly ascending `home` LBA order across the entire shard range.
             scratch.sort_unstable_by_key(|&(pid, _, _)| pid);
-            let avail = max_pages.saturating_sub(entries.len());
-            if scratch.len() > avail {
-                scratch.truncate(avail);
-                more_dirty = true;
-            }
             let base_page = db.bpm.base_page();
             for &(pid, fid, gen) in scratch.iter() {
                 entries.push(DirtyPage {
@@ -111,18 +206,12 @@ fn snapshot_shard_range(
                 data.push(*db.bpm.frame_data(fid));
             }
         }
-        if more_dirty {
-            break;
-        }
     }
     more_dirty
 }
 
 #[inline]
 fn clean_shard_slice(entries: &[DirtyPage], start_shard: usize, end_shard: usize) {
-    if entries.is_empty() {
-        return;
-    }
     let mut pos = 0;
     let len = entries.len();
     for i in start_shard..end_shard {
@@ -146,6 +235,29 @@ fn clean_shard_slice(entries: &[DirtyPage], start_shard: usize, end_shard: usize
     }
 }
 
+/// Refreshes `NEED_CHECKPOINT` and `NEED_URGENT_CHECKPOINT` after shards have been cleaned and
+/// trimmed so background Hart 7 WAL flushes stay pipelined whenever any shard still exceeds its
+/// dirty-frame watermark, and `NEED_URGENT_CHECKPOINT` clears once all shards regain headroom.
+fn refresh_checkpoint_flags() {
+    let mut any_watermark = false;
+    let mut any_urgent = false;
+    for i in 0..SHARD_COUNT {
+        let guard = SHARDS[i].lock();
+        if let Some(db) = guard.as_ref() {
+            if db.bpm.needs_checkpoint_watermark() {
+                any_watermark = true;
+            }
+            if db.bpm.needs_urgent_checkpoint() {
+                any_urgent = true;
+            }
+        }
+    }
+    if any_watermark {
+        super::bpm::NEED_CHECKPOINT.store(true, Ordering::Relaxed);
+    }
+    super::bpm::NEED_URGENT_CHECKPOINT.store(any_urgent, Ordering::Release);
+}
+
 /// Polled by Hart 5 (`Ledger-B`) to snapshot or mark clean/trim WAL segments 8..15 (`SHARDS[8..16]`)
 /// in parallel with Hart 6 / Hart 7 on WAL segments 0..7 (`SHARDS[0..8]`).
 #[inline]
@@ -159,6 +271,8 @@ pub fn try_run_wal_b_job() -> bool {
     unsafe {
         match &*(job_addr as *const WalBJob) {
             WalBJob::Snapshot {
+                max_pages_b,
+                rot_b,
                 entries_b,
                 data_b,
                 scratch_b,
@@ -167,7 +281,8 @@ pub fn try_run_wal_b_job() -> bool {
                 let more = snapshot_shard_range(
                     SHARD_COUNT / 2,
                     SHARD_COUNT,
-                    HALF_CHECKPOINT_PAGES,
+                    *max_pages_b,
+                    *rot_b,
                     &mut **entries_b,
                     &mut **data_b,
                     &mut **scratch_b,
@@ -196,11 +311,11 @@ pub fn set_pre_commit_hook(hook: fn(&Mutex<StorageContext>) -> Result<(), Storag
 /// Total WAL pages on a full-size device (two areas of 32768 pages = 128 MB each).
 pub const WAL_PAGES: usize = 65536;
 
-/// Maximum dirty pages snapshotted in one WAL pass (16 MB pre-allocated at boot so checkpoints
+/// Maximum dirty pages snapshotted in one WAL pass (32 MB pre-allocated at boot so checkpoints
 /// never attempt a large contiguous heap allocation at runtime).
-pub const MAX_CHECKPOINT_PAGES: usize = 4096;
+pub const MAX_CHECKPOINT_PAGES: usize = 8192;
 const HALF_CHECKPOINT_PAGES: usize = MAX_CHECKPOINT_PAGES / 2;
-const SCRATCH_CAP: usize = 8192;
+const SCRATCH_CAP: usize = HALF_CHECKPOINT_PAGES;
 
 const DESC_MAGIC: u64 = 0x5741_4C5F_4445_5343; // "WAL_DESC"
 const COMMIT_MAGIC: u64 = 0x5741_4C5F_434D_4954; // "WAL_CMIT"
@@ -454,7 +569,15 @@ pub fn recover(storage: &mut StorageContext, base: usize, area_pages: usize, epo
     applied
 }
 
+#[inline]
+fn half_batch_limit(area_pages: usize) -> usize {
+    // Ensure `dp + 2 * half_max + 1 <= area_pages` even on small RamDisk test areas.
+    let safe_total = area_pages.saturating_sub(20);
+    HALF_CHECKPOINT_PAGES.min((safe_total / 2).max(1))
+}
+
 fn snapshot_dirty_shards(
+    half_max: usize,
     entries_a: &mut Vec<DirtyPage>,
     data_a: &mut Vec<AlignedBlock>,
     scratch_a: &mut Vec<(usize, usize, u64)>,
@@ -467,10 +590,13 @@ fn snapshot_dirty_shards(
     entries_b.clear();
     data_b.clear();
 
+    let rot = WAL_FAIR_ROT.fetch_add(1, Ordering::Relaxed);
     let mid_shard = SHARD_COUNT / 2;
     if WAL_B_ONLINE.load(Ordering::Relaxed) {
         let mut more_b = false;
         let job = WalBJob::Snapshot {
+            max_pages_b: half_max,
+            rot_b: rot,
             entries_b: entries_b as *mut Vec<DirtyPage>,
             data_b: data_b as *mut Vec<AlignedBlock>,
             scratch_b: scratch_b as *mut Vec<(usize, usize, u64)>,
@@ -483,7 +609,8 @@ fn snapshot_dirty_shards(
         let more_a = snapshot_shard_range(
             0,
             mid_shard,
-            HALF_CHECKPOINT_PAGES,
+            half_max,
+            rot,
             entries_a,
             data_a,
             scratch_a,
@@ -496,7 +623,8 @@ fn snapshot_dirty_shards(
             more_b = snapshot_shard_range(
                 mid_shard,
                 SHARD_COUNT,
-                HALF_CHECKPOINT_PAGES,
+                half_max,
+                rot,
                 entries_b,
                 data_b,
                 scratch_b,
@@ -511,7 +639,8 @@ fn snapshot_dirty_shards(
         let more_a = snapshot_shard_range(
             0,
             mid_shard,
-            HALF_CHECKPOINT_PAGES,
+            half_max,
+            rot,
             entries_a,
             data_a,
             scratch_a,
@@ -519,7 +648,8 @@ fn snapshot_dirty_shards(
         let more_b = snapshot_shard_range(
             mid_shard,
             SHARD_COUNT,
-            HALF_CHECKPOINT_PAGES,
+            half_max,
+            rot,
             entries_b,
             data_b,
             scratch_b,
@@ -554,6 +684,7 @@ fn clean_shards_parallel(entries_a: &[DirtyPage], entries_b: &[DirtyPage]) {
         clean_shard_slice(entries_a, 0, mid_shard);
         clean_shard_slice(entries_b, mid_shard, SHARD_COUNT);
     }
+    refresh_checkpoint_flags();
 }
 
 /// Non-blocking transaction-boundary WAL snapshot invoked by Hart 6 (`Ledger-A`).
@@ -587,7 +718,9 @@ pub fn checkpoint_nonblocking() -> bool {
         hook();
     }
     super::bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+    WAL_MORE_DIRTY.store(false, Ordering::Relaxed);
 
+    let half_max = half_batch_limit(st.area_pages);
     let mut entries_a = core::mem::take(&mut st.entries_a);
     let mut data_a = core::mem::take(&mut st.data_a);
     let mut scratch_a = core::mem::take(&mut st.scratch_a);
@@ -596,6 +729,7 @@ pub fn checkpoint_nonblocking() -> bool {
     let mut scratch_b = core::mem::take(&mut st.scratch_b);
 
     let more_dirty = snapshot_dirty_shards(
+        half_max,
         &mut entries_a,
         &mut data_a,
         &mut scratch_a,
@@ -603,9 +737,7 @@ pub fn checkpoint_nonblocking() -> bool {
         &mut data_b,
         &mut scratch_b,
     );
-    if more_dirty {
-        super::bpm::NEED_CHECKPOINT.store(true, Ordering::Relaxed);
-    }
+    WAL_MORE_DIRTY.store(more_dirty, Ordering::Relaxed);
 
     let has_dirty = !entries_a.is_empty() || !entries_b.is_empty();
     st.entries_a = entries_a;
@@ -659,6 +791,129 @@ pub fn try_run_wal_bg_flush() -> bool {
     true
 }
 
+/// Synchronous backpressure WAL relief invoked by Hart 6 only when `NEED_URGENT_CHECKPOINT` is set
+/// (meaning at least one shard grew near `max_frames` while Hart 7's background NVMe flush was
+/// still in flight). Flushes any pending snapshot and persists bounded fair WAL batches just until
+/// every shard regains clean frame headroom (`!NEED_URGENT_CHECKPOINT`), preventing `IoError`
+/// panics without pausing for a full multi-gigabyte drain.
+pub fn checkpoint_urgent() -> Result<usize, StorageError> {
+    let mut st = WAL.lock();
+    if !st.ready {
+        super::bpm::NEED_URGENT_CHECKPOINT.store(false, Ordering::Release);
+        return Ok(0);
+    }
+    let storage = match GLOBAL_STORAGE.lock().clone() {
+        Some(s) => s,
+        None => {
+            super::bpm::NEED_URGENT_CHECKPOINT.store(false, Ordering::Release);
+            return Ok(0);
+        }
+    };
+    let t0 = crate::clint::mtime();
+    let is_h6 = super::current_hart() == 6;
+
+    let mut entries_a = core::mem::take(&mut st.entries_a);
+    let mut data_a = core::mem::take(&mut st.data_a);
+    let mut scratch_a = core::mem::take(&mut st.scratch_a);
+    let mut entries_b = core::mem::take(&mut st.entries_b);
+    let mut data_b = core::mem::take(&mut st.data_b);
+    let mut scratch_b = core::mem::take(&mut st.scratch_b);
+
+    let mut total_persisted = 0usize;
+    if WAL_BG_PENDING.load(Ordering::Acquire) {
+        let pending_pages = entries_a.len() + entries_b.len();
+        if pending_pages > 0 {
+            if is_h6 {
+                crate::watchdog::heartbeat_hart6(crate::clint::mtime());
+            }
+            if let Err(e) =
+                write_batch_split(&mut st, &storage, &entries_a, &data_a, &entries_b, &data_b)
+            {
+                st.entries_a = entries_a;
+                st.data_a = data_a;
+                st.scratch_a = scratch_a;
+                st.entries_b = entries_b;
+                st.data_b = data_b;
+                st.scratch_b = scratch_b;
+                WAL_BG_PENDING.store(false, Ordering::Release);
+                return Err(e);
+            }
+            clean_shards_parallel(&entries_a, &entries_b);
+            WAL_STATS[0].fetch_add(1, Ordering::Relaxed);
+            total_persisted += pending_pages;
+        }
+        WAL_BG_PENDING.store(false, Ordering::Release);
+    }
+
+    if !super::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire) {
+        WAL_STATS[3].fetch_add(crate::clint::mtime() - t0, Ordering::Relaxed);
+        st.entries_a = entries_a;
+        st.data_a = data_a;
+        st.scratch_a = scratch_a;
+        st.entries_b = entries_b;
+        st.data_b = data_b;
+        st.scratch_b = scratch_b;
+        return Ok(total_persisted);
+    }
+
+    let pre_snap_addr = PRE_SNAPSHOT_HOOK.load(Ordering::Acquire);
+    if pre_snap_addr != 0 {
+        // SAFETY: `pre_snap_addr` was stored from a valid `fn()` in `set_pre_snapshot_hook`.
+        let hook: fn() = unsafe { core::mem::transmute(pre_snap_addr) };
+        hook();
+    }
+
+    let half_max = half_batch_limit(st.area_pages);
+    let mut result = Ok(total_persisted);
+    loop {
+        if is_h6 {
+            crate::watchdog::heartbeat_hart6(crate::clint::mtime());
+        }
+        super::bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+        let more_dirty = snapshot_dirty_shards(
+            half_max,
+            &mut entries_a,
+            &mut data_a,
+            &mut scratch_a,
+            &mut entries_b,
+            &mut data_b,
+            &mut scratch_b,
+        );
+        WAL_MORE_DIRTY.store(more_dirty, Ordering::Relaxed);
+
+        let batch_pages = entries_a.len() + entries_b.len();
+        if batch_pages == 0 {
+            super::bpm::NEED_URGENT_CHECKPOINT.store(false, Ordering::Release);
+            break;
+        }
+
+        if let Err(e) =
+            write_batch_split(&mut st, &storage, &entries_a, &data_a, &entries_b, &data_b)
+        {
+            result = Err(e);
+            break;
+        }
+
+        clean_shards_parallel(&entries_a, &entries_b);
+        WAL_STATS[0].fetch_add(1, Ordering::Relaxed);
+        total_persisted += batch_pages;
+        result = Ok(total_persisted);
+
+        if !super::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire) || !more_dirty {
+            break;
+        }
+    }
+
+    WAL_STATS[3].fetch_add(crate::clint::mtime() - t0, Ordering::Relaxed);
+    st.entries_a = entries_a;
+    st.data_a = data_a;
+    st.scratch_a = scratch_a;
+    st.entries_b = entries_b;
+    st.data_b = data_b;
+    st.scratch_b = scratch_b;
+    result
+}
+
 /// Writes all dirty pages of all shards atomically (WAL commit, then in-place apply).
 /// Must be called by the ledger writer between transactions so the cut is consistent.
 /// Returns the number of pages persisted.
@@ -672,6 +927,7 @@ pub fn checkpoint() -> Result<usize, StorageError> {
         None => return Ok(0),
     };
     let t0 = crate::clint::mtime();
+    let is_h6 = super::current_hart() == 6;
 
     let mut entries_a = core::mem::take(&mut st.entries_a);
     let mut data_a = core::mem::take(&mut st.data_a);
@@ -688,6 +944,9 @@ pub fn checkpoint() -> Result<usize, StorageError> {
     if WAL_BG_PENDING.load(Ordering::Acquire) {
         let pending_pages = entries_a.len() + entries_b.len();
         if pending_pages > 0 {
+            if is_h6 {
+                crate::watchdog::heartbeat_hart6(crate::clint::mtime());
+            }
             if let Err(e) =
                 write_batch_split(&mut st, &storage, &entries_a, &data_a, &entries_b, &data_b)
             {
@@ -714,9 +973,15 @@ pub fn checkpoint() -> Result<usize, StorageError> {
         hook();
     }
     super::bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+    WAL_MORE_DIRTY.store(false, Ordering::Relaxed);
 
+    let half_max = half_batch_limit(st.area_pages);
     loop {
+        if is_h6 {
+            crate::watchdog::heartbeat_hart6(crate::clint::mtime());
+        }
         let more_dirty = snapshot_dirty_shards(
+            half_max,
             &mut entries_a,
             &mut data_a,
             &mut scratch_a,
@@ -769,10 +1034,12 @@ fn write_wal_slice(
     let mut written = 0;
     while written < n {
         let chunk = (n - written).min(WAL_WRITE_CHUNK);
-        storage.lock().write_blocks(
-            start_block + written,
-            bytes_of(&data[written..written + chunk]),
-        )?;
+        let slice = bytes_of(&data[written..written + chunk]);
+        if let Some(res) = super::fast_write_blocks(start_block + written, slice) {
+            res?;
+        } else {
+            storage.lock().write_blocks(start_block + written, slice)?;
+        }
         written += chunk;
     }
     Ok(())
@@ -795,9 +1062,12 @@ fn apply_sorted_home_runs(
         {
             run_len += 1;
         }
-        storage
-            .lock()
-            .write_blocks(first_home as usize, bytes_of(&data[k..k + run_len]))?;
+        let slice = bytes_of(&data[k..k + run_len]);
+        if let Some(res) = super::fast_write_blocks(first_home as usize, slice) {
+            res?;
+        } else {
+            storage.lock().write_blocks(first_home as usize, slice)?;
+        }
         WAL_STATS[2].fetch_add(run_len as u64, Ordering::Relaxed);
         k += run_len;
     }
@@ -836,15 +1106,27 @@ fn write_batch_split(
         hook(storage)?;
     }
     crate::watchdog::kick();
-    storage.lock().write_blocks(at, bytes_of(&desc))?;
+    if let Some(res) = super::fast_write_blocks(at, bytes_of(&desc)) {
+        res?;
+    } else {
+        storage.lock().write_blocks(at, bytes_of(&desc))?;
+    }
     if na > 0 {
         write_wal_slice(storage, at + dp, data_a)?;
     }
     if nb > 0 {
         write_wal_slice(storage, at + dp + na, data_b)?;
     }
-    // The commit page goes last: the batch exists only once this write completes.
-    storage.lock().write_blocks(at + dp + n, &commit.bytes)?;
+    // Flush volatile write cache before & after writing the commit block so a power loss can
+    // never expose a committed WAL header ahead of its data pages, nor apply home pages before
+    // the WAL batch is durable.
+    let _ = crate::nvme::flush_volatile_write_cache();
+    if let Some(res) = super::fast_write_blocks(at + dp + n, &commit.bytes) {
+        res?;
+    } else {
+        storage.lock().write_blocks(at + dp + n, &commit.bytes)?;
+    }
+    let _ = crate::nvme::flush_volatile_write_cache();
     st.pos += total;
     st.seq += 1;
     WAL_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
@@ -859,6 +1141,7 @@ fn write_batch_split(
     if nb > 0 {
         apply_sorted_home_runs(storage, entries_b, data_b)?;
     }
+    let _ = crate::nvme::flush_volatile_write_cache();
     crate::watchdog::kick();
     Ok(())
 }

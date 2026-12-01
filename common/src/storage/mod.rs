@@ -70,6 +70,146 @@ pub fn prefetch_write(ptr: *const u8) {
     }
 }
 
+/// Compares an 8-way hot-cache set's `gens: &[u32; 8]` and `tags: &[u32; 8]` against `(gen, tag)`
+/// in a single branchless RVV 1.0 (`e32, m1, vl=8`, filling the full 256-bit X60 vector register)
+/// pass and returns an 8-bit mask (`0..=0xFF`) of matching ways.
+#[inline(always)]
+pub fn match_8way_gen_tag(gens: &[u32; 8], tags: &[u32; 8], gen: u32, tag: u32) -> u32 {
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        let mask: usize;
+        // SAFETY: `gens` and `tags` are valid references to 8 `u32` words (32 bytes each).
+        // With `vsetivli zero, 8, e32, m1`, `vle32.v` reads 32 bytes (256 bits) from each pointer,
+        // and `vmseq.vx` + `vmand.mm` produces the 8-bit way match mask in `v0`, copied via `vmv.x.s`.
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 8, e32, m1, ta, ma",
+                "vle32.v v8, ({gens})",
+                "vle32.v v9, ({tags})",
+                "vmseq.vx v0, v8, {gen}",
+                "vmseq.vx v8, v9, {tag}",
+                "vmand.mm v0, v0, v8",
+                "vmv.x.s {out}, v0",
+                gens = in(reg) gens.as_ptr(),
+                tags = in(reg) tags.as_ptr(),
+                gen = in(reg) gen,
+                tag = in(reg) tag,
+                out = lateout(reg) mask,
+                out("v0") _,
+                out("v8") _,
+                out("v9") _,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        (mask as u32) & 0xFF
+    }
+    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    {
+        let mut m = 0u32;
+        for way in 0..8 {
+            if gens[way] == gen && tags[way] == tag {
+                m |= 1u32 << way;
+            }
+        }
+        m
+    }
+}
+
+/// Computes both `(hit_mask, free_mask)` for an 8-way hot-cache set in a single RVV 1.0
+/// (`e32, m1, vl=8`) pass:
+/// - `hit_mask` (`0..=0xFF`): ways where `gens[way] == gen && tags[way] == tag`
+/// - `free_mask` (`0..=0xFF`): ways where `gens[way] != gen`
+#[inline(always)]
+pub fn match_8way_gen_tag_and_free(
+    gens: &[u32; 8],
+    tags: &[u32; 8],
+    gen: u32,
+    tag: u32,
+) -> (u32, u32) {
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        let hit_mask: usize;
+        let free_mask: usize;
+        // SAFETY: `gens` and `tags` are valid references to 8 `u32` words (32 bytes each).
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 8, e32, m1, ta, ma",
+                "vle32.v v8, ({gens})",
+                "vle32.v v9, ({tags})",
+                "vmseq.vx v0, v8, {gen}",
+                "vmsne.vx v10, v8, {gen}",
+                "vmseq.vx v8, v9, {tag}",
+                "vmand.mm v0, v0, v8",
+                "vmv.x.s {hit_out}, v0",
+                "vmv.x.s {free_out}, v10",
+                gens = in(reg) gens.as_ptr(),
+                tags = in(reg) tags.as_ptr(),
+                gen = in(reg) gen,
+                tag = in(reg) tag,
+                hit_out = lateout(reg) hit_mask,
+                free_out = lateout(reg) free_mask,
+                out("v0") _,
+                out("v8") _,
+                out("v9") _,
+                out("v10") _,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        ((hit_mask as u32) & 0xFF, (free_mask as u32) & 0xFF)
+    }
+    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    {
+        let mut hit = 0u32;
+        let mut free = 0u32;
+        for way in 0..8 {
+            if gens[way] == gen {
+                if tags[way] == tag {
+                    hit |= 1u32 << way;
+                }
+            } else {
+                free |= 1u32 << way;
+            }
+        }
+        (hit, free)
+    }
+}
+
+/// Compares an 8-way hot-cache set's `tags: &[u32; 8]` against `tag` in a single RVV 1.0
+/// (`e32, m1, vl=8`) pass and returns an 8-bit mask (`0..=0xFF`) of matching ways.
+#[inline(always)]
+pub fn match_8way_tag(tags: &[u32; 8], tag: u32) -> u32 {
+    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    {
+        let mask: usize;
+        // SAFETY: `tags` is a valid reference to 8 `u32` words (32 bytes).
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 8, e32, m1, ta, ma",
+                "vle32.v v8, ({tags})",
+                "vmseq.vx v0, v8, {tag}",
+                "vmv.x.s {out}, v0",
+                tags = in(reg) tags.as_ptr(),
+                tag = in(reg) tag,
+                out = lateout(reg) mask,
+                out("v0") _,
+                out("v8") _,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        (mask as u32) & 0xFF
+    }
+    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    {
+        let mut m = 0u32;
+        for way in 0..8 {
+            if tags[way] == tag {
+                m |= 1u32 << way;
+            }
+        }
+        m
+    }
+}
+
 /// Per-hart shard-lock statistics (CLINT ticks): time waiting for, and holding, shard locks.
 pub static LOCK_WAIT: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
 pub static LOCK_HOLD: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
@@ -280,6 +420,88 @@ fn wallet_journal_checksum(pids: &[u32], pages: &[&[u8; 4096]]) -> u64 {
     h
 }
 
+/// Lock-free single-page NVMe read when `crate::nvme::is_active()` is enabled, bypassing
+/// `StorageContext` mutex serialization so Harts 6, 5, and 4/7 read concurrently on separate queues.
+#[inline]
+pub fn fast_read_block(block_id: usize, buf: &mut [u8; 4096]) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+    let req = [(lba, buf as *mut [u8; 4096])];
+    // SAFETY: `buf` is a valid, exclusively borrowed `[u8; 4096]`.
+    Some(unsafe { crate::nvme::read_4k_scatter(&req) })
+}
+
+/// Lock-free `QD <= 63` scatter multi-page NVMe read into non-contiguous 4 KB frames.
+///
+/// # Safety
+/// Every `*mut [u8; 4096]` in `requests` must point to a valid, exclusively owned 4 KB buffer.
+#[inline]
+pub unsafe fn fast_read_scatter_frames(
+    requests: &[(usize, *mut [u8; 4096])],
+) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    if requests.is_empty() {
+        return Some(Ok(()));
+    }
+    let mut lba_reqs: [(u64, *mut [u8; 4096]); crate::nvme::MAX_SCATTER_BATCH] =
+        [(0, core::ptr::null_mut()); crate::nvme::MAX_SCATTER_BATCH];
+    let mut off = 0usize;
+    while off < requests.len() {
+        let n = (requests.len() - off).min(crate::nvme::MAX_SCATTER_BATCH);
+        for i in 0..n {
+            let (block_id, ptr) = requests[off + i];
+            lba_reqs[i] = ((block_id as u64) * 8 + STORAGE_BASE_LBA, ptr);
+        }
+        if let Err(e) = crate::nvme::read_4k_scatter(&lba_reqs[..n]) {
+            return Some(Err(e));
+        }
+        off += n;
+    }
+    Some(Ok(()))
+}
+
+/// Lock-free contiguous multi-page NVMe read into non-contiguous 4 KB frames (`1..=DMA_BOUNCE_PAGES`).
+///
+/// # Safety
+/// Every `*mut [u8; 4096]` in `dests` must point to a valid, exclusively owned 4 KB buffer.
+#[inline]
+pub unsafe fn fast_read_contiguous_into_frames(
+    start_block_id: usize,
+    dests: &[*mut [u8; 4096]],
+) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    let n = dests.len();
+    if n == 0 || n > DMA_BOUNCE_PAGES {
+        return Some(Err(StorageError::IoError));
+    }
+    let mut lba_reqs: [(u64, *mut [u8; 4096]); DMA_BOUNCE_PAGES] =
+        [(0, core::ptr::null_mut()); DMA_BOUNCE_PAGES];
+    for (i, &dst) in dests.iter().enumerate() {
+        lba_reqs[i] = (((start_block_id + i) as u64) * 8 + STORAGE_BASE_LBA, dst);
+    }
+    Some(crate::nvme::read_4k_scatter(&lba_reqs[..n]))
+}
+
+/// Lock-free multi-page contiguous NVMe write on the dedicated background write queue (`Queue 3`),
+/// allowing Cluster 1 B-Tree leaf reads on `Queues 0..2` to proceed concurrently without waiting.
+#[inline]
+pub fn fast_write_blocks(block_id: usize, buf: &[u8]) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    debug_assert!(buf.len() % 4096 == 0);
+    let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+    let sectors = (buf.len() / 512) as u64;
+    // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
+    Some(unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) })
+}
+
 impl StorageContext {
     pub fn new_uboot(info: uboot::DeviceInfo) -> Self {
         Self {
@@ -311,6 +533,10 @@ impl StorageContext {
                     return Err(StorageError::IoError);
                 }
                 let count = 8;
+                if crate::nvme::is_active() {
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::read_sectors(lba, count, buf.as_mut_ptr()) };
+                }
                 if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
                     let ret = uboot::dev_read(info, lba, count, self.dma_bounce[0].bytes.as_mut_ptr());
                     if ret > 0 {
@@ -354,6 +580,10 @@ impl StorageContext {
                     return Err(StorageError::IoError);
                 }
                 let count = 8;
+                if crate::nvme::is_active() {
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::write_sectors(lba, count, buf.as_ptr()) };
+                }
                 let ret = if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
                     self.dma_bounce[0].bytes.copy_from_slice(&buf[..4096]);
                     uboot::dev_write(info, lba, count, self.dma_bounce[0].bytes.as_ptr())
@@ -477,10 +707,17 @@ impl StorageContext {
     }
 
     pub fn read_block(&mut self, block_id: usize, buf: &mut [u8]) -> Result<(), StorageError> {
+        if buf.len() < 4096 {
+            return Err(StorageError::IoError);
+        }
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
                 let lba = (block_id * 8) as u64 + STORAGE_BASE_LBA;
                 let count = 8;
+                if crate::nvme::is_active() {
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::read_sectors(lba, count, buf.as_mut_ptr()) };
+                }
                 if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
                     let ret = uboot::dev_read(info, lba, count, self.dma_bounce[0].bytes.as_mut_ptr());
                     if ret > 0 {
@@ -526,6 +763,9 @@ impl StorageContext {
         }
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
+                if let Some(res) = fast_read_contiguous_into_frames(start_block_id, dests) {
+                    return res;
+                }
                 let lba = (start_block_id * 8) as u64 + STORAGE_BASE_LBA;
                 let count = (n * 8) as u64;
                 let ret = uboot::dev_read(
@@ -560,10 +800,17 @@ impl StorageContext {
     }
 
     pub fn write_block(&mut self, block_id: usize, buf: &[u8]) -> Result<(), StorageError> {
+        if buf.len() < 4096 {
+            return Err(StorageError::IoError);
+        }
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
                 let lba = (block_id * 8) as u64 + STORAGE_BASE_LBA;
                 let count = 8;
+                if crate::nvme::is_active() {
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::write_sectors(lba, count, buf.as_ptr()) };
+                }
                 let ret = if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
                     self.dma_bounce[0].bytes.copy_from_slice(&buf[..4096]);
                     uboot::dev_write(info, lba, count, self.dma_bounce[0].bytes.as_ptr())
@@ -597,6 +844,12 @@ impl StorageContext {
     /// `buf` must be a multiple of 4096 bytes and 64-byte aligned (e.g. a slice of `AlignedBlock`s).
     pub fn read_blocks(&mut self, block_id: usize, buf: &mut [u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
+        if matches!(self.backend, StorageBackend::UBoot(_)) && crate::nvme::is_active() {
+            let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+            let sectors = (buf.len() / 512) as u64;
+            // SAFETY: `buf` is valid for writes of `sectors * 512` bytes.
+            return unsafe { crate::nvme::read_sectors(lba, sectors, buf.as_mut_ptr()) };
+        }
         for (i, chunk) in buf.chunks_mut(Self::IO_CHUNK_PAGES * 4096).enumerate() {
             let first = block_id + i * Self::IO_CHUNK_PAGES;
             match &mut self.backend {
@@ -621,6 +874,12 @@ impl StorageContext {
     /// Writes `buf.len() / 4096` consecutive pages starting at `block_id` (same alignment rules).
     pub fn write_blocks(&mut self, block_id: usize, buf: &[u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
+        if matches!(self.backend, StorageBackend::UBoot(_)) && crate::nvme::is_active() {
+            let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+            let sectors = (buf.len() / 512) as u64;
+            // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
+            return unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) };
+        }
         for (i, chunk) in buf.chunks(Self::IO_CHUNK_PAGES * 4096).enumerate() {
             let first = block_id + i * Self::IO_CHUNK_PAGES;
             match &mut self.backend {
@@ -662,6 +921,11 @@ impl StorageContext {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
+                if crate::nvme::is_active() {
+                    let sectors = (buf.len() / 512) as u64;
+                    // SAFETY: `buf` is valid for writes of `sectors * 512` bytes.
+                    return unsafe { crate::nvme::read_sectors(lba, sectors, buf.as_mut_ptr()) };
+                }
                 for (i, chunk) in buf.chunks_mut(Self::IO_CHUNK_PAGES * 4096).enumerate() {
                     let cur_lba = lba + (i * Self::IO_CHUNK_PAGES * 8) as u64;
                     let sectors = (chunk.len() / 512) as u64;
@@ -681,6 +945,11 @@ impl StorageContext {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
+                if crate::nvme::is_active() {
+                    let sectors = (buf.len() / 512) as u64;
+                    // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
+                    return unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) };
+                }
                 for (i, chunk) in buf.chunks(Self::IO_CHUNK_PAGES * 4096).enumerate() {
                     let cur_lba = lba + (i * Self::IO_CHUNK_PAGES * 8) as u64;
                     let sectors = (chunk.len() / 512) as u64;
@@ -746,6 +1015,7 @@ pub fn init_uboot_blk() {
         max_devices -= 1;
     }
 
+    let is_nvme_ssd = ssd_info.is_some();
     let target_info = if let Some(info) = ssd_info {
         tracing::info!("[storage] Selecting NVMe SSD as primary storage.");
         Some(info)
@@ -766,11 +1036,11 @@ pub fn init_uboot_blk() {
             );
         }
         let storage = StorageContext::new_uboot(info);
-        init_shards(storage);
+        init_shards(storage, is_nvme_ssd);
     } else {
         tracing::warn!("[storage] No U-Boot Storage Device found. Allocating 128MB RAM Disk!");
         let storage = StorageContext::new_ramdisk(128);
-        init_shards(storage);
+        init_shards(storage, false);
     }
 }
 
@@ -794,7 +1064,7 @@ fn write_header(
     storage.write_block(HEADER_PAGE, &h.bytes)
 }
 
-fn init_shards(mut storage: StorageContext) {
+fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool) {
     let capacity_sectors = storage.capacity();
     let total_pages = (capacity_sectors / 8) as usize;
     tracing::info!(
@@ -881,6 +1151,25 @@ fn init_shards(mut storage: StorageContext) {
         tracing::info!("[storage] Using Bank 0 Heap Sector Cache (640 MB, 10240 frames/shard)");
     }
 
+    // Activate native 4-queue (`QD=64`) PCIe NVMe PRP driver after reading a golden reference
+    // header block via U-Boot for byte-for-byte Bank 0 + High-DRAM scatter DMA verification.
+    if is_nvme_ssd {
+        if let StorageBackend::UBoot(ref info) = storage.backend {
+            let uboot_cookie = info.cookie;
+            let total_dev_sectors = info.block_count;
+            let mut ref_hdr = AlignedBlock::new();
+            if storage.read_block(HEADER_PAGE, &mut ref_hdr.bytes).is_ok() {
+                let _ = crate::nvme::try_init(
+                    uboot_cookie,
+                    total_dev_sectors,
+                    STORAGE_BASE_LBA,
+                    &ref_hdr.bytes,
+                    use_high_dram,
+                );
+            }
+        }
+    }
+
     let shared_storage = Arc::new(Mutex::new(storage));
     *GLOBAL_STORAGE.lock() = Some(shared_storage.clone());
     wal::init(wal_base, wal_pages / 2, wal_epoch);
@@ -888,11 +1177,14 @@ fn init_shards(mut storage: StorageContext) {
     for i in 0..SHARD_COUNT {
         // Shards start at Page 1 to avoid colliding with the header
         let base_page = 1 + (i * (shard_size + 1));
-        let bpm = if use_high_dram {
+        let mut bpm = if use_high_dram {
             bpm::BufferPool::new_high_dram(shared_storage.clone(), i, base_page)
         } else {
-            bpm::BufferPool::new(shared_storage.clone(), 10240, base_page)
+            let mut pool = bpm::BufferPool::new(shared_storage.clone(), 10240, base_page);
+            pool.set_shard_index(i);
+            pool
         };
+        bpm.set_shard_index(i);
         let btree = btree::BTree::new(bpm);
         *SHARDS[i].lock() = Some(btree);
     }

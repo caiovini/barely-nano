@@ -16,9 +16,12 @@ wipe_blocks = false
 mac_address = "c0:74:2b:f9:15:ec"
 # Static IPv4 address and subnet prefix length
 ipv4_address = "192.168.1.200"
+# Direct Gigabit link to host PC for stress testing:
+#ipv4_address = "10.10.10.2"
 ipv4_prefix_len = 24
 # Default IPv4 gateway
 gateway = "192.168.1.1"
+#gateway = "10.10.10.1"
 # DNS resolver address
 dns_server = "192.168.1.1"
 
@@ -390,7 +393,7 @@ optimistic_limit_percentage = 50
 [node.block_processor]
 max_peer_queue = 131072
 max_system_queue = 131072
-batch_size = 256
+batch_size = 1024
 
 # Per-representative vote rebroadcast history. Each entry costs ~112 B and hashbrown grows the
 # table to 4x the entry count under insert/evict churn: the RSNano default (32768) reached

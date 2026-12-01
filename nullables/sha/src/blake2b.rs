@@ -374,382 +374,312 @@ pub fn compress_four_blocks(
         asm!(
             "vsetivli zero, 4, e64, m1",
             
-            // 1. Initial Load of v0..v26 (14 state variables)
-            // Explicit LMUL=2 group bases are even: v0, v2, ..., v26
+            // 1. Load all 16 transposed state variables into v0..v15 (LMUL=1 on VLEN >= 256)
             "vle64.v v0, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vle64.v v1, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vle64.v v2, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
+            "vle64.v v3, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
             "vle64.v v4, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vle64.v v5, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vle64.v v6, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
+            "vle64.v v7, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
             "vle64.v v8, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vle64.v v9, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vle64.v v10, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
+            "vle64.v v11, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
             "vle64.v v12, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vle64.v v13, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vle64.v v14, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
-            "vle64.v v16, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vle64.v v18, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vle64.v v20, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vle64.v v22, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vle64.v v24, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vle64.v v26, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, -416", // Restore v_ptr to base (13 increments of 32 = 416)
+            "vle64.v v15, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, -480",
 
             // Initial lookahead setup for Step 1 of Round 0:
             "ld {x_ptr}, 0({offsets_ptr})",
             "ld {y_ptr}, 8({offsets_ptr})",
-            "vle64.v v30, ({x_ptr})", // Load Step 1 x in background
+            "vle64.v v30, ({x_ptr})",
 
             "li {round_idx}, 0",
             
             "2:", // Loop start
             
-            // --- Step 1: g(0, 4, 8, 12) -> Registers: v0, v8, v16, v24 ---
-            "ld {x_ptr}, 16({offsets_ptr})", // Pre-load Step 2 x_ptr
-            
-            "vadd.vv v0, v0, v8",
+            // --- Step 1: g(0, 4, 8, 12) ---
+            "ld {x_ptr}, 16({offsets_ptr})",
+            "vadd.vv v0, v0, v4",
             "vadd.vv v0, v0, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 1 y in background!
-            
-            "ld {y_ptr}, 24({offsets_ptr})", // Pre-load Step 2 y_ptr
-            
-            "vxor.vv v24, v24, v0",
-            "vsrl.vx v21, v24, {sh32}",
-            "vsll.vx v24, v24, {sh32}",
-            "vor.vv v24, v24, v21",
-            "vadd.vv v16, v16, v24",
-            "vxor.vv v8, v8, v16",
-            "vsrl.vx v21, v8, {sh24}",
-            "vsll.vx v8, v8, {sh40}",
-            "vor.vv v8, v8, v21",
-
-            "vadd.vv v0, v0, v8",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 24({offsets_ptr})",
+            "vxor.vv v12, v12, v0",
+            "vsrl.vx v20, v12, {sh32}",
+            "vsll.vx v12, v12, {sh32}",
+            "vor.vv v12, v12, v20",
+            "vadd.vv v8, v8, v12",
+            "vxor.vv v4, v4, v8",
+            "vsrl.vi v20, v4, 24",
+            "vsll.vx v4, v4, {sh40}",
+            "vor.vv v4, v4, v20",
+            "vadd.vv v0, v0, v4",
             "vadd.vv v0, v0, v30",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v12, v12, v0",
+            "vsrl.vi v20, v12, 16",
+            "vsll.vx v12, v12, {sh48}",
+            "vor.vv v12, v12, v20",
+            "vadd.vv v8, v8, v12",
+            "vxor.vv v4, v4, v8",
+            "vsrl.vx v20, v4, {sh63}",
+            "vsll.vi v4, v4, 1",
+            "vor.vv v4, v4, v20",
 
-            "vle64.v v30, ({x_ptr})", // Trigger load of Step 2 x in background!
+            // --- Step 2: g(1, 5, 9, 13) ---
+            "ld {x_ptr}, 32({offsets_ptr})",
+            "vadd.vv v1, v1, v5",
+            "vadd.vv v1, v1, v30",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 40({offsets_ptr})",
+            "vxor.vv v13, v13, v1",
+            "vsrl.vx v20, v13, {sh32}",
+            "vsll.vx v13, v13, {sh32}",
+            "vor.vv v13, v13, v20",
+            "vadd.vv v9, v9, v13",
+            "vxor.vv v5, v5, v9",
+            "vsrl.vi v20, v5, 24",
+            "vsll.vx v5, v5, {sh40}",
+            "vor.vv v5, v5, v20",
+            "vadd.vv v1, v1, v5",
+            "vadd.vv v1, v1, v30",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v13, v13, v1",
+            "vsrl.vi v20, v13, 16",
+            "vsll.vx v13, v13, {sh48}",
+            "vor.vv v13, v13, v20",
+            "vadd.vv v9, v9, v13",
+            "vxor.vv v5, v5, v9",
+            "vsrl.vx v20, v5, {sh63}",
+            "vsll.vi v5, v5, 1",
+            "vor.vv v5, v5, v20",
 
-            "vxor.vv v24, v24, v0",
-            "vsrl.vx v21, v24, {sh16}",
-            "vsll.vx v24, v24, {sh48}",
-            "vor.vv v24, v24, v21",
-            "vadd.vv v16, v16, v24",
-            "vxor.vv v8, v8, v16",
-            "vsrl.vx v21, v8, {sh63}",
-            "vsll.vx v8, v8, {sh1}",
-            "vor.vv v8, v8, v21",
-
-            // --- Step 2: g(1, 5, 9, 13) -> Registers: v2, v10, v18, v26 ---
-            "ld {x_ptr}, 32({offsets_ptr})", // Pre-load Step 3 x_ptr
-            
-            "vadd.vv v2, v2, v10",
+            // --- Step 3: g(2, 6, 10, 14) ---
+            "ld {x_ptr}, 48({offsets_ptr})",
+            "vadd.vv v2, v2, v6",
             "vadd.vv v2, v2, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 2 y in background!
-            
-            "ld {y_ptr}, 40({offsets_ptr})", // Pre-load Step 3 y_ptr
-            
-            "vxor.vv v26, v26, v2",
-            "vsrl.vx v21, v26, {sh32}",
-            "vsll.vx v26, v26, {sh32}",
-            "vor.vv v26, v26, v21",
-            "vadd.vv v18, v18, v26",
-            "vxor.vv v10, v10, v18",
-            "vsrl.vx v21, v10, {sh24}",
-            "vsll.vx v10, v10, {sh40}",
-            "vor.vv v10, v10, v21",
-            
-            "vadd.vv v2, v2, v10",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 56({offsets_ptr})",
+            "vxor.vv v14, v14, v2",
+            "vsrl.vx v20, v14, {sh32}",
+            "vsll.vx v14, v14, {sh32}",
+            "vor.vv v14, v14, v20",
+            "vadd.vv v10, v10, v14",
+            "vxor.vv v6, v6, v10",
+            "vsrl.vi v20, v6, 24",
+            "vsll.vx v6, v6, {sh40}",
+            "vor.vv v6, v6, v20",
+            "vadd.vv v2, v2, v6",
             "vadd.vv v2, v2, v30",
-            
-            "vle64.v v30, ({x_ptr})", // Trigger load of Step 3 x in background!
-            
-            "addi {x_ptr}, {v_ptr}, 448",
-            "vle64.v v28, ({x_ptr})", // Trigger load of Step 3 v14 in background!
-            
-            "vxor.vv v26, v26, v2",
-            "vsrl.vx v21, v26, {sh16}",
-            "vsll.vx v26, v26, {sh48}",
-            "vor.vv v26, v26, v21",
-            "vadd.vv v18, v18, v26",
-            "vxor.vv v10, v10, v18",
-            "vsrl.vx v21, v10, {sh63}",
-            "vsll.vx v10, v10, {sh1}",
-            "vor.vv v10, v10, v21",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v14, v14, v2",
+            "vsrl.vi v20, v14, 16",
+            "vsll.vx v14, v14, {sh48}",
+            "vor.vv v14, v14, v20",
+            "vadd.vv v10, v10, v14",
+            "vxor.vv v6, v6, v10",
+            "vsrl.vx v20, v6, {sh63}",
+            "vsll.vi v6, v6, 1",
+            "vor.vv v6, v6, v20",
 
-            // --- Step 3: g(2, 6, 10, 14) -> Registers: v4, v12, v20, v28 (uses v14) ---
-            "ld {x_ptr}, 48({offsets_ptr})", // Pre-load Step 4 x_ptr
-            
-            "vadd.vv v4, v4, v12",
-            "vadd.vv v4, v4, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 3 y in background!
-            
-            "ld {y_ptr}, 56({offsets_ptr})", // Pre-load Step 4 y_ptr
-            
-            "vxor.vv v28, v28, v4",
-            "vsrl.vx v21, v28, {sh32}",
-            "vsll.vx v28, v28, {sh32}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v20, v20, v28",
-            "vxor.vv v12, v12, v20",
-            "vsrl.vx v21, v12, {sh24}",
-            "vsll.vx v12, v12, {sh40}",
-            "vor.vv v12, v12, v21",
-            
-            "vadd.vv v4, v4, v12",
-            "vadd.vv v4, v4, v30",
-            
-            "vle64.v v30, ({x_ptr})", // Trigger load of Step 4 x in background!
-            
-            "vxor.vv v28, v28, v4",
-            "vsrl.vx v21, v28, {sh16}",
-            "vsll.vx v28, v28, {sh48}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v20, v20, v28",
-            
-            "addi {x_ptr}, {v_ptr}, 448",
-            "vse64.v v28, ({x_ptr})", // Save modified v14 to memory
-            
-            "addi {x_ptr}, {v_ptr}, 480",
-            "vle64.v v28, ({x_ptr})", // Trigger load of Step 4 v15 in background!
-            
-            "vxor.vv v12, v12, v20",
-            "vsrl.vx v21, v12, {sh63}",
-            "vsll.vx v12, v12, {sh1}",
-            "vor.vv v12, v12, v21",
+            // --- Step 4: g(3, 7, 11, 15) ---
+            "ld {x_ptr}, 64({offsets_ptr})",
+            "vadd.vv v3, v3, v7",
+            "vadd.vv v3, v3, v30",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 72({offsets_ptr})",
+            "vxor.vv v15, v15, v3",
+            "vsrl.vx v20, v15, {sh32}",
+            "vsll.vx v15, v15, {sh32}",
+            "vor.vv v15, v15, v20",
+            "vadd.vv v11, v11, v15",
+            "vxor.vv v7, v7, v11",
+            "vsrl.vi v20, v7, 24",
+            "vsll.vx v7, v7, {sh40}",
+            "vor.vv v7, v7, v20",
+            "vadd.vv v3, v3, v7",
+            "vadd.vv v3, v3, v30",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v15, v15, v3",
+            "vsrl.vi v20, v15, 16",
+            "vsll.vx v15, v15, {sh48}",
+            "vor.vv v15, v15, v20",
+            "vadd.vv v11, v11, v15",
+            "vxor.vv v7, v7, v11",
+            "vsrl.vx v20, v7, {sh63}",
+            "vsll.vi v7, v7, 1",
+            "vor.vv v7, v7, v20",
 
-            // --- Step 4: g(3, 7, 11, 15) -> Registers: v6, v14, v22, v28 (uses v15) ---
-            "ld {x_ptr}, 64({offsets_ptr})", // Pre-load Step 5 x_ptr
-            
-            "vadd.vv v6, v6, v14",
-            "vadd.vv v6, v6, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 4 y in background!
-            
-            "ld {y_ptr}, 72({offsets_ptr})", // Pre-load Step 5 y_ptr
-            
-            "vxor.vv v28, v28, v6",
-            "vsrl.vx v21, v28, {sh32}",
-            "vsll.vx v28, v28, {sh32}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v22, v22, v28",
-            "vxor.vv v14, v14, v22",
-            "vsrl.vx v21, v14, {sh24}",
-            "vsll.vx v14, v14, {sh40}",
-            "vor.vv v14, v14, v21",
-
-            "vadd.vv v6, v6, v14",
-            "vadd.vv v6, v6, v30",
-
-            "vle64.v v30, ({x_ptr})", // Trigger load of Step 5 x in background!
-
-            "vxor.vv v28, v28, v6",
-            "vsrl.vx v21, v28, {sh16}",
-            "vsll.vx v28, v28, {sh48}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v22, v22, v28",
-            "vxor.vv v14, v14, v22",
-            "vsrl.vx v21, v14, {sh63}",
-            "vsll.vx v14, v14, {sh1}",
-            "vor.vv v14, v14, v21",
-
-            // --- Step 5: g(0, 5, 10, 15) -> Registers: v0, v10, v20, v28 (uses v15) ---
-            "ld {x_ptr}, 80({offsets_ptr})", // Pre-load Step 6 x_ptr
-            
-            "vadd.vv v0, v0, v10",
+            // --- Step 5: g(0, 5, 10, 15) ---
+            "ld {x_ptr}, 80({offsets_ptr})",
+            "vadd.vv v0, v0, v5",
             "vadd.vv v0, v0, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 5 y in background!
-            
-            "ld {y_ptr}, 88({offsets_ptr})", // Pre-load Step 6 y_ptr
-            
-            "vxor.vv v28, v28, v0",
-            "vsrl.vx v21, v28, {sh32}",
-            "vsll.vx v28, v28, {sh32}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v20, v20, v28",
-            "vxor.vv v10, v10, v20",
-            "vsrl.vx v21, v10, {sh24}",
-            "vsll.vx v10, v10, {sh40}",
-            "vor.vv v10, v10, v21",
-            
-            "vadd.vv v0, v0, v10",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 88({offsets_ptr})",
+            "vxor.vv v15, v15, v0",
+            "vsrl.vx v20, v15, {sh32}",
+            "vsll.vx v15, v15, {sh32}",
+            "vor.vv v15, v15, v20",
+            "vadd.vv v10, v10, v15",
+            "vxor.vv v5, v5, v10",
+            "vsrl.vi v20, v5, 24",
+            "vsll.vx v5, v5, {sh40}",
+            "vor.vv v5, v5, v20",
+            "vadd.vv v0, v0, v5",
             "vadd.vv v0, v0, v30",
-            
-            "vle64.v v30, ({x_ptr})", // Trigger load of Step 6 x in background!
-            
-            "vxor.vv v28, v28, v0",
-            "vsrl.vx v21, v28, {sh16}",
-            "vsll.vx v28, v28, {sh48}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v20, v20, v28",
-            
-            "addi {x_ptr}, {v_ptr}, 480",
-            "vse64.v v28, ({x_ptr})", // Save modified v15 to memory
-            
-            "vxor.vv v10, v10, v20",
-            "vsrl.vx v21, v10, {sh63}",
-            "vsll.vx v10, v10, {sh1}",
-            "vor.vv v10, v10, v21",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v15, v15, v0",
+            "vsrl.vi v20, v15, 16",
+            "vsll.vx v15, v15, {sh48}",
+            "vor.vv v15, v15, v20",
+            "vadd.vv v10, v10, v15",
+            "vxor.vv v5, v5, v10",
+            "vsrl.vx v20, v5, {sh63}",
+            "vsll.vi v5, v5, 1",
+            "vor.vv v5, v5, v20",
 
-            // --- Step 6: g(1, 6, 11, 12) -> Registers: v2, v12, v22, v24 ---
-            "ld {x_ptr}, 96({offsets_ptr})", // Pre-load Step 7 x_ptr
-            
-            "vadd.vv v2, v2, v12",
+            // --- Step 6: g(1, 6, 11, 12) ---
+            "ld {x_ptr}, 96({offsets_ptr})",
+            "vadd.vv v1, v1, v6",
+            "vadd.vv v1, v1, v30",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 104({offsets_ptr})",
+            "vxor.vv v12, v12, v1",
+            "vsrl.vx v20, v12, {sh32}",
+            "vsll.vx v12, v12, {sh32}",
+            "vor.vv v12, v12, v20",
+            "vadd.vv v11, v11, v12",
+            "vxor.vv v6, v6, v11",
+            "vsrl.vi v20, v6, 24",
+            "vsll.vx v6, v6, {sh40}",
+            "vor.vv v6, v6, v20",
+            "vadd.vv v1, v1, v6",
+            "vadd.vv v1, v1, v30",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v12, v12, v1",
+            "vsrl.vi v20, v12, 16",
+            "vsll.vx v12, v12, {sh48}",
+            "vor.vv v12, v12, v20",
+            "vadd.vv v11, v11, v12",
+            "vxor.vv v6, v6, v11",
+            "vsrl.vx v20, v6, {sh63}",
+            "vsll.vi v6, v6, 1",
+            "vor.vv v6, v6, v20",
+
+            // --- Step 7: g(2, 7, 8, 13) ---
+            "ld {x_ptr}, 112({offsets_ptr})",
+            "vadd.vv v2, v2, v7",
             "vadd.vv v2, v2, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 6 y in background!
-            
-            "ld {y_ptr}, 104({offsets_ptr})", // Pre-load Step 7 y_ptr
-            
-            "vxor.vv v24, v24, v2",
-            "vsrl.vx v21, v24, {sh32}",
-            "vsll.vx v24, v24, {sh32}",
-            "vor.vv v24, v24, v21",
-            "vadd.vv v22, v22, v24",
-            "vxor.vv v12, v12, v22",
-            "vsrl.vx v21, v12, {sh24}",
-            "vsll.vx v12, v12, {sh40}",
-            "vor.vv v12, v12, v21",
-            
-            "vadd.vv v2, v2, v12",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 120({offsets_ptr})",
+            "vxor.vv v13, v13, v2",
+            "vsrl.vx v20, v13, {sh32}",
+            "vsll.vx v13, v13, {sh32}",
+            "vor.vv v13, v13, v20",
+            "vadd.vv v8, v8, v13",
+            "vxor.vv v7, v7, v8",
+            "vsrl.vi v20, v7, 24",
+            "vsll.vx v7, v7, {sh40}",
+            "vor.vv v7, v7, v20",
+            "vadd.vv v2, v2, v7",
             "vadd.vv v2, v2, v30",
-            
-            "vle64.v v30, ({x_ptr})", // Trigger load of Step 7 x in background!
-            
-            "vxor.vv v24, v24, v2",
-            "vsrl.vx v21, v24, {sh16}",
-            "vsll.vx v24, v24, {sh48}",
-            "vor.vv v24, v24, v21",
-            "vadd.vv v22, v22, v24",
-            "vxor.vv v12, v12, v22",
-            "vsrl.vx v21, v12, {sh63}",
-            "vsll.vx v12, v12, {sh1}",
-            "vor.vv v12, v12, v21",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v13, v13, v2",
+            "vsrl.vi v20, v13, 16",
+            "vsll.vx v13, v13, {sh48}",
+            "vor.vv v13, v13, v20",
+            "vadd.vv v8, v8, v13",
+            "vxor.vv v7, v7, v8",
+            "vsrl.vx v20, v7, {sh63}",
+            "vsll.vi v7, v7, 1",
+            "vor.vv v7, v7, v20",
 
-            // --- Step 7: g(2, 7, 8, 13) -> Registers: v4, v14, v16, v26 ---
-            "ld {x_ptr}, 112({offsets_ptr})", // Pre-load Step 8 x_ptr
-            
-            "vadd.vv v4, v4, v14",
-            "vadd.vv v4, v4, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 7 y in background!
-            
-            "ld {y_ptr}, 120({offsets_ptr})", // Pre-load Step 8 y_ptr
-            
-            "vxor.vv v26, v26, v4",
-            "vsrl.vx v21, v26, {sh32}",
-            "vsll.vx v26, v26, {sh32}",
-            "vor.vv v26, v26, v21",
-            "vadd.vv v16, v16, v26",
-            "vxor.vv v14, v14, v16",
-            "vsrl.vx v21, v14, {sh24}",
-            "vsll.vx v14, v14, {sh40}",
-            "vor.vv v14, v14, v21",
-            
-            "vadd.vv v4, v4, v14",
-            "vadd.vv v4, v4, v30",
-            
-            "vle64.v v30, ({x_ptr})", // Trigger load of Step 8 x in background!
-            
-            "addi {x_ptr}, {v_ptr}, 448",
-            "vle64.v v28, ({x_ptr})", // Trigger load of Step 8 v14 in background!
-            
-            "vxor.vv v26, v26, v4",
-            "vsrl.vx v21, v26, {sh16}",
-            "vsll.vx v26, v26, {sh48}",
-            "vor.vv v26, v26, v21",
-            "vadd.vv v16, v16, v26",
-            "vxor.vv v14, v14, v16",
-            "vsrl.vx v21, v14, {sh63}",
-            "vsll.vx v14, v14, {sh1}",
-            "vor.vv v14, v14, v21",
+            // --- Step 8: g(3, 4, 9, 14) ---
+            "addi {offsets_ptr}, {offsets_ptr}, 128",
+            "ld {x_ptr}, 0({offsets_ptr})",
+            "vadd.vv v3, v3, v4",
+            "vadd.vv v3, v3, v30",
+            "vle64.v v30, ({y_ptr})",
+            "ld {y_ptr}, 8({offsets_ptr})",
+            "vxor.vv v14, v14, v3",
+            "vsrl.vx v20, v14, {sh32}",
+            "vsll.vx v14, v14, {sh32}",
+            "vor.vv v14, v14, v20",
+            "vadd.vv v9, v9, v14",
+            "vxor.vv v4, v4, v9",
+            "vsrl.vi v20, v4, 24",
+            "vsll.vx v4, v4, {sh40}",
+            "vor.vv v4, v4, v20",
+            "vadd.vv v3, v3, v4",
+            "vadd.vv v3, v3, v30",
+            "vle64.v v30, ({x_ptr})",
+            "vxor.vv v14, v14, v3",
+            "vsrl.vi v20, v14, 16",
+            "vsll.vx v14, v14, {sh48}",
+            "vor.vv v14, v14, v20",
+            "vadd.vv v9, v9, v14",
+            "vxor.vv v4, v4, v9",
+            "vsrl.vx v20, v4, {sh63}",
+            "vsll.vi v4, v4, 1",
+            "vor.vv v4, v4, v20",
 
-            // --- Step 8: g(3, 4, 9, 14) -> Registers: v6, v8, v18, v28 (uses v14) ---
-            "addi {offsets_ptr}, {offsets_ptr}, 128", // Move to next round offsets
-            "ld {x_ptr}, 0({offsets_ptr})", // Pre-load Round N+1 Step 1 x_ptr
-            
-            "vadd.vv v6, v6, v8",
-            "vadd.vv v6, v6, v30",
-            
-            "vle64.v v30, ({y_ptr})", // Trigger load of Step 8 y in background!
-            
-            "ld {y_ptr}, 8({offsets_ptr})", // Pre-load Round N+1 Step 1 y_ptr
-            
-            "vxor.vv v28, v28, v6",
-            "vsrl.vx v21, v28, {sh32}",
-            "vsll.vx v28, v28, {sh32}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v18, v18, v28",
-            "vxor.vv v8, v8, v18",
-            "vsrl.vx v21, v8, {sh24}",
-            "vsll.vx v8, v8, {sh40}",
-            "vor.vv v8, v8, v21",
-            
-            "vadd.vv v6, v6, v8",
-            "vadd.vv v6, v6, v30",
-            
-            "vle64.v v30, ({x_ptr})", // Trigger load of Round N+1 Step 1 x in background!
-            
-            "vxor.vv v28, v28, v6",
-            "vsrl.vx v21, v28, {sh16}",
-            "vsll.vx v28, v28, {sh48}",
-            "vor.vv v28, v28, v21",
-            "vadd.vv v18, v18, v28",
-            
-            "addi {x_ptr}, {v_ptr}, 448",
-            "vse64.v v28, ({x_ptr})", // Save modified v14 to memory
-            
-            "vxor.vv v8, v8, v18",
-            "vsrl.vx v21, v8, {sh63}",
-            "vsll.vx v8, v8, {sh1}",
-            "vor.vv v8, v8, v21",
-            
             // --- Loop Control ---
             "addi {round_idx}, {round_idx}, 1",
             "li {max_rounds}, 12",
             "blt {round_idx}, {max_rounds}, 2b",
 
-            // --- Write Back permanent registers v0..v13 (14 state variables) ---
+            // --- Write Back all 16 state variables v0..v15 ---
             "vse64.v v0, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vse64.v v1, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vse64.v v2, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
+            "vse64.v v3, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
             "vse64.v v4, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vse64.v v5, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vse64.v v6, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
+            "vse64.v v7, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
             "vse64.v v8, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vse64.v v9, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vse64.v v10, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
+            "vse64.v v11, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
             "vse64.v v12, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, 32",
+            "vse64.v v13, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
             "vse64.v v14, ({v_ptr})",
             "addi {v_ptr}, {v_ptr}, 32",
-            "vse64.v v16, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vse64.v v18, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vse64.v v20, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vse64.v v22, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vse64.v v24, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, 32",
-            "vse64.v v26, ({v_ptr})",
-            "addi {v_ptr}, {v_ptr}, -416", // Restore v_ptr to base (13 increments of 32 = 416)
+            "vse64.v v15, ({v_ptr})",
+            "addi {v_ptr}, {v_ptr}, -480",
 
             v_ptr = inout(reg) v_ptr => _,
             offsets_ptr = inout(reg) offsets_ptr => _,
@@ -758,20 +688,14 @@ pub fn compress_four_blocks(
             x_ptr = out(reg) _,
             y_ptr = out(reg) _,
             sh32 = in(reg) 32usize,
-            sh24 = in(reg) 24usize,
             sh40 = in(reg) 40usize,
-            sh16 = in(reg) 16usize,
             sh48 = in(reg) 48usize,
             sh63 = in(reg) 63usize,
-            sh1 = in(reg) 1usize,
             out("v0") _, out("v1") _, out("v2") _, out("v3") _,
             out("v4") _, out("v5") _, out("v6") _, out("v7") _,
             out("v8") _, out("v9") _, out("v10") _, out("v11") _,
             out("v12") _, out("v13") _, out("v14") _, out("v15") _,
-            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
-            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
-            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-            out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+            out("v20") _, out("v30") _,
         );
     }
 
@@ -1065,6 +989,45 @@ fn hash_batch_impl(h: &mut [[u64; 8]; 4], inputs: [&[u8]; 4]) {
     }
 }
 
+/// 4-way RVV (`VLEN=256`) Proof-of-Work search kernel.
+/// Keeps the 32-byte `root` pre-packed across all 4 lanes and tests `4 * iterations`
+/// consecutive nonces starting at `start_nonce`, returning the first nonce `>= min_difficulty`.
+pub fn pow_search_4(
+    root: &[u8; 32],
+    start_nonce: u64,
+    min_difficulty: u64,
+    iterations: u32,
+) -> Option<u64> {
+    let mut blocks = [[0u8; 128]; 4];
+    for j in 0..4 {
+        blocks[j][8..40].copy_from_slice(root);
+    }
+    let t = [40u128; 4];
+    let last = [true; 4];
+    let init_h0 = IV[0] ^ 0x01010008;
+
+    let mut base_nonce = start_nonce;
+    for _ in 0..iterations {
+        let mut h = [IV; 4];
+        for j in 0..4 {
+            h[j][0] = init_h0;
+            blocks[j][0..8].copy_from_slice(&base_nonce.wrapping_add(j as u64).to_le_bytes());
+        }
+        let [h0, h1, h2, h3] = &mut h;
+        let mut h_refs = [h0, h1, h2, h3];
+        let blocks_refs = [&blocks[0], &blocks[1], &blocks[2], &blocks[3]];
+        compress_four_blocks(&mut h_refs, &blocks_refs, &t, &last);
+
+        for j in 0..4 {
+            if h_refs[j][0] >= min_difficulty {
+                return Some(base_nonce.wrapping_add(j as u64));
+            }
+        }
+        base_nonce = base_nonce.wrapping_add(4);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1110,8 +1073,20 @@ mod tests {
     }
 
     #[test]
+    fn test_pow_search_4() {
+        let root = [0x42u8; 32];
+        let threshold = 0xff00_0000_0000_0000u64;
+        let found = pow_search_4(&root, 1, threshold, 2048).expect("pow_search_4 should find nonce");
+        let mut check = Blake2bHasher::new(8);
+        check.update(&found.to_le_bytes());
+        check.update(&root);
+        let digest = u64::from_le_bytes(check.finalize()[..8].try_into().unwrap());
+        assert!(digest >= threshold);
+    }
+
+    #[test]
     fn test_blake2b_zeros() {
-        let mut data = [0u8; 36]; // 32 byte seed + 4 byte index
+        let data = [0u8; 36]; // 32 byte seed + 4 byte index
         let h32 = hash(&data);
         let h64 = hash64(&data);
         

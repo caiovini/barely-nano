@@ -19,8 +19,10 @@ build-stress-wasm:
 
 # ── S-mode (default: Orange Pi RV2 / SpacemiT K1 8 GB LPDDR4X) ───────────────
 # OpenSBI runs in M-mode; our bare-metal node runs in S-mode via U-Boot.
+K1_RUSTFLAGS := -C target-feature=+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zicond,+zihintpause
+
 build-smode: boot.scr build-stress-wasm
-	RUSTFLAGS="-C target-feature=+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zihintpause" \
+	RUSTFLAGS="$(K1_RUSTFLAGS)" \
 	$(CARGO) build -p barely-nano --release --target riscv64gc-unknown-none-elf --features simd,k1
 	$(OBJCOPY) -O binary target/riscv64gc-unknown-none-elf/release/barely-nano barely-nano.bin
 	@for dir in "/media/cvini/NANO_NODE" "/run/media/cvini/NANO_NODE"; do \
@@ -38,7 +40,7 @@ build-k1: build-smode
 # ── S-mode + deterministic block generation & pipeline test ──────────────────
 # Measures deterministic per-stage block time and blocks/sec on bare-metal hardware.
 build-block-test: boot.scr build-stress-wasm
-	RUSTFLAGS="-C target-feature=+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zihintpause" \
+	RUSTFLAGS="$(K1_RUSTFLAGS)" \
 	$(CARGO) build -p barely-nano --release --target riscv64gc-unknown-none-elf --features simd,block-test
 	$(OBJCOPY) -O binary target/riscv64gc-unknown-none-elf/release/barely-nano barely-nano.bin
 	@for dir in "/media/cvini/NANO_NODE" "/run/media/cvini/NANO_NODE"; do \

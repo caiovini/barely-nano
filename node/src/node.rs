@@ -257,7 +257,20 @@ impl Node {
         let mut flags = args.flags;
         config.enable_voting = flags.enable_voting;
 
-        let work_factory = Arc::new(WorkFactory::disabled());
+        let work_factory = if is_nulled {
+            Arc::new(WorkFactory::disabled())
+        } else {
+            let rate_limit = if config.pow_sleep_interval_ns > 0 {
+                Duration::from_nanos(config.pow_sleep_interval_ns as u64)
+            } else {
+                Duration::ZERO
+            };
+            Arc::new(
+                WorkFactory::builder()
+                    .local_work_pool(|b| b.threads(4).cpu_rate_limit(rate_limit))
+                    .finish(),
+            )
+        };
 
         let steady_clock = if is_nulled {
             Arc::new(SteadyClock::new_null())
@@ -333,7 +346,7 @@ impl Node {
         let workers: Arc<dyn ThreadPool> = Arc::new(ThreadPoolImpl::create(1, "Workers"));
 
         let mut inbound_message_queue =
-            InboundMessageQueue::new(4096);
+            InboundMessageQueue::new(65536);
         if let Some(cb) = args.callbacks.on_inbound {
             inbound_message_queue.set_inbound_callback(cb);
         }

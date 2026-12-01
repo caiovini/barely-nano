@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 mod backlog_index;
 mod backlog_scan;
 mod block_batch_processor;
-pub use block_batch_processor::PROF as BLOCK_PROF;
+pub use block_batch_processor::{PROF as BLOCK_PROF, try_drop_deferred_batch};
 mod block_context;
 mod block_processor;
 mod block_processor_queue;
@@ -39,13 +39,48 @@ pub enum LedgerEvent {
 }
 
 #[derive(Clone, Debug)]
+pub enum ProcessedBlock {
+    Saved(SavedBlock),
+    Unsaved(Block),
+}
+
+impl ProcessedBlock {
+    #[inline]
+    pub fn block(&self) -> &Block {
+        match self {
+            Self::Saved(sb) => sb,
+            Self::Unsaved(b) => b,
+        }
+    }
+
+    #[inline]
+    pub fn saved_block(&self) -> Option<&SavedBlock> {
+        match self {
+            Self::Saved(sb) => Some(sb),
+            Self::Unsaved(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ProcessedResult {
-    pub block: Block,
+    pub block_data: ProcessedBlock,
     pub account: Option<rsnano_core::Account>,
     pub source: BlockSource,
     pub status: Result<(), BlockError>,
-    pub saved_block: Option<SavedBlock>,
     pub channel_id: rsnano_network::ChannelId,
+}
+
+impl ProcessedResult {
+    #[inline]
+    pub fn block(&self) -> &Block {
+        self.block_data.block()
+    }
+
+    #[inline]
+    pub fn saved_block(&self) -> Option<&SavedBlock> {
+        self.block_data.saved_block()
+    }
 }
 
 #[derive(

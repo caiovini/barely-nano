@@ -1,4 +1,7 @@
-use alloc::sync::{Arc, Weak};
+use alloc::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
 use core::sync::atomic::Ordering;
 use spin::{Mutex, RwLock};
 
@@ -23,7 +26,7 @@ pub struct NanoDataReceiver {
     first_message: bool,
     node_id: NodeId,
     handshake_stats: Arc<HandshakeStats>,
-    retry_enqueue: Mutex<Option<Message>>,
+    retry_enqueue: Mutex<VecDeque<Message>>,
 }
 
 impl NanoDataReceiver {
@@ -50,7 +53,7 @@ impl NanoDataReceiver {
             first_message: true,
             node_id: NodeId::ZERO,
             handshake_stats,
-            retry_enqueue: Mutex::new(None),
+            retry_enqueue: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -100,7 +103,7 @@ impl NanoDataReceiver {
                 "Message queue full! Pausing receiver for {}",
                 self.channel.peer_addr()
             );
-            *self.retry_enqueue.lock() = Some(message);
+            self.retry_enqueue.lock().push_back(message);
             ReceiveResult::Pause
         }
     }
@@ -268,8 +271,62 @@ impl NanoDataReceiver {
 impl DataReceiver for NanoDataReceiver {
     fn receive(&mut self, data: &[u8]) -> ReceiveResult {
         kernel_common::uart::putchar(b'i');
+        if !self.retry_enqueue.lock().is_empty() {
+            if !data.is_empty() {
+                self.message_deserializer.push(data);
+            }
+            return ReceiveResult::Pause;
+        }
         let mut remaining = data;
-        while let Some(result) = self.message_deserializer.next_from_slice(&mut remaining) {
+        loop {
+            if self.channel.mode() == ChannelMode::Realtime && !self.first_message {
+                while let Some(batch4) = self
+                    .message_deserializer
+                    .next_publish_state_batch_4(&mut remaining)
+                {
+                    let mut batch_iter = batch4.into_iter();
+                    while let Some(result) = batch_iter.next() {
+                        let step = match result {
+                            Ok(msg) => self.process_message(msg.message),
+                            Err(e) => {
+                                if matches!(
+                                    e,
+                                    ParseMessageError::DuplicateConfirmAckMessage
+                                        | ParseMessageError::DuplicatePublishMessage
+                                ) {
+                                    ReceiveResult::Continue
+                                } else {
+                                    ReceiveResult::Abort
+                                }
+                            }
+                        };
+                        if matches!(step, ReceiveResult::Pause) {
+                            // Preserve any remaining non-duplicate messages already consumed out
+                            // of `remaining` by `next_publish_state_batch_4` so TCP pause/resume
+                            // never drops frames mid-batch.
+                            let mut retry = self.retry_enqueue.lock();
+                            for tail in batch_iter {
+                                if let Ok(msg) = tail {
+                                    retry.push_back(msg.message);
+                                }
+                            }
+                            drop(retry);
+                            if !remaining.is_empty() {
+                                self.message_deserializer.push(remaining);
+                            }
+                            return ReceiveResult::Pause;
+                        } else if !matches!(step, ReceiveResult::Continue) {
+                            if !remaining.is_empty() {
+                                self.message_deserializer.push(remaining);
+                            }
+                            return step;
+                        }
+                    }
+                }
+            }
+            let Some(result) = self.message_deserializer.next_from_slice(&mut remaining) else {
+                break;
+            };
             let result = match result {
                 Ok(msg) => {
                     kernel_common::uart::putchar(b'm');
@@ -342,16 +399,14 @@ impl DataReceiver for NanoDataReceiver {
             }
             ChannelMode::Realtime => {
                 let mut guard = self.retry_enqueue.lock();
-                if let Some(message) = guard.as_ref() {
+                while let Some(message) = guard.front() {
                     if self.try_enqueue(message.clone()) {
-                        *guard = None;
-                        ReceiveResult::Continue
+                        guard.pop_front();
                     } else {
-                        ReceiveResult::Pause
+                        return ReceiveResult::Pause;
                     }
-                } else {
-                    ReceiveResult::Continue
                 }
+                ReceiveResult::Continue
             }
         }
     }

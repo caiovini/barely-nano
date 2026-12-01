@@ -214,6 +214,12 @@ const DMA_TRANSMIT_POLL_DEMAND: usize = EMAC0_BASE + 0x0014;
 const DMA_TRANSMIT_BASE_ADDRESS: usize = EMAC0_BASE + 0x001C;
 #[cfg(target_arch = "riscv64")]
 const DMA_RECEIVE_BASE_ADDRESS: usize = EMAC0_BASE + 0x0020;
+#[cfg(target_arch = "riscv64")]
+const MAC_ADDRESS1_HIGH: usize = EMAC0_BASE + 0x0120;
+#[cfg(target_arch = "riscv64")]
+const MAC_ADDRESS1_MED: usize = EMAC0_BASE + 0x0124;
+#[cfg(target_arch = "riscv64")]
+const MAC_ADDRESS1_LOW: usize = EMAC0_BASE + 0x0128;
 
 /// CLINT `mtime` timestamp when Hart 1 entered `API_DEV_WRITE` (`emac_send`), or `0` when idle.
 /// Used by secondary harts to issue a delayed `DMA_TRANSMIT_POLL_DEMAND` kick if `emac_send`'s
@@ -232,6 +238,26 @@ pub fn eth_disable_tx_auto_poll() {
         core::ptr::write_volatile(DMA_TRANSMIT_AUTO_POLL_COUNTER as *mut u32, 0);
         core::arch::asm!("fence io, io", options(nostack));
     }
+}
+
+/// Programs SpacemiT K1 `EMAC0` `MAC_ADDRESS1` (`0xCAC8_0120..0xCAC8_0128`) directly after
+/// `eth_init()` so hardware unicast MAC filtering (`MAC_ADDRESS_CONTROL = 0x0001` in `x1_emac.c`)
+/// always matches `smoltcp`'s configured MAC address even when U-Boot's `ethaddr` is write-once.
+#[inline]
+pub fn eth_set_mac_addr(mac: &[u8; 6]) {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let hi = ((mac[1] as u32) << 8) | (mac[0] as u32);
+        let med = ((mac[3] as u32) << 8) | (mac[2] as u32);
+        let lo = ((mac[5] as u32) << 8) | (mac[4] as u32);
+        core::arch::asm!("fence rw, io", options(nostack));
+        core::ptr::write_volatile(MAC_ADDRESS1_HIGH as *mut u32, hi);
+        core::ptr::write_volatile(MAC_ADDRESS1_MED as *mut u32, med);
+        core::ptr::write_volatile(MAC_ADDRESS1_LOW as *mut u32, lo);
+        core::arch::asm!("fence io, io", options(nostack));
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    let _ = mac;
 }
 
 /// Called by secondary harts during `adaptive_pause_backoff`. If an `emac_send` call has been
@@ -474,6 +500,25 @@ pub fn env_get(name: &str) -> Option<*const u8> {
         }
     } else {
         None
+    }
+}
+
+pub fn env_set(name: &str, value: &str) -> i32 {
+    let jt = UBOOT_JT.load(Ordering::Relaxed);
+    if !jt.is_null() {
+        let _lock = UBOOT_LOCK.lock();
+        let _ctx = UBootContext::enter();
+        let mut name_buf = [0u8; 64];
+        let nlen = name.len().min(63);
+        name_buf[0..nlen].copy_from_slice(&name.as_bytes()[0..nlen]);
+        name_buf[nlen] = 0;
+        let mut val_buf = [0u8; 128];
+        let vlen = value.len().min(127);
+        val_buf[0..vlen].copy_from_slice(&value.as_bytes()[0..vlen]);
+        val_buf[vlen] = 0;
+        unsafe { ((*jt).env_set)(name_buf.as_ptr(), val_buf.as_ptr()) }
+    } else {
+        -1
     }
 }
 
