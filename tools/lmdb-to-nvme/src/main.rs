@@ -1252,17 +1252,21 @@ struct ConfHeightIndex {
 }
 
 impl ConfHeightIndex {
-    fn build(mmap: &MmapFile, shard_table_pages: &[Vec<Vec<u32>>]) -> (Self, u64, u64, u64) {
+    fn build(
+        mmap: &MmapFile,
+        shard_table_pages: &[Vec<Vec<u32>>],
+        num_threads: usize,
+    ) -> (Self, u64, u64, u64, u64) {
         #[derive(Clone, Copy)]
         struct RawConf {
             account: [u8; 32],
             height: u64,
-            frontier_prefix: u64,
+            frontier: [u8; 32],
             pgno: u32,
         }
 
-        // Process all 16 shards of ORD_CONF_HEIGHT in parallel (1 thread per shard -> 256 sub-buckets per shard = 4,096 buckets total)
-        let shard_outputs: Vec<(Vec<Vec<ConfHeightEntry>>, u64, u64, u64)> =
+        // Process all 64 shards of ORD_CONF_HEIGHT in parallel (256 sub-buckets per shard = 16,384 buckets total)
+        let shard_outputs: Vec<(Vec<Vec<RawConf>>, u64, u64, u64)> =
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(SHARD_COUNT);
                 for shard_idx in 0..SHARD_COUNT {
@@ -1303,8 +1307,8 @@ impl ConfHeightIndex {
                                 let vslice = &p[ptr + 8 + 32..ptr + 8 + 32 + 40];
                                 let height =
                                     u64::from_le_bytes(vslice[0..8].try_into().unwrap());
-                                let frontier_prefix =
-                                    u64::from_be_bytes(vslice[8..16].try_into().unwrap());
+                                let mut frontier = [0u8; 32];
+                                frontier.copy_from_slice(&vslice[8..40]);
                                 let mut account = [0u8; 32];
                                 account.copy_from_slice(kslice);
                                 let sub_idx = (((account[0] & 0x03) as usize) << 6)
@@ -1312,13 +1316,13 @@ impl ConfHeightIndex {
                                 raw_subs[sub_idx].push(RawConf {
                                     account,
                                     height,
-                                    frontier_prefix,
+                                    frontier,
                                     pgno,
                                 });
                             }
                         }
 
-                        let mut out_subs: Vec<Vec<ConfHeightEntry>> = Vec::with_capacity(256);
+                        let mut dedup_subs: Vec<Vec<RawConf>> = Vec::with_capacity(256);
                         let mut shard_acc_cnt = 0u64;
                         let mut shard_multi_cnt = 0u64;
                         let mut shard_conf_sum = 0u64;
@@ -1342,36 +1346,166 @@ impl ConfHeightIndex {
                                 }
                                 shard_acc_cnt += 1;
                                 shard_conf_sum += best.height;
-                                if best.height >= 2 {
+                                if best.height >= 2 && best.frontier != [0u8; 32] {
                                     shard_multi_cnt += 1;
-                                    compact.push(ConfHeightEntry {
-                                        account: best.account,
-                                        height: best.height,
-                                        frontier_prefix: best.frontier_prefix,
-                                    });
+                                    compact.push(best);
                                 }
                             }
                             compact.shrink_to_fit();
-                            out_subs.push(compact);
+                            dedup_subs.push(compact);
                         }
 
-                        (out_subs, shard_acc_cnt, shard_multi_cnt, shard_conf_sum)
+                        (dedup_subs, shard_acc_cnt, shard_multi_cnt, shard_conf_sum)
                     }));
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
 
-        let mut buckets = Vec::with_capacity(SHARD_COUNT * 256);
+        let mut raw_buckets: Vec<Vec<RawConf>> = Vec::with_capacity(SHARD_COUNT * 256);
         let mut total_acc = 0u64;
         let mut total_multi = 0u64;
         let mut total_sum = 0u64;
         for (subs, acc, multi, sum) in shard_outputs {
-            buckets.extend(subs);
+            raw_buckets.extend(subs);
             total_acc += acc;
             total_multi += multi;
             total_sum += sum;
         }
-        (Self { buckets }, total_acc, total_multi, total_sum)
+
+        // Verify that every prunable account's confirmed `frontier` block actually exists in
+        // `ORD_BLOCKS` before pruning its ancestors. In a hot `cp` of a live `data.ldb`, a few
+        // accounts may have a newer `confirmation_height` whose `frontier` block was written to an
+        // earlier recycled LMDB page already passed by `cp`. Keeping those torn accounts unpruned
+        // lets bare-metal `auto_repair` heal their surviving chain (`open_block .. H-1`) on boot
+        // without hitting `BlockError::Old` on `TABLE_PRUNED` tombstones during bootstrap!
+        const F_FILTER_WORDS: usize = 1 << 22; // 4,194,304 u64s = 32 MiB (~14 bits/frontier)
+        let frontier_filter: Vec<std::sync::atomic::AtomicU64> = (0..F_FILTER_WORDS)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect();
+        let present_flags: Vec<Vec<std::sync::atomic::AtomicBool>> = raw_buckets
+            .iter()
+            .map(|b| {
+                (0..b.len())
+                    .map(|_| std::sync::atomic::AtomicBool::new(false))
+                    .collect()
+            })
+            .collect();
+
+        #[inline(always)]
+        fn f_probes(h: &[u8; 32]) -> (usize, u64, usize, u64) {
+            let w0 = u64::from_le_bytes(h[0..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(h[8..16].try_into().unwrap());
+            let idx0 = (w0 as usize) & (F_FILTER_WORDS - 1);
+            let m0 = (1u64 << (w0 >> 58)) | (1u64 << ((w0 >> 52) & 63));
+            let idx1 = (w1 as usize) & (F_FILTER_WORDS - 1);
+            let m1 = (1u64 << (w1 >> 58)) | (1u64 << ((w1 >> 52) & 63));
+            (idx0, m0, idx1, m1)
+        }
+
+        for b in &raw_buckets {
+            for e in b {
+                let (i0, m0, i1, m1) = f_probes(&e.frontier);
+                frontier_filter[i0].fetch_or(m0, AtomicOrdering::Relaxed);
+                frontier_filter[i1].fetch_or(m1, AtomicOrdering::Relaxed);
+            }
+        }
+
+        let mut all_block_pages: Vec<u32> = Vec::new();
+        for s_idx in 0..SHARD_COUNT {
+            all_block_pages.extend_from_slice(&shard_table_pages[s_idx][ORD_BLOCKS]);
+        }
+        all_block_pages.sort_unstable();
+        all_block_pages.dedup();
+
+        let n_workers = num_threads.max(1);
+        let chunk = (all_block_pages.len() + n_workers - 1) / n_workers;
+        std::thread::scope(|s| {
+            for tid in 0..n_workers {
+                let start = tid * chunk;
+                let end = ((tid + 1) * chunk).min(all_block_pages.len());
+                if start >= end {
+                    continue;
+                }
+                let slice = &all_block_pages[start..end];
+                let raw_buckets_ref = &raw_buckets;
+                let filter_ref = &frontier_filter;
+                let flags_ref = &present_flags;
+                s.spawn(move || {
+                    for &pgno in slice {
+                        let p = mmap.page(pgno as usize);
+                        let mp_lower = u16::from_le_bytes([p[12], p[13]]) as usize;
+                        let mp_upper = u16::from_le_bytes([p[14], p[15]]) as usize;
+                        let nk = (mp_lower - 16) >> 1;
+                        for i in 0..nk {
+                            let p_off = 16 + i * 2;
+                            let ptr = u16::from_le_bytes([p[p_off], p[p_off + 1]]) as usize;
+                            if ptr < mp_upper || ptr + 40 > 4096 {
+                                continue;
+                            }
+                            let lo = u16::from_le_bytes([p[ptr], p[ptr + 1]]) as usize;
+                            let hi = u16::from_le_bytes([p[ptr + 2], p[ptr + 3]]) as usize;
+                            let dsize = lo | (hi << 16);
+                            let ksize = u16::from_le_bytes([p[ptr + 6], p[ptr + 7]]) as usize;
+                            if ksize != 32 || ptr + 40 + dsize > 4096 {
+                                continue;
+                            }
+                            let bhash: &[u8; 32] = p[ptr + 8..ptr + 40].try_into().unwrap();
+                            let (i0, m0, i1, m1) = f_probes(bhash);
+                            if (filter_ref[i0].load(AtomicOrdering::Relaxed) & m0 != m0)
+                                || (filter_ref[i1].load(AtomicOrdering::Relaxed) & m1 != m1)
+                            {
+                                continue;
+                            }
+                            let raw = &p[ptr + 40..ptr + 40 + dsize];
+                            let acc_off = match (raw.first().copied().unwrap_or(0), dsize) {
+                                (2, 233) => 185usize,
+                                (3 | 5, 233) => 169usize,
+                                (4, 225) => 65usize,
+                                (6, 267) => 1usize,
+                                _ => continue,
+                            };
+                            let acc: &[u8; 32] = raw[acc_off..acc_off + 32].try_into().unwrap();
+                            let b_idx = ((acc[0] as usize) << 6) | ((acc[1] >> 2) as usize);
+                            let bucket = &raw_buckets_ref[b_idx];
+                            if let Ok(pos) = bucket.binary_search_by(|e| e.account.cmp(acc)) {
+                                if bucket[pos].frontier == *bhash {
+                                    flags_ref[b_idx][pos].store(true, AtomicOrdering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        drop(all_block_pages);
+        drop(frontier_filter);
+
+        let mut buckets: Vec<Vec<ConfHeightEntry>> = Vec::with_capacity(SHARD_COUNT * 256);
+        let mut torn_missing_frontiers = 0u64;
+        for (raw_b, flags_b) in raw_buckets.into_iter().zip(present_flags.into_iter()) {
+            let mut out_b = Vec::with_capacity(raw_b.len());
+            for (e, ok) in raw_b.into_iter().zip(flags_b.into_iter()) {
+                if ok.into_inner() {
+                    out_b.push(ConfHeightEntry {
+                        account: e.account,
+                        height: e.height,
+                        frontier_prefix: u64::from_be_bytes(e.frontier[0..8].try_into().unwrap()),
+                    });
+                } else {
+                    torn_missing_frontiers += 1;
+                }
+            }
+            out_b.shrink_to_fit();
+            buckets.push(out_b);
+        }
+
+        (
+            Self { buckets },
+            total_acc,
+            total_multi.saturating_sub(torn_missing_frontiers),
+            total_sum,
+            torn_missing_frontiers,
+        )
     }
 
     #[inline(always)]
@@ -2113,17 +2247,31 @@ fn run() -> Result<(), String> {
 
     let conf_index = if prune {
         let idx_t0 = Instant::now();
-        print!("      Building global confirmation_height index across {} shards... ", SHARD_COUNT);
-        std::io::stdout().flush().ok();
-        let (idx, total_conf_acc, multi_acc, conf_sum) =
-            ConfHeightIndex::build(&mmap, &shard_table_pages);
-        println!(
-            "OK in {:.2}s ({} confirmed accounts, {} multi-block prunable accounts, {} total confirmed blocks)",
-            idx_t0.elapsed().as_secs_f64(),
-            total_conf_acc,
-            multi_acc,
-            conf_sum
+        print!(
+            "      Building & verifying global confirmation_height index across {} shards... ",
+            SHARD_COUNT
         );
+        std::io::stdout().flush().ok();
+        let (idx, total_conf_acc, multi_acc, conf_sum, torn_frontiers) =
+            ConfHeightIndex::build(&mmap, &shard_table_pages, num_threads);
+        if torn_frontiers > 0 {
+            println!(
+                "OK in {:.2}s ({} confirmed accounts, {} verified prunable accounts, {} total confirmed blocks; kept {} hot-copy torn accounts unpruned for self-healing)",
+                idx_t0.elapsed().as_secs_f64(),
+                total_conf_acc,
+                multi_acc,
+                conf_sum,
+                torn_frontiers
+            );
+        } else {
+            println!(
+                "OK in {:.2}s ({} confirmed accounts, {} verified prunable accounts, {} total confirmed blocks, 0 torn frontiers)",
+                idx_t0.elapsed().as_secs_f64(),
+                total_conf_acc,
+                multi_acc,
+                conf_sum
+            );
+        }
         Some(idx)
     } else {
         None
