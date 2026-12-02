@@ -3891,9 +3891,10 @@ impl Ledger {
         (head, confirmed_frontier)
     }
 
-    /// Drives one chunk of the ledger recount. In repair mode, rebuilds the account records of
-    /// orphan confirmation-height rows from local blocks (no network data, no consensus change),
-    /// and once the pass completes sets the cached counters from the recounted totals.
+    /// Drives one chunk of the ledger recount. In repair mode, heals structural anomalies
+    /// (orphan confirmation-height rows, `conf_height > block_count`, and missing `head` blocks)
+    /// from local blocks without advancing confirmation heights past quorum-confirmed frontiers,
+    /// and reconciles the cached counters once the pass completes.
     pub fn recount_step(
         &self,
         rc: &mut crate::LedgerRecount,
@@ -3920,12 +3921,22 @@ impl Ledger {
                 }
                 match self.heal_account_inner(&account, frontier, None, None) {
                     Some(info) => {
-                        if info.block_count > height {
+                        if info.block_count < height {
                             self.store.confirmation_height.put(
                                 &account,
-                                &rsnano_core::ConfirmationHeightInfo::new(info.block_count, info.head),
+                                &rsnano_core::ConfirmationHeightInfo::new(
+                                    info.block_count,
+                                    info.head,
+                                ),
                             );
-                            rc.repaired_missing_conf_blocks += info.block_count - height;
+                            rc.removed_orphan_conf_height += height - info.block_count;
+                        } else if info.block_count > height {
+                            // Keep `confirmation_height` at the quorum-confirmed `(height, frontier)`
+                            // and seed unconfirmed blocks above `height` for `BacklogScan` + `AEC`.
+                            rsnano_ledger_store::unconfirmed_account_seed(
+                                &account,
+                                info.block_count,
+                            );
                         }
                         rc.repaired_accounts += 1;
                         rc.repaired_blocks += info.block_count;
@@ -3948,18 +3959,32 @@ impl Ledger {
             for &(account, block_count, head, conf_height, frontier) in co_queue.iter() {
                 if !frontier.is_zero() && self.store.block.exists(&frontier) {
                     let cur_info = self.store.account.get(&account);
-                    if let Some(info) = self.heal_account_inner(&account, frontier, cur_info, None) {
+                    if let Some(info) = self.heal_account_inner(&account, frontier, cur_info, None)
+                    {
                         rc.repaired_accounts += 1;
-                        rc.repaired_blocks += info.block_count.saturating_sub(block_count);
-                        if info.block_count > conf_height {
+                        if info.block_count >= block_count {
+                            rc.repaired_blocks += info.block_count - block_count;
+                        } else {
+                            rc.removed_blocks += block_count - info.block_count;
+                        }
+                        if info.block_count < conf_height {
                             self.store.confirmation_height.put(
                                 &account,
-                                &rsnano_core::ConfirmationHeightInfo::new(info.block_count, info.head),
+                                &rsnano_core::ConfirmationHeightInfo::new(
+                                    info.block_count,
+                                    info.head,
+                                ),
                             );
-                            rc.repaired_missing_conf_blocks += info.block_count - conf_height;
+                            rc.removed_orphan_conf_height += conf_height - info.block_count;
+                        } else if info.block_count > conf_height {
+                            rsnano_ledger_store::unconfirmed_account_seed(
+                                &account,
+                                info.block_count,
+                            );
                         }
                     }
                 } else if block_count > 0 && !head.is_zero() && self.store.block.exists(&head) {
+                    // Clamp impossible `conf_height > block_count` down to the verified local `head`.
                     self.store.confirmation_height.put(
                         &account,
                         &rsnano_core::ConfirmationHeightInfo::new(block_count, head),
@@ -3968,14 +3993,44 @@ impl Ledger {
                     rc.bootstrap_accounts.push(account);
                     rc.bootstrap_seeded += 1;
                 } else {
-                    let _ = self.get_healed_account_frontiers(&account);
-                    let new_h = self
-                        .store
-                        .confirmation_height
-                        .get(&account)
-                        .map(|c| c.height)
-                        .unwrap_or(0);
-                    rc.removed_orphan_conf_height += conf_height.saturating_sub(new_h);
+                    let cur_info = self.store.account.get(&account);
+                    let open_blk = cur_info
+                        .as_ref()
+                        .map(|i| i.open_block)
+                        .filter(|h| !h.is_zero() && self.store.block.exists(h));
+                    let healed_opt = open_blk
+                        .and_then(|ob| self.heal_account_inner(&account, ob, cur_info.clone(), None));
+                    if let Some(info) = healed_opt {
+                        rc.repaired_accounts += 1;
+                        if info.block_count >= block_count {
+                            rc.repaired_blocks += info.block_count - block_count;
+                        } else {
+                            rc.removed_blocks += block_count - info.block_count;
+                        }
+                        if info.block_count < conf_height {
+                            self.store.confirmation_height.put(
+                                &account,
+                                &rsnano_core::ConfirmationHeightInfo::new(
+                                    info.block_count,
+                                    info.head,
+                                ),
+                            );
+                            rc.removed_orphan_conf_height += conf_height - info.block_count;
+                        }
+                    } else {
+                        if cur_info.is_some() {
+                            self.store.account.del(&account);
+                            let _ = self.store.cache.account_count.fetch_update(
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                                |a| Some(a.saturating_sub(1)),
+                            );
+                            rc.removed_blocks += block_count;
+                        }
+                        self.store.confirmation_height.del(&account);
+                        rc.removed_orphan_conf_entries += 1;
+                        rc.removed_orphan_conf_height += conf_height;
+                    }
                     rc.repair_failed += 1;
                     rc.bootstrap_accounts.push(account);
                     rc.bootstrap_seeded += 1;
@@ -3986,30 +4041,70 @@ impl Ledger {
         }
         if rc.repair && !rc.missing_conf_queue.is_empty() {
             let mut mqueue = core::mem::take(&mut rc.missing_conf_queue);
-            for &(account, block_count, head, old_conf_height) in mqueue.iter() {
-                let cur_h = self
-                    .store
-                    .confirmation_height
-                    .get(&account)
-                    .map(|c| c.height)
-                    .unwrap_or(0);
-                if cur_h >= block_count {
+            for &(account, block_count, head, frontier) in mqueue.iter() {
+                if !head.is_zero() && self.store.block.exists(&head) {
+                    // Healthy unconfirmed account (`conf_height < block_count` with valid `head`
+                    // on disk). Never force-cement without votes; `unconfirmed_account_seed`
+                    // already queued it for `BacklogScan` + `AEC` quorum confirmation.
                     continue;
                 }
-                if block_count > 0 && self.store.block.exists(&head) {
-                    self.store.confirmation_height.put(
-                        &account,
-                        &rsnano_core::ConfirmationHeightInfo::new(block_count, head),
-                    );
-                    rc.repaired_missing_conf_accounts += 1;
-                    rc.repaired_missing_conf_blocks +=
-                        block_count.saturating_sub(old_conf_height.max(cur_h));
+                // Structural corruption: `AccountInfo.head` is zero or missing from `TABLE_BLOCKS`.
+                let cur_info = self.store.account.get(&account);
+                let fallback = if !frontier.is_zero() && self.store.block.exists(&frontier) {
+                    Some(frontier)
                 } else {
-                    let _ = self.get_healed_account_frontiers(&account);
+                    cur_info
+                        .as_ref()
+                        .map(|i| i.open_block)
+                        .filter(|h| !h.is_zero() && self.store.block.exists(h))
+                };
+                let healed_opt = fallback
+                    .and_then(|start| self.heal_account_inner(&account, start, cur_info.clone(), None));
+                if let Some(info) = healed_opt {
+                    rc.repaired_accounts += 1;
+                    if info.block_count >= block_count {
+                        rc.repaired_blocks += info.block_count - block_count;
+                    } else {
+                        rc.removed_blocks += block_count - info.block_count;
+                    }
+                    if let Some(c) = self.store.confirmation_height.get(&account) {
+                        if info.block_count < c.height {
+                            self.store.confirmation_height.put(
+                                &account,
+                                &rsnano_core::ConfirmationHeightInfo::new(
+                                    info.block_count,
+                                    info.head,
+                                ),
+                            );
+                            rc.removed_orphan_conf_height += c.height - info.block_count;
+                        } else if info.block_count > c.height {
+                            rsnano_ledger_store::unconfirmed_account_seed(
+                                &account,
+                                info.block_count,
+                            );
+                        }
+                    } else if info.block_count > 0 {
+                        rsnano_ledger_store::unconfirmed_account_seed(&account, info.block_count);
+                    }
+                } else {
+                    if cur_info.is_some() {
+                        self.store.account.del(&account);
+                        let _ = self.store.cache.account_count.fetch_update(
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                            |a| Some(a.saturating_sub(1)),
+                        );
+                        rc.removed_blocks += block_count;
+                    }
+                    if let Some(c) = self.store.confirmation_height.get(&account) {
+                        self.store.confirmation_height.del(&account);
+                        rc.removed_orphan_conf_entries += 1;
+                        rc.removed_orphan_conf_height += c.height;
+                    }
                     rc.repair_failed += 1;
-                    rc.bootstrap_accounts.push(account);
-                    rc.bootstrap_seeded += 1;
                 }
+                rc.bootstrap_accounts.push(account);
+                rc.bootstrap_seeded += 1;
             }
             mqueue.clear();
             rc.missing_conf_queue = mqueue;
@@ -4021,30 +4116,41 @@ impl Ledger {
             let now_b = cache.block_count.load(Ordering::SeqCst);
             let now_c = cache.confirmed_count.load(Ordering::SeqCst);
             let now_a = cache.account_count.load(Ordering::SeqCst);
-            // Blocks / confirmations inserted while the scan ran are added back as drift
-            // (bounded by the few blocks inserted during the pass).
+            // Blocks / confirmations / accounts mutated concurrently while the scan ran are
+            // tracked via signed atomic delta `(now - start)`.
             let blocks = clamp(
-                (rc.sum_block_count + rc.repaired_blocks) as i128
-                    + drift(now_b, rc.start_block_count).max(0),
+                rc.sum_block_count as i128
+                    + rc.repaired_blocks as i128
+                    - rc.removed_blocks as i128
+                    + drift(now_b, rc.start_block_count),
             );
             let confirmed = clamp(
-                (rc.sum_conf_height + rc.repaired_missing_conf_blocks) as i128
+                rc.sum_conf_height as i128
+                    + rc.repaired_missing_conf_blocks as i128
                     - rc.removed_orphan_conf_height as i128
-                    + drift(now_c, rc.start_confirmed_count).max(0),
-            );
-            // `heal_account_inner` already incremented `account_count` for repaired accounts.
-            let accounts = clamp(rc.accounts as i128 + drift(now_a, rc.start_account_count).max(0));
-            cache.block_count.store(blocks, Ordering::SeqCst);
-            cache.confirmed_count.store(confirmed, Ordering::SeqCst);
-            cache.account_count.store(accounts, Ordering::SeqCst);
+                    + drift(now_c, rc.start_confirmed_count),
+            )
+            .min(blocks);
+            // `heal_account_inner` / `account.del` already updated `account_count` for repaired rows.
+            let accounts = clamp(rc.accounts as i128 + drift(now_a, rc.start_account_count));
+            if now_b != blocks {
+                cache.block_count.store(blocks, Ordering::SeqCst);
+            }
+            if now_c != confirmed {
+                cache.confirmed_count.store(confirmed, Ordering::SeqCst);
+            }
+            if now_a != accounts {
+                cache.account_count.store(accounts, Ordering::SeqCst);
+            }
             rc.counters_applied = true;
             rc.applied_block_count = blocks;
             rc.applied_confirmed_count = confirmed;
             rc.applied_account_count = accounts;
             tracing::info!(
-                "[recount] repair applied: repaired_accounts={} repaired_blocks={} repaired_conf_accounts={} repaired_conf_blocks={} removed_orphans={} seeded_bootstrap={} failed={} | block_count {} -> {} | confirmed_count {} -> {} | account_count {} -> {}",
+                "[recount] repair applied: repaired_accounts={} repaired_blocks={} removed_blocks={} repaired_conf_accounts={} repaired_conf_blocks={} removed_orphans={} seeded_bootstrap={} failed={} | block_count {} -> {} | confirmed_count {} -> {} | account_count {} -> {}",
                 rc.repaired_accounts,
                 rc.repaired_blocks,
+                rc.removed_blocks,
                 rc.repaired_missing_conf_accounts,
                 rc.repaired_missing_conf_blocks,
                 rc.removed_orphan_conf_entries,
@@ -4453,7 +4559,9 @@ mod slotted_btree_tests {
         );
         assert!(ledger.store.account.get(&account).is_none());
 
-        // Healthy account with an unconfirmed gap (`conf_height = 5 < block_count = 7`) whose head block exists.
+        // Healthy account with an unconfirmed gap (`conf_height = 5 < block_count = 7`) whose head block exists:
+        // must NOT be force-cemented without consensus votes; `confirmation_height` stays at 5 and the
+        // account is seeded into `UnconfirmedAccounts` for `BacklogScan` + `AEC`.
         let other_block = SavedBlock::new_test_instance_with_key(42);
         let other = rsnano_core::Account::from_bytes([0x42; 32]);
         ledger.store.block.put(&other_block);
@@ -4466,6 +4574,20 @@ mod slotted_btree_tests {
             &rsnano_core::ConfirmationHeightInfo::new(5, BlockHash::from(9)),
         );
 
+        // `conf_over` account (`conf_height = 9 > block_count = 4`) whose `head` block exists locally
+        // while `frontier` is missing: clamped down to `(4, co_block.hash())` and queued for bootstrap.
+        let co_block = SavedBlock::new_test_instance_with_key(77);
+        let co_acc = co_block.account();
+        ledger.store.block.put(&co_block);
+        let mut co_info = rsnano_core::AccountInfo::default();
+        co_info.head = co_block.hash();
+        co_info.block_count = 4;
+        ledger.store.account.put(&co_acc, &co_info);
+        ledger.store.confirmation_height.put(
+            &co_acc,
+            &rsnano_core::ConfirmationHeightInfo::new(9, BlockHash::from(888)),
+        );
+
         // Unrecoverable orphan (no account row, and frontier block missing from `TABLE_BLOCKS`):
         // should be removed from `TABLE_CONFIRMATION_HEIGHT` and seeded into `bootstrap_accounts`.
         let missing_orphan = rsnano_core::Account::from_bytes([0x99; 32]);
@@ -4473,6 +4595,9 @@ mod slotted_btree_tests {
             &missing_orphan,
             &rsnano_core::ConfirmationHeightInfo::new(3, BlockHash::from(999)),
         );
+
+        let mut expected_bootstrap = alloc::vec![co_acc, missing_orphan];
+        expected_bootstrap.sort_by_key(|a| *a.as_bytes());
 
         let mut rc = crate::LedgerRecount::new();
         rc.start_repair(&ledger.store, 0);
@@ -4484,23 +4609,29 @@ mod slotted_btree_tests {
         assert_eq!(healed.balance, block.balance());
         assert_eq!(rc.repaired_accounts, 1);
         assert_eq!(rc.repaired_blocks, block.height());
-        assert_eq!(rc.repaired_missing_conf_accounts, 1);
-        assert_eq!(rc.repaired_missing_conf_blocks, 2);
+        assert_eq!(rc.repaired_missing_conf_accounts, 0);
+        assert_eq!(rc.repaired_missing_conf_blocks, 0);
         assert_eq!(rc.removed_orphan_conf_entries, 1);
-        assert_eq!(rc.removed_orphan_conf_height, 3);
-        assert_eq!(rc.bootstrap_seeded, 1);
-        assert_eq!(rc.bootstrap_accounts, alloc::vec![missing_orphan]);
+        assert_eq!(rc.removed_orphan_conf_height, 3 + (9 - 4));
+        assert_eq!(rc.bootstrap_seeded, 2);
+        let mut actual_bootstrap = rc.bootstrap_accounts.clone();
+        actual_bootstrap.sort_by_key(|a| *a.as_bytes());
+        assert_eq!(actual_bootstrap, expected_bootstrap);
         assert!(ledger.store.confirmation_height.get(&missing_orphan).is_none());
         assert_eq!(
             ledger.store.confirmation_height.get(&other),
-            Some(rsnano_core::ConfirmationHeightInfo::new(7, other_block.hash()))
+            Some(rsnano_core::ConfirmationHeightInfo::new(5, BlockHash::from(9)))
+        );
+        assert_eq!(
+            ledger.store.confirmation_height.get(&co_acc),
+            Some(rsnano_core::ConfirmationHeightInfo::new(4, co_block.hash()))
         );
         assert_eq!(rc.repair_failed, 1);
         assert!(rc.counters_applied);
-        assert_eq!(ledger.block_count() as u64, 7 + block.height());
-        assert_eq!(ledger.confirmed_count() as u64, 7 + block.height());
-        // new_null seeds account_count=1; the scan saw 1 account and the repair added 1.
-        assert_eq!(ledger.account_count(), 2);
+        assert_eq!(ledger.block_count() as u64, 7 + 4 + block.height());
+        assert_eq!(ledger.confirmed_count() as u64, 5 + 4 + block.height());
+        // new_null seeds account_count=1; the scan saw 2 accounts (`other`, `co_acc`) and repair added 1 (`account`).
+        assert_eq!(ledger.account_count(), 3);
 
         for i in 0..kernel_common::storage::SHARD_COUNT {
             *kernel_common::storage::SHARDS[i].lock() = None;
