@@ -2002,6 +2002,8 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
     };
 
     let blocks_stored = node.ledger.block_count();
+    let blocks_pruned = node.ledger.pruned_count();
+    let blocks_full = blocks_stored.saturating_sub(blocks_pruned);
     let blocks_confirmed = node.ledger.confirmed_count();
     let unchecked = node.unchecked.len();
     let bpq_len = node.block_processor.try_total_queue_len().unwrap_or(0);
@@ -2140,13 +2142,15 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
 
     let net_cfg = kernel_common::net::get_net_config();
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_create_validator_ms\":{},\"lprof_loop1_ms\":{},\"lprof_loop2_ms\":{},\"lprof_inserter_ms\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"prof_prescan_ms\":{},\"prof_sigwait_ms\":{},\"prof_sighelp_ms\":{},\"prof_sigwait_blocks\":{},\"prof_post_build_ms\":{},\"prof_post_send_ms\":{},\"prof_post_unchecked_ms\":{},\"prof_post_tail_ms\":{},\"crypto_sig_ms_hart\":{},\"crypto_sig_n_hart\":{},\"crypto_vote_ms_hart\":{},\"crypto_msg_ms_hart\":{},\"verify16_calls\":{},\"verify16_lanes\":{},\"verify4_calls\":{},\"verify_scalar_n\":{},\"verify16_enabled\":{},\"hart_mhz\":{},\"insert_prof_ms\":{},\"insert_steals\":{},\"vlog_kb\":{},\"vlog_records\":{},\"vlog_ring_hits\":{},\"vlog_nvme_reads\":{},\"io_flush_n\":{},\"io_flush_ms\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_create_validator_ms\":{},\"lprof_loop1_ms\":{},\"lprof_loop2_ms\":{},\"lprof_inserter_ms\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"prof_prescan_ms\":{},\"prof_sigwait_ms\":{},\"prof_sighelp_ms\":{},\"prof_sigwait_blocks\":{},\"prof_post_build_ms\":{},\"prof_post_send_ms\":{},\"prof_post_unchecked_ms\":{},\"prof_post_tail_ms\":{},\"crypto_sig_ms_hart\":{},\"crypto_sig_n_hart\":{},\"crypto_vote_ms_hart\":{},\"crypto_msg_ms_hart\":{},\"verify16_calls\":{},\"verify16_lanes\":{},\"verify4_calls\":{},\"verify_scalar_n\":{},\"verify16_enabled\":{},\"hart_mhz\":{},\"insert_prof_ms\":{},\"insert_steals\":{},\"vlog_kb\":{},\"vlog_records\":{},\"vlog_ring_hits\":{},\"vlog_nvme_reads\":{},\"io_flush_n\":{},\"io_flush_ms\":{},\"recount\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
         uptime_sec,
         rsnano_core::utils::UnixTimestamp::now().as_u64(),
         blocks_stored,
+        blocks_full,
+        blocks_pruned,
         blocks_confirmed,
         unchecked,
         bpq_len,

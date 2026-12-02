@@ -1,11 +1,12 @@
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use alloc::boxed::Box;
-use core::sync::atomic::{ AtomicBool, Ordering };
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::time::Duration;
 use hashbrown::HashSet;
+use spin::Mutex;
 
-use tracing::info;
+use tracing::{debug, info, warn};
 
 use rsnano_core::{utils::UnixTimestamp, Account, BlockHash};
 use rsnano_ledger::Ledger;
@@ -17,6 +18,40 @@ use crate::{
     wallets::Wallets,
 };
 
+const ONGOING_CHUNK_WRITE_BATCH: usize = 256;
+const ONGOING_CHUNK_READ_BATCH: u64 = 512;
+const PROGRESS_LOG_INTERVAL: usize = 250_000;
+
+struct OngoingPruningState {
+    active: bool,
+    target_finished: bool,
+    bootstrap_weight_reached: bool,
+    last_account: Account,
+    pruning_targets: VecDeque<BlockHash>,
+    exempt_accounts: HashSet<Account>,
+    max_depth: u64,
+    cutoff_time: UnixTimestamp,
+    pruned_in_pass: usize,
+    last_logged_pruned: usize,
+}
+
+impl OngoingPruningState {
+    fn new() -> Self {
+        Self {
+            active: false,
+            target_finished: false,
+            bootstrap_weight_reached: false,
+            last_account: Account::from(1),
+            pruning_targets: VecDeque::new(),
+            exempt_accounts: HashSet::new(),
+            max_depth: u64::MAX,
+            cutoff_time: UnixTimestamp::MAX,
+            pruned_in_pass: 0,
+            last_logged_pruned: 0,
+        }
+    }
+}
+
 pub struct LedgerPruning {
     config: NodeConfig,
     ledger: Arc<Ledger>,
@@ -24,6 +59,8 @@ pub struct LedgerPruning {
     stopped: AtomicBool,
     workers: Arc<dyn ThreadPool>,
     stats: Arc<Stats>,
+    missing_frontiers_skipped: AtomicUsize,
+    ongoing_state: Mutex<OngoingPruningState>,
 }
 
 impl LedgerPruning {
@@ -40,7 +77,13 @@ impl LedgerPruning {
             workers: Arc::new(ThreadPoolImpl::create(1, "Pruning")),
             stats,
             stopped: AtomicBool::new(false),
+            missing_frontiers_skipped: AtomicUsize::new(0),
+            ongoing_state: Mutex::new(OngoingPruningState::new()),
         }
+    }
+
+    pub fn missing_frontiers_skipped(&self) -> usize {
+        self.missing_frontiers_skipped.load(Ordering::Relaxed)
     }
 
     pub fn stop(&self) {
@@ -146,7 +189,7 @@ impl LedgerPruning {
 
         while let Some((account, info)) = it.next() {
             read_operations += 1;
-            if exempt_accounts.contains(&account) {
+            if info.height <= max_depth || exempt_accounts.contains(&account) {
                 if read_operations >= batch_read_size {
                     *last_account = account.inc_or_max();
                     finish_transaction = true;
@@ -164,15 +207,35 @@ impl LedgerPruning {
                         break;
                     }
                 } else {
-                    assert!(depth != 0);
+                    if depth == 0 {
+                        let skipped = self
+                            .missing_frontiers_skipped
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        if skipped <= 4 || skipped % 1024 == 0 {
+                            warn!(
+                                "[pruning] Skipping unhealed confirmation_height frontier {} for account {} (skipped={})",
+                                hash,
+                                account.encode_account(),
+                                skipped
+                            );
+                        } else {
+                            debug!(
+                                "[pruning] Skipping missing frontier {} for account {}",
+                                hash,
+                                account.encode_account()
+                            );
+                        }
+                    }
                     hash = BlockHash::zero();
+                    break;
                 }
                 depth += 1;
                 if depth % 256 == 0 {
                     kernel_common::watchdog::kick();
                 }
             }
-            if !hash.is_zero() {
+            if !hash.is_zero() && !self.ledger.store.pruned.exists(&hash) {
                 pruning_targets.push_back(hash);
             }
             read_operations += depth;
@@ -185,6 +248,115 @@ impl LedgerPruning {
 
         !finish_transaction || last_account.is_zero()
     }
+
+    /// Executes one bounded cooperative chunk (`<= 256` pruned blocks / `<= 512` account reads)
+    /// and returns `Some(next_delay)` when more chunks remain in the current pass, or `None` when
+    /// the pass has completed across all shards.
+    pub fn step_ongoing_pruning(&self) -> Option<Duration> {
+        if self.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        // Yield immediately when the Buffer Pool or background WAL writer needs frame relief so
+        // live block processing, WebSocket broadcasts, and WAL flushes never stall.
+        if kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire)
+            || (kernel_common::storage::bpm::NEED_CHECKPOINT.load(Ordering::Relaxed)
+                && kernel_common::storage::wal::is_wal_bg_pending())
+        {
+            return Some(Duration::from_millis(50));
+        }
+
+        let mut st = self.ongoing_state.lock();
+        if !st.active {
+            let bootstrap_weight_reached =
+                self.ledger.block_count() as u64 >= self.ledger.bootstrap_weight_max_blocks();
+            let max_depth = if self.config.max_pruning_depth != 0 {
+                self.config.max_pruning_depth
+            } else {
+                u64::MAX
+            };
+            let wall_calibrated = rsnano_core::utils::wall_clock_offset_ms() != 0;
+            if bootstrap_weight_reached && max_depth == u64::MAX && !wall_calibrated {
+                // Age-only pruning requires a peer-calibrated Unix wall clock; retry in 15s.
+                return Some(Duration::from_secs(15));
+            }
+            let cutoff_time = if bootstrap_weight_reached && wall_calibrated {
+                UnixTimestamp::now() - Duration::from_secs(self.config.max_pruning_age_s as u64)
+            } else {
+                UnixTimestamp::MAX
+            };
+            st.active = true;
+            st.target_finished = false;
+            st.bootstrap_weight_reached = bootstrap_weight_reached;
+            st.last_account = Account::from(1);
+            st.pruning_targets.clear();
+            st.exempt_accounts = self.build_exempt_accounts();
+            st.max_depth = max_depth;
+            st.cutoff_time = cutoff_time;
+            st.pruned_in_pass = 0;
+            st.last_logged_pruned = 0;
+            self.stats.inc(StatType::Pruning, DetailType::LedgerPruning);
+            info!(
+                "[pruning] Starting cooperative ledger pruning pass (max_depth={}, age_s={})",
+                self.config.max_pruning_depth, self.config.max_pruning_age_s
+            );
+        }
+
+        if st.pruning_targets.len() < ONGOING_CHUNK_WRITE_BATCH && !st.target_finished {
+            self.stats
+                .inc(StatType::Pruning, DetailType::CollectTargets);
+            let mut last_acc = st.last_account;
+            let max_depth = st.max_depth;
+            let cutoff_time = st.cutoff_time;
+            let exempt = st.exempt_accounts.clone();
+            let mut targets = core::mem::take(&mut st.pruning_targets);
+            drop(st);
+
+            let finished = self.collect_ledger_pruning_targets_with_exempt(
+                &mut targets,
+                &mut last_acc,
+                ONGOING_CHUNK_READ_BATCH,
+                max_depth,
+                cutoff_time,
+                &exempt,
+            );
+
+            st = self.ongoing_state.lock();
+            st.pruning_targets = targets;
+            st.last_account = last_acc;
+            st.target_finished = finished;
+        }
+
+        let mut wrote = 0usize;
+        if !st.pruning_targets.is_empty() && !self.stopped.load(Ordering::SeqCst) {
+            let mut targets = core::mem::take(&mut st.pruning_targets);
+            drop(st);
+
+            wrote = self.ledger.prune_batch(&mut targets, ONGOING_CHUNK_WRITE_BATCH);
+
+            st = self.ongoing_state.lock();
+            st.pruning_targets = targets;
+            st.pruned_in_pass += wrote;
+            if st.pruned_in_pass.saturating_sub(st.last_logged_pruned) >= PROGRESS_LOG_INTERVAL {
+                st.last_logged_pruned = st.pruned_in_pass;
+                let total_pruned = self.ledger.pruned_count();
+                let full_remaining = self.ledger.block_count().saturating_sub(total_pruned);
+                info!(
+                    "[pruning] Progress: +{} pruned this pass (total_pruned={}, full_blocks={})",
+                    st.pruned_in_pass, total_pruned, full_remaining
+                );
+            }
+        }
+
+        if wrote != 0 || !st.pruning_targets.is_empty() || !st.target_finished {
+            Some(Duration::from_millis(2))
+        } else {
+            let total_pass = st.pruned_in_pass;
+            st.active = false;
+            st.exempt_accounts.clear();
+            info!("Recently pruned blocks: {}", total_pass);
+            None
+        }
+    }
 }
 
 pub trait LedgerPruningExt {
@@ -195,28 +367,42 @@ pub trait LedgerPruningExt {
 impl LedgerPruningExt for Arc<LedgerPruning> {
     fn start(&self) {
         let self_w = Arc::downgrade(self);
-        self.workers.post(Box::new(move || {
-            if let Some(self_l) = self_w.upgrade() {
-                self_l.ongoing_ledger_pruning();
-            }
-        }));
+        // Delay initial pass by 15s after boot so peer handshakes, WebSocket subscriptions,
+        // `TelemetryAck` wall-clock calibration, and initial `auto_repair` start without contention.
+        self.workers.post_delayed(
+            Duration::from_secs(15),
+            Box::new(move || {
+                if let Some(self_l) = self_w.upgrade() {
+                    self_l.ongoing_ledger_pruning();
+                }
+            }),
+        );
     }
 
     fn ongoing_ledger_pruning(&self) {
-        let bootstrap_weight_reached =
-            self.ledger.block_count() as u64 >= self.ledger.bootstrap_weight_max_blocks();
-        self.ledger_pruning(2 * 1024, bootstrap_weight_reached);
-        let ledger_pruning_interval = if bootstrap_weight_reached {
-            Duration::from_secs(self.config.max_pruning_age_s as u64)
-        } else {
-            Duration::from_secs(core::cmp::min(self.config.max_pruning_age_s as u64, 15 * 60))
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let next_delay = match self.step_ongoing_pruning() {
+            Some(step_delay) => step_delay,
+            None => {
+                let bootstrap_weight_reached =
+                    self.ledger.block_count() as u64 >= self.ledger.bootstrap_weight_max_blocks();
+                if bootstrap_weight_reached {
+                    Duration::from_secs((self.config.max_pruning_age_s as u64).max(1))
+                } else {
+                    Duration::from_secs(
+                        core::cmp::min(self.config.max_pruning_age_s as u64, 15 * 60).max(1),
+                    )
+                }
+            }
         };
         let node_w = Arc::downgrade(self);
         self.workers.post_delayed(
-            ledger_pruning_interval,
+            next_delay,
             Box::new(move || {
                 if let Some(node) = node_w.upgrade() {
-                    node.ongoing_ledger_pruning()
+                    node.ongoing_ledger_pruning();
                 }
             }),
         );
@@ -361,6 +547,91 @@ mod tests {
         assert!(ledger.store.block.get(&stealth_b1.hash()).is_some());
         assert!(!ledger.store.pruned.exists(&stealth_b1.hash()));
         assert!(ledger.store.block.get(&stealth_b2.hash()).is_some());
+
+        *WALLET_SHARD.lock() = None;
+        for i in 0..SHARD_COUNT {
+            *SHARDS[i].lock() = None;
+        }
+    }
+
+    #[test]
+    fn missing_frontier_at_depth_zero_does_not_panic_and_chunked_pruning_converges() {
+        let _storage_guard = crate::wallets::TEST_STORAGE_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(32)));
+        for i in 0..SHARD_COUNT {
+            let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 64);
+            *SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+        *WALLET_SHARD.lock() = None;
+        init_wallet_storage(storage.clone());
+
+        let wallets = Arc::new(Wallets::new_null());
+        let ledger = wallets.ledger.clone();
+        ledger.enable_pruning();
+
+        let torn_acc = PrivateKey::from_bytes(&[0x01; 32]).account();
+        ledger.store.confirmation_height.put(
+            &torn_acc,
+            &ConfirmationHeightInfo::new(5, BlockHash::from(0xBAD0_F00D_1234_5678u64)),
+        );
+
+        let healthy_key = PrivateKey::from_bytes(&[0x77; 32]);
+        let healthy_acc = healthy_key.account();
+        let mut chain = alloc::vec::Vec::new();
+        let mut prev = BlockHash::zero();
+        for h in 1..=8u64 {
+            let blk = make_saved_block(&healthy_key, prev, Amount::nano((100 - h) as u128), h, 100);
+            prev = blk.hash();
+            ledger.store.block.put(&blk);
+            chain.push(blk);
+        }
+        ledger.store.confirmation_height.put(
+            &healthy_acc,
+            &ConfirmationHeightInfo::new(8, chain[7].hash()),
+        );
+
+        let mut config = NodeConfig::default();
+        config.max_pruning_depth = 1;
+        config.max_pruning_age_s = 172_800;
+
+        let stats = Arc::new(Stats::default());
+        let pruning = LedgerPruning::new(config, ledger.clone(), wallets.clone(), stats);
+
+        while pruning.step_ongoing_pruning().is_some() {}
+
+        assert_eq!(pruning.missing_frontiers_skipped(), 1);
+        for h in 0..7usize {
+            assert!(
+                ledger.store.block.get(&chain[h].hash()).is_none(),
+                "ancestor {} should be pruned",
+                h + 1
+            );
+            assert!(ledger.store.pruned.exists(&chain[h].hash()));
+        }
+        assert!(ledger.store.block.get(&chain[7].hash()).is_some());
+        assert!(!ledger.store.pruned.exists(&chain[7].hash()));
+
+        let k2 = PrivateKey::from_bytes(&[0x88; 32]);
+        let mut chain2 = alloc::vec::Vec::new();
+        let mut p2 = BlockHash::zero();
+        for h in 1..=6u64 {
+            let blk = make_saved_block(&k2, p2, Amount::nano((50 - h) as u128), h, 100);
+            p2 = blk.hash();
+            ledger.store.block.put(&blk);
+            chain2.push(blk);
+        }
+        let mut targets = VecDeque::new();
+        targets.push_back(chain2[4].hash());
+        assert_eq!(ledger.prune_batch(&mut targets, 2), 2);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(ledger.prune_batch(&mut targets, 2), 2);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(ledger.prune_batch(&mut targets, 2), 1);
+        assert!(targets.is_empty());
+        for h in 0..5usize {
+            assert!(ledger.store.pruned.exists(&chain2[h].hash()));
+        }
+        assert!(ledger.store.block.get(&chain2[5].hash()).is_some());
 
         *WALLET_SHARD.lock() = None;
         for i in 0..SHARD_COUNT {

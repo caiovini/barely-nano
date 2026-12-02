@@ -2047,11 +2047,17 @@ impl Ledger {
 
     pub fn prune_batch(&self, targets: &mut VecDeque<BlockHash>, batch_size: usize) -> usize {
         let mut transaction_write_count = 0;
-        if !targets.is_empty() {
-            while !targets.is_empty() && transaction_write_count < batch_size {
-                let pruning_hash = targets.front().unwrap();
-                let account_pruned_count = self.pruning_action(pruning_hash, batch_size as u64);
-                transaction_write_count += account_pruned_count as usize;
+        let max_batch = batch_size.max(1);
+        while !targets.is_empty() && transaction_write_count < max_batch {
+            let remaining = (max_batch - transaction_write_count) as u64;
+            let pruning_hash = *targets.front().unwrap();
+            let (account_pruned_count, next_hash) =
+                self.pruning_action_bounded(&pruning_hash, remaining);
+            transaction_write_count += account_pruned_count as usize;
+            if !next_hash.is_zero() {
+                *targets.front_mut().unwrap() = next_hash;
+                break;
+            } else {
                 targets.pop_front();
             }
         }
@@ -2059,17 +2065,29 @@ impl Ledger {
     }
 
     pub fn prune_one(&self, target: &BlockHash, batch_size: usize) -> usize {
-        self.pruning_action(target, batch_size as u64) as usize
+        let mut targets = VecDeque::new();
+        targets.push_back(*target);
+        let mut total = 0;
+        let step = batch_size.max(1);
+        while !targets.is_empty() {
+            let n = self.prune_batch(&mut targets, step);
+            total += n;
+            if n == 0 {
+                break;
+            }
+        }
+        total
     }
 
-    fn pruning_action(&self, hash: &BlockHash, _batch_size: u64) -> u64 {
+    fn pruning_action_bounded(&self, hash: &BlockHash, max_blocks: u64) -> (u64, BlockHash) {
         self.stats.inc(StatType::Pruning, DetailType::PruningTarget);
+        let limit = max_blocks.max(1);
         let mut pruned_count = 0;
         let mut hash = *hash;
         let genesis_hash = self.constants.genesis_block.hash();
         let any = OwningAnySet::new(&self.store, &self.constants);
 
-        while !hash.is_zero() && hash != genesis_hash {
+        while !hash.is_zero() && hash != genesis_hash && pruned_count < limit {
             if let Some(block) = any.get_block(&hash) {
                 self.store.block.del(&hash);
                 self.store.pruned.put(&hash);
@@ -2077,7 +2095,7 @@ impl Ledger {
                 pruned_count += 1;
                 // `store.block.del` decrements `cache.block_count`; restore it because in
                 // RSNano `cache.block_count` is total blocks (`unpruned + pruned`), while
-                // `store.block.count()` is `cache.block_count - cache.pruned_count`.
+                // `store.block.count()` is `cache.block.count() - cache.pruned_count`.
                 self.store.cache.block_count.fetch_add(1, Ordering::SeqCst);
                 self.store.cache.pruned_count.fetch_add(1, Ordering::SeqCst);
                 if pruned_count % 256 == 0 {
@@ -2085,15 +2103,23 @@ impl Ledger {
                 }
             } else if self.store.pruned.exists(&hash) {
                 hash = BlockHash::zero();
+                break;
             } else {
+                hash = BlockHash::zero();
                 break;
             }
         }
 
+        let continuation = if !hash.is_zero() && hash != genesis_hash {
+            hash
+        } else {
+            BlockHash::zero()
+        };
+
         self.stats
             .add(StatType::Pruning, DetailType::PrunedCount, pruned_count);
 
-        pruned_count
+        (pruned_count, continuation)
     }
 
     pub fn roll_back(&self, block: &BlockHash) -> Result<usize, RollbackError> {
