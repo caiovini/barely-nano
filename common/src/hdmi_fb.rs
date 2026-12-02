@@ -3,9 +3,33 @@
 //!
 //! Renders a high-contrast 32-bpp XRGB8888 hardware dashboard directly into the U-Boot
 //! SimpleFB / DPU HDMI framebuffer (`uboot::video_get_fb()`, `video_get_xsize()`,
-//! `video_get_ysize()`) and flushes cache lines via `uboot::video_sync_all()`.
+//! `video_get_ysize()`) and cleans CPU D-cache lines directly via RISC-V `Zicbom` `cbo.clean`
+//! without calling into U-Boot at runtime.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[inline]
+fn flush_fb_dcache(fb: usize, bytes: usize) {
+    if fb == 0 || bytes == 0 {
+        return;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        const LINE: usize = 64;
+        let start = fb & !(LINE - 1);
+        let end = (fb.saturating_add(bytes).saturating_add(LINE - 1)) & !(LINE - 1);
+        let mut cur = start;
+        // SAFETY: `cbo.clean 0(rs1)` writes back dirty CPU cache lines to LPDDR5 DRAM for DPU scanout
+        // without invalidating or touching U-Boot global state.
+        unsafe {
+            while cur < end {
+                core::arch::asm!("cbo.clean 0({0})", in(reg) cur, options(nostack, preserves_flags));
+                cur += LINE;
+            }
+            core::arch::asm!("fence rw, rw", options(nostack, preserves_flags));
+        }
+    }
+}
 
 static FB_ADDR: AtomicUsize = AtomicUsize::new(0);
 static FB_WIDTH: AtomicUsize = AtomicUsize::new(0);
@@ -140,7 +164,7 @@ pub fn init() -> bool {
             COL_ACCENT,
         );
     }
-    crate::uboot::video_sync_all();
+    flush_fb_dcache(fb, w.saturating_mul(h).saturating_mul(4));
     tracing::info!("[hdmi_fb] Initialized Waveshare HDMI SimpleFB ({}x{} @ {:#x})", w, h, fb);
     true
 }
@@ -161,7 +185,7 @@ pub fn show_lines(lines: &[&[u8]; 4]) {
             draw_text(ptr, w, w, h, 28, 80 + idx * 30, line, 2, COL_TEXT);
         }
     }
-    crate::uboot::video_sync_all();
+    flush_fb_dcache(fb, w.saturating_mul(h.min(220)).saturating_mul(4));
 }
 
 /// Update the HDMI display with concise node status metrics (drop-in replacement for `oled::update_status`).
@@ -257,14 +281,21 @@ pub fn update_dashboard(
         let _ = fmt_usize(aec, &mut line3[p2 + 9..64]);
         draw_text(ptr, w, w, h, 32, 168, &line3, 2, COL_MUTED);
 
-        // Row 4: 64-Shard Buffer Pool (12 GB High DRAM) + Heap (3 GB) + NVMe DB Size
+        // Row 4: 64-Shard Buffer Pool (High DRAM) + Heap (3 GB) + NVMe DB Size
         let mut line4 = [b' '; 64];
         line4[0..9].copy_from_slice(b"64S BPM: ");
         let n = fmt_usize(bpm_mb, &mut line4[9..17]);
-        let p = 9 + n;
-        line4[p..p + 18].copy_from_slice(b"/12288 MB | HEAP: ");
-        let n2 = fmt_usize(heap_mb, &mut line4[p + 18..p + 26]);
-        let p2 = p + 18 + n2;
+        let mut p = 9 + n;
+        line4[p] = b'/';
+        p += 1;
+        let target_mb = (crate::storage::SHARD_COUNT
+            * crate::soc::HIGH_DRAM_TARGET_FRAMES
+            * crate::storage::bpm::BLOCK_SIZE)
+            / (1024 * 1024);
+        p += fmt_usize(target_mb, &mut line4[p..p + 8]);
+        line4[p..p + 12].copy_from_slice(b" MB | HEAP: ");
+        let n2 = fmt_usize(heap_mb, &mut line4[p + 12..p + 20]);
+        let p2 = p + 12 + n2;
         line4[p2..p2 + 16].copy_from_slice(b"/3072 MB | NVME:");
         let db_mb = db_kb / 1024;
         let n3 = fmt_usize(db_mb, &mut line4[p2 + 17..61]);
@@ -288,7 +319,7 @@ pub fn update_dashboard(
         );
     }
 
-    crate::uboot::video_sync_all();
+    flush_fb_dcache(fb, w.saturating_mul(h.min(280)).saturating_mul(4));
 }
 
 fn glyph_5x7(ch: u8) -> [u8; 5] {

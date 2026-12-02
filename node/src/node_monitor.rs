@@ -116,7 +116,7 @@ impl NodeMonitor {
             } else {
                 (0, 0, 0, 0)
             };
-        let bp_queue = self.block_processor.total_queue_len();
+        let bp_queue = self.block_processor.try_total_queue_len().unwrap_or(0);
         let _bp_progress = self.block_processor.total_processed();
         let _peer_count = channels.total;
 

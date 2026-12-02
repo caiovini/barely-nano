@@ -27,7 +27,9 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 /// Maximum number of keys a single slotted B-Tree node may hold.
-pub const MAX_KEYS: usize = 64;
+/// Raised from `64` to `128` for `SHARDSH5` (`9 B` / `41 B` VLOG block pointers & `35 B` compact
+/// pending entries) so 4 KB leaves pack up to `~80` keys (`~70%` random fill instead of `40%`).
+pub const MAX_KEYS: usize = 128;
 /// Logical key size passed by callers (`1` byte table ID + `64` bytes key).
 pub const KEY_SIZE: usize = 65;
 /// Maximum value size in bytes (`SavedBlock` max 235B + 32B embedded successor = 267B).
@@ -226,6 +228,20 @@ fn page_usable_free(data: &[u8; BLOCK_SIZE]) -> usize {
 #[inline(always)]
 fn page_is_full(data: &[u8; BLOCK_SIZE]) -> bool {
     page_num_keys(data) >= MAX_KEYS || page_usable_free(data) < MAX_INSERT_BYTES
+}
+
+#[inline(always)]
+fn page_is_full_for_insert(data: &[u8; BLOCK_SIZE], leaf_need: usize) -> bool {
+    let nk = page_num_keys(data);
+    if nk >= MAX_KEYS {
+        return true;
+    }
+    let need = if page_is_leaf(data) {
+        leaf_need
+    } else {
+        MAX_INSERT_BYTES
+    };
+    page_usable_free(data) < need
 }
 
 /// Ensures that `data` has its inline SoA `u32` key-head directory (`PAGE_FLAG_SOA`) populated.
@@ -1076,6 +1092,75 @@ impl BTree {
         }
     }
 
+    /// Walks resident internal nodes from `root_page_id` without pinning or I/O, refreshing
+    /// `ref_count = 4` on every traversed internal node so subsequent batch leaf prefetches never
+    /// evict active routing nodes. Returns `Some(missing_page_id)` if the path hits a non-resident
+    /// page, or `None` if every page along the path is already resident in `BufferPool`.
+    #[inline]
+    pub fn resolve_first_missing_page(&mut self, key: &[u8; KEY_SIZE]) -> Option<usize> {
+        let target_head = key_head(key);
+        let mut cur = self.meta.root_page_id as usize;
+        for _ in 0..8 {
+            let Some(data) = self.bpm.peek_and_touch_internal(cur) else {
+                return Some(cur);
+            };
+            if page_is_leaf(data) {
+                return None;
+            }
+            let (lb, equal) = page_lower_bound(data, key, target_head);
+            if equal {
+                return None;
+            }
+            cur = page_get_child(data, lb) as usize;
+        }
+        None
+    }
+
+    /// Resolves non-resident target B-Tree pages for `count` keys purely in RAM and prefetches
+    /// them in `QD <= 63` NVMe scatter bursts (`BufferPool::prefetch_pages_batch`) with zero heap
+    /// allocation. Keys with `k[0] == 0` are skipped (allowing callers to elide Bloom-miss or
+    /// hot-cached keys in place), and exits in O(1) (`0` overhead) when 100% of allocated B-Tree
+    /// pages fit in DRAM.
+    pub fn prefetch_keys_iter<F>(&mut self, count: usize, mut key_at: F)
+    where
+        F: FnMut(usize) -> [u8; KEY_SIZE],
+    {
+        if count <= 1 {
+            return;
+        }
+        let cached = self.bpm.cached_page_count();
+        if (self.meta.next_free_page as usize) <= cached && cached < self.bpm.target_frames() {
+            return;
+        }
+        let mut pids = [0usize; 128];
+        let mut start = 0usize;
+        while start < count {
+            let end = (start + 128).min(count);
+            // In steady state all internal routing nodes (`prio = 4`) are already resident in RAM,
+            // so pass 0 loads only leaf pages (`prefetch_pages_batch` returns `false`) and breaks
+            // immediately after a single pass. If cold internal routing nodes are encountered (e.g.
+            // right after boot on an existing multi-level NVMe ledger), up to 6 passes walk down
+            // `root -> L1 -> L2 -> L3 -> leaf`.
+            for _ in 0..6 {
+                let mut n_miss = 0usize;
+                for idx in start..end {
+                    let k = key_at(idx);
+                    if k[0] == 0 {
+                        continue;
+                    }
+                    if let Some(pid) = self.resolve_first_missing_page(&k) {
+                        pids[n_miss] = pid;
+                        n_miss += 1;
+                    }
+                }
+                if n_miss == 0 || !self.bpm.prefetch_pages_batch(&mut pids[..n_miss]) {
+                    break;
+                }
+            }
+            start = end;
+        }
+    }
+
     /// Walks resident internal nodes from the root without pinning or I/O and issues a
     /// `Zicbop` write-intent prefetch (`prefetch.w`) on the deepest resident child/leaf page.
     #[inline]
@@ -1303,12 +1388,17 @@ impl BTree {
             return is_new;
         }
 
+        let target_head = key_head(&key);
+        let k_slice = key_compact_slice(&key);
+        let leaf_need =
+            (8 + 3 + k_slice.len() + value.len().min(VALUE_SIZE) + 32).min(MAX_INSERT_BYTES);
+
         let root_id = self.meta.root_page_id;
         let mut cur_id = root_id;
         let root_full = {
             let guard = self.bpm.fetch_page(root_id as usize).unwrap();
             let _ = page_ensure_soa(guard.data_cache_mut());
-            page_is_full(guard.data())
+            page_is_full_for_insert(guard.data(), leaf_need)
         };
 
         if root_full {
@@ -1333,9 +1423,6 @@ impl BTree {
             self.save_meta();
             cur_id = new_root_id;
         }
-
-        let target_head = key_head(&key);
-        let k_slice = key_compact_slice(&key);
 
         loop {
             let mut cur_guard = self.bpm.fetch_page(cur_id as usize).unwrap();
@@ -1371,7 +1458,7 @@ impl BTree {
             let child_full = {
                 let child_guard = self.bpm.fetch_page(child_id as usize).unwrap();
                 let _ = page_ensure_soa(child_guard.data_cache_mut());
-                page_is_full(child_guard.data())
+                page_is_full_for_insert(child_guard.data(), leaf_need)
             };
             if child_full {
                 let (mid_key, new_child_id) = self.split_child_in_place(cur_id, lb, child_id);

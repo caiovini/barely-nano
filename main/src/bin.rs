@@ -52,6 +52,15 @@ impl InterruptSafeAllocator {
         total
     }
 
+    fn try_slab_cached_bytes() -> Option<usize> {
+        let mut total = 0usize;
+        for c in 0..SLAB_FREE.len() {
+            let g = SLAB_FREE[c].0.try_lock()?;
+            total += g.1 * (64usize << c);
+        }
+        Some(total)
+    }
+
     /// Prints allocator state after a final allocation failure (slabs already drained), so the
     /// post-mortem in orpi.log shows whether the heap is exhausted or just fragmented.
     /// Uses only the UART (no allocation) and `try_lock`, so it cannot deadlock or recurse.
@@ -186,6 +195,48 @@ static MON_HEAP_USED_MB: AtomicUsize = AtomicUsize::new(0);
 static MON_HEAP_FREE_MB: AtomicUsize = AtomicUsize::new(0);
 static MON_SLAB_MB: AtomicUsize = AtomicUsize::new(0);
 static BOOT_MTIME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[repr(C, align(64))]
+struct HartDiagSlot {
+    last_tick: core::sync::atomic::AtomicU64,
+    stage: AtomicUsize,
+}
+
+impl HartDiagSlot {
+    const fn new() -> Self {
+        Self {
+            last_tick: core::sync::atomic::AtomicU64::new(0),
+            stage: AtomicUsize::new(0),
+        }
+    }
+}
+
+static HART_DIAG: [HartDiagSlot; 16] = [const { HartDiagSlot::new() }; 16];
+
+#[inline(always)]
+fn hart_beat(hart_id: usize, mtime: u64, stage: usize) {
+    if hart_id < 16 {
+        let slot = &HART_DIAG[hart_id];
+        let prev = slot.last_tick.load(Ordering::Relaxed);
+        // Throttle L1/L2 dirty stores to ~50 Hz (20 ms) per hart to eliminate cross-cluster
+        // CCI-550 coherence traffic while keeping the 5,000 ms `[STALL-DIAG]` detector accurate.
+        if prev == 0 || mtime.wrapping_sub(prev) >= CLINT_FREQ / 50 {
+            slot.last_tick.store(mtime, Ordering::Relaxed);
+        }
+        if slot.stage.load(Ordering::Relaxed) != stage {
+            slot.stage.store(stage, Ordering::Relaxed);
+        }
+    }
+}
+
+#[inline(always)]
+fn hart_stage(hart_id: usize, stage: usize) {
+    if hart_id < 16 {
+        let slot = &HART_DIAG[hart_id];
+        if slot.stage.load(Ordering::Relaxed) != stage {
+            slot.stage.store(stage, Ordering::Relaxed);
+        }
+    }
+}
 static HEAP_MAGIC: AtomicUsize = AtomicUsize::new(0);
 const MAGIC_VAL: usize = 0xACE1FEED;
 static NODE: spin::Mutex<Option<NodeWrapper>> = spin::Mutex::new(None);
@@ -525,6 +576,22 @@ fn boot_hart_main(hart_id: usize) {
         uart::print_no_lock(b"\n");
     }
 
+    if let Some((old_x100_mv, new_x100_mv, a100_mv)) =
+        kernel_common::pmic_wdt::align_k3_vdd_x100_950mv()
+    {
+        let _guard = uart::UART_LOCK.lock();
+        uart::print_no_lock(b"[boot] au4562 vdd_x100: ");
+        uart::print_usize_no_lock(old_x100_mv as usize);
+        uart::print_no_lock(b"mV -> ");
+        uart::print_usize_no_lock(new_x100_mv as usize);
+        uart::print_no_lock(b"mV (vdd_a100=");
+        uart::print_usize_no_lock(a100_mv as usize);
+        uart::print_no_lock(b"mV)\n");
+    } else {
+        let _guard = uart::UART_LOCK.lock();
+        uart::print_no_lock(b"[boot] au4562 vdd_x100: skipped\n");
+    }
+
     let seed = kernel_common::sbi::get_time();
     rsnano_nullable_random::set_seed(seed);
 
@@ -657,10 +724,6 @@ fn boot_hart_main(hart_id: usize) {
             *kernel_common::net::NET.lock() = Some(ctx);
         }
 
-        kernel_common::uart::print(b"[boot] storage init starting...\n");
-        kernel_common::storage::init_uboot_blk();
-        kernel_common::uart::print(b"[boot] storage init ok\n");
-
         let wipe_requested = daemon_toml
             .bare_metal
             .as_ref()
@@ -670,16 +733,9 @@ fn boot_hart_main(hart_id: usize) {
         #[cfg(feature = "block-test")]
         let wipe_requested = true;
 
-        if wipe_requested {
-            tracing::warn!("[storage] Wiping all B-Tree shards to start from zero...");
-            for i in 0..kernel_common::storage::SHARD_COUNT {
-                if let Some(db) = kernel_common::storage::SHARDS[i].lock().as_mut() {
-                    db.wipe();
-                }
-            }
-            kernel_common::storage::flush_all_shards();
-            tracing::info!("[storage] All B-Tree shards wiped and flushed to NVMe.");
-        }
+        kernel_common::uart::print(b"[boot] storage init starting...\n");
+        kernel_common::storage::init_uboot_blk_with_wipe(wipe_requested);
+        kernel_common::uart::print(b"[boot] storage init ok\n");
 
         let exec = kernel_common::async_rt::Executor::new();
         kernel_common::async_rt::set_global_executor(exec.clone());
@@ -1028,7 +1084,7 @@ fn adaptive_pause_backoff(worked: bool, idle_spins: &mut u32) {
             // delaying subsequent instruction decode and suppressing interconnect thrashing.
             core::hint::spin_loop();
         }
-        if *idle_spins < 64 {
+        if *idle_spins < 2048 {
             *idle_spins <<= 1;
         }
     }
@@ -1044,21 +1100,40 @@ fn run_consensus_and_elections_loop(
     let mut last_watchdog = kernel_common::clint::mtime();
     let mut last_aec_voter_tick = kernel_common::clint::mtime();
     let mut last_scheduler_tick = kernel_common::clint::mtime();
+    let mut last_online_weight_tick = kernel_common::clint::mtime();
+    let mut last_rep_tel_tick = kernel_common::clint::mtime();
     let loop_start = kernel_common::clint::mtime();
     let mut last_recount_step = kernel_common::clint::mtime();
     let mut iterations = 0;
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0x40);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::kick();
             last_watchdog = mtime;
+        }
+
+        if mtime - last_online_weight_tick > seconds(2) {
+            hart_stage(hart_id, 0x45);
+            if let Some(mut guard) = node_arc.online_weight_calculation.try_lock() {
+                let cancel_token = rsnano_core::utils::CancellationToken::new();
+                guard.tick(&cancel_token);
+            }
+            last_online_weight_tick = mtime;
+        }
+
+        if mtime - last_rep_tel_tick > seconds(15) {
+            hart_stage(hart_id, 0x46);
+            node_arc.tick_rep_and_telemetry();
+            last_rep_tel_tick = mtime;
         }
 
         // 0. Read-only diagnostic ledger recount & initial unconfirmed index seeding
         //    (starts 10s after boot, 1024 accounts / 5ms).
         //    Never writes to the store or the cached counters unless triggered via /api/recount_repair.
         if mtime - last_recount_step > millis(5) && mtime - loop_start > seconds(10) {
+            hart_stage(hart_id, 0x41);
             let mut to_bootstrap = alloc::vec::Vec::new();
             if let Some(mut rc) = rsnano_ledger::LEDGER_RECOUNT.try_lock() {
                 if !rc.started {
@@ -1095,6 +1170,7 @@ fn run_consensus_and_elections_loop(
 
         // 1. Drive AEC voter and ticker every 300ms (matching RSNano's aec_loop_interval)
         if mtime - last_aec_voter_tick > millis(300) {
+            hart_stage(hart_id, 0x42);
             let mut aec_voter = node_arc.aec_voter.lock();
             let mut aec_ticker = node_arc.aec_ticker.lock();
             let cancel_token = rsnano_core::utils::CancellationToken::new();
@@ -1116,6 +1192,7 @@ fn run_consensus_and_elections_loop(
         let mut worked = false;
 
         // 2. Drive priority & periodic election schedulers (co-located in Cluster 1 L2)
+        hart_stage(hart_id, 0x43);
         if node_arc.election_schedulers.priority.run_if_notified() {
             worked = true;
         }
@@ -1181,6 +1258,7 @@ fn run_vote_processor_loop(
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0x01);
 
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::heartbeat_hart0(mtime);
@@ -1246,6 +1324,7 @@ fn run_message_processor_loop(
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0x20);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::kick();
             last_watchdog = mtime;
@@ -1313,6 +1392,7 @@ fn run_unchecked_and_bootstrap_loop(
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0x30);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::kick();
             last_watchdog = mtime;
@@ -1383,6 +1463,10 @@ fn run_a100_crypto_worker_loop(
         "[boot] Hart {}: A100 VLEN=1024 16-Way Vector Crypto Worker loop enter",
         hart_id
     );
+    if hart_id == 14 {
+        kernel_common::storage::wal::set_wal_bg_dedicated_hart(true);
+        kernel_common::storage::wal::set_wal_bg_online(true);
+    }
     if hart_id == 8 {
         let b2_fail = rsnano_sha::blake2b::self_test();
         let ed_fail = rsnano_sha::ed25519::self_test();
@@ -1408,6 +1492,7 @@ fn run_a100_crypto_worker_loop(
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0x80);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::kick();
             last_watchdog = mtime;
@@ -1442,7 +1527,17 @@ fn run_a100_crypto_worker_loop(
             }
         }
 
-        // 2. Consensus ConfirmAck 16-way vote hashing & Ed25519 pre-verification for Hart 0
+        // 2. Dedicated background NVMe WAL + VLOG tail + Home-Page DMA Flush on Hart 14
+        // (runs on exclusive NVMe Queue 3 while Harts 5, 6, 7 stay 100% in 3-stripe mode).
+        if hart_id == 14 {
+            hart_stage(hart_id, 0x82);
+            if kernel_common::storage::wal::try_run_wal_bg_flush() {
+                worked = true;
+            }
+            hart_stage(hart_id, 0x80);
+        }
+
+        // 3. Consensus ConfirmAck 16-way vote hashing & Ed25519 pre-verification for Hart 0
         if node_arc.vote_processor.has_unverified_work() {
             for _ in 0..4 {
                 let t_vote = kernel_common::clint::mtime();
@@ -1492,7 +1587,34 @@ fn run_a100_crypto_worker_loop(
         }
 
         let _ = &exec;
-        adaptive_pause_backoff(worked, &mut idle_spins);
+        if worked {
+            idle_spins = 1;
+        } else {
+            // Sub-microsecond (`64 * pause`) wake granularity when crypto work arrives, while
+            // letting all 7 A100 VLEN=1024 workers settle into deep `zihintpause` backoff (up to
+            // `4096 * pause`) during NVMe-bound out-of-core I/O to minimize Cluster 2/3 VRM power.
+            let mut rem = idle_spins;
+            while rem > 0 {
+                let chunk = rem.min(64);
+                for _ in 0..chunk {
+                    core::hint::spin_loop();
+                }
+                rem -= chunk;
+                if rem > 0
+                    && (node_arc.signature_checker.has_sync_tasks()
+                        || (hart_id == 14 && kernel_common::storage::wal::is_wal_bg_pending())
+                        || !node_arc.signature_checker.is_empty_relaxed()
+                        || node_arc.vote_processor.has_unverified_work()
+                        || rsnano_node::work_has_active_job())
+                {
+                    idle_spins = 1;
+                    break;
+                }
+            }
+            if idle_spins < 4096 {
+                idle_spins <<= 1;
+            }
+        }
         iterations += 1;
     }
 }
@@ -1512,6 +1634,7 @@ fn run_ledger_b_loop(
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0x50);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::kick();
             last_watchdog = mtime;
@@ -1532,12 +1655,15 @@ fn run_ledger_b_loop(
         // 1. Highest priority: execute Stripe 1 (Shards 21..42) B-Tree mutations & WAL segments 32..64
         // in parallel with Hart 6 (Stripe 0: Shards 0..21) and Hart 7 (Stripe 2: Shards 42..64)
         // across Cluster 1's shared 2 MB L2 cache.
+        hart_stage(hart_id, 0x51);
         while rsnano_ledger::try_run_ledger_b_job() {
             worked = true;
         }
+        hart_stage(hart_id, 0x52);
         if kernel_common::storage::wal::try_run_wal_b_job() {
             worked = true;
         }
+        hart_stage(hart_id, 0x50);
 
         let _ = (&node_arc, hart_id);
         kernel_common::uboot::eth_check_tx_stall();
@@ -1566,9 +1692,8 @@ fn run_ledger_c_and_wal_loop(
     exec: kernel_common::async_rt::Executor,
     hart_id: usize,
 ) -> ! {
-    tracing::debug!("[boot] Hart 7: Ledger-C (Stripe 2 Shards 42..64) & NVMe WAL DMA Flush loop enter");
+    tracing::debug!("[boot] Hart 7: Dedicated Ledger-C (Stripe 2 Shards 42..64) loop enter");
     rsnano_ledger::set_ledger_c_online(true);
-    kernel_common::storage::wal::set_wal_bg_online(true);
 
     let mut last_heartbeat = kernel_common::clint::mtime();
     let mut last_watchdog = kernel_common::clint::mtime();
@@ -1577,6 +1702,7 @@ fn run_ledger_c_and_wal_loop(
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0x70);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::kick();
             last_watchdog = mtime;
@@ -1584,7 +1710,7 @@ fn run_ledger_c_and_wal_loop(
 
         if mtime - last_heartbeat > seconds(10) {
             tracing::debug!(
-                "[heartbeat] Hart 7 (Ledger-C+WAL) | Iters: {} | Stripe2_Batches: {}",
+                "[heartbeat] Hart 7 (Ledger-C) | Iters: {} | Stripe2_Batches: {}",
                 iterations,
                 rsnano_ledger::LEDGER_C_JOBS_COMPLETED.load(Ordering::Relaxed)
             );
@@ -1595,18 +1721,14 @@ fn run_ledger_c_and_wal_loop(
         let mut worked = false;
 
         // 1. Highest priority: execute Stripe 2 (Shards 42..64) B-Tree mutations in Cluster 1's 2 MB L2
+        hart_stage(hart_id, 0x71);
         while rsnano_ledger::try_run_ledger_c_job() {
             worked = true;
         }
 
-        // 2. Background NVMe WAL + Home-Page DMA Flush
-        if kernel_common::storage::wal::try_run_wal_bg_flush() {
-            worked = true;
-            while rsnano_ledger::try_run_ledger_c_job() {}
-        }
-
-        // 3. Periodic non-blocking NVMe Free-List & Buffer Pool excess frame reclamation
+        // 2. Periodic non-blocking NVMe Free-List & Buffer Pool excess frame reclamation
         if mtime - last_cleanup > seconds(2) {
+            hart_stage(hart_id, 0x73);
             for i in 0..kernel_common::storage::SHARD_COUNT {
                 if let Some(mut btree_guard) = kernel_common::storage::SHARDS[i].try_lock() {
                     if let Some(btree) = btree_guard.as_mut() {
@@ -1623,9 +1745,7 @@ fn run_ledger_c_and_wal_loop(
             idle_spins = 1;
         } else {
             for _ in 0..idle_spins {
-                if rsnano_ledger::try_run_ledger_c_job()
-                    || kernel_common::storage::wal::is_wal_bg_pending()
-                {
+                if rsnano_ledger::try_run_ledger_c_job() {
                     idle_spins = 1;
                     break;
                 }
@@ -1901,7 +2021,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
     let recount_json = match rsnano_ledger::LEDGER_RECOUNT.try_lock() {
         Some(rc) => {
             let end = if rc.done { rc.end_tick } else { kernel_common::clint::mtime() };
-            let elapsed_ms = if rc.started { (end - rc.start_tick) * 1000 / CLINT_FREQ } else { 0 };
+            let elapsed_ms = if rc.started { (end.saturating_sub(rc.start_tick)) * 1000 / CLINT_FREQ } else { 0 };
             let mut top = alloc::string::String::from("[");
             for k in 0..rc.top_len {
                 let e = &rc.top[k];
@@ -1987,7 +2107,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
 
     let net_cfg = kernel_common::net::get_net_config();
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_create_validator_ms\":{},\"lprof_loop1_ms\":{},\"lprof_loop2_ms\":{},\"lprof_inserter_ms\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"prof_prescan_ms\":{},\"prof_sigwait_ms\":{},\"prof_sighelp_ms\":{},\"prof_sigwait_blocks\":{},\"prof_post_build_ms\":{},\"prof_post_send_ms\":{},\"prof_post_unchecked_ms\":{},\"prof_post_tail_ms\":{},\"crypto_sig_ms_hart\":{},\"crypto_sig_n_hart\":{},\"crypto_vote_ms_hart\":{},\"crypto_msg_ms_hart\":{},\"verify16_calls\":{},\"verify16_lanes\":{},\"verify4_calls\":{},\"verify_scalar_n\":{},\"verify16_enabled\":{},\"hart_mhz\":{},\"insert_prof_ms\":{},\"insert_steals\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"shard_wait_ms_h7\":{},\"shard_hold_ms_h7\":{},\"stripe1_batches\":{},\"stripe2_batches\":{},\"lprof_create_validator_ms\":{},\"lprof_loop1_ms\":{},\"lprof_loop2_ms\":{},\"lprof_inserter_ms\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"prof_prescan_ms\":{},\"prof_sigwait_ms\":{},\"prof_sighelp_ms\":{},\"prof_sigwait_blocks\":{},\"prof_post_build_ms\":{},\"prof_post_send_ms\":{},\"prof_post_unchecked_ms\":{},\"prof_post_tail_ms\":{},\"crypto_sig_ms_hart\":{},\"crypto_sig_n_hart\":{},\"crypto_vote_ms_hart\":{},\"crypto_msg_ms_hart\":{},\"verify16_calls\":{},\"verify16_lanes\":{},\"verify4_calls\":{},\"verify_scalar_n\":{},\"verify16_enabled\":{},\"hart_mhz\":{},\"insert_prof_ms\":{},\"insert_steals\":{},\"vlog_kb\":{},\"vlog_records\":{},\"vlog_ring_hits\":{},\"vlog_nvme_reads\":{},\"io_flush_n\":{},\"io_flush_ms\":{},\"recount\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
@@ -2084,6 +2204,12 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
             out
         },
         rsnano_ledger::INSERT_PROF[6].load(Ordering::Relaxed),
+        kernel_common::storage::vlog::current_positions().iter().sum::<u64>() / 1024,
+        kernel_common::storage::vlog::VLOG_STATS[0].load(Ordering::Relaxed),
+        kernel_common::storage::vlog::VLOG_STATS[2].load(Ordering::Relaxed),
+        kernel_common::storage::vlog::VLOG_STATS[3].load(Ordering::Relaxed),
+        kernel_common::nvme::NVME_FLUSH_PROF[0].load(Ordering::Relaxed),
+        tick_ms(&kernel_common::nvme::NVME_FLUSH_PROF[1]),
         recount_json,
     );
 
@@ -2482,7 +2608,7 @@ fn run_hdmi_display_and_monitor_loop(
     let mut last_heartbeat = kernel_common::clint::mtime();
     let mut last_watchdog = kernel_common::clint::mtime();
     let mut last_hdmi = kernel_common::clint::mtime();
-    let mut last_online_weight_tick = kernel_common::clint::mtime();
+    let mut last_stall_print = kernel_common::clint::mtime();
     let mut last_stored_count = node_mon.ledger.block_count();
     let mut last_confirmed_count = node_mon.ledger.confirmed_count();
     let mut last_hdmi_stored = last_stored_count;
@@ -2536,20 +2662,48 @@ fn run_hdmi_display_and_monitor_loop(
 
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(hart_id, mtime, 0xF0);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::kick();
             last_watchdog = mtime;
         }
 
-        if mtime - last_online_weight_tick > seconds(2) {
-            if let Some(mut guard) = node_mon.online_weight_calculation.try_lock() {
-                let cancel_token = rsnano_core::utils::CancellationToken::new();
-                guard.tick(&cancel_token);
+        // 0. 100% lock-free multi-hart stall detector: if any core worker hart (0..=7) has not
+        // updated `HART_DIAG` in > 5 seconds (using `saturating_sub` across X100/A100
+        // ~30-tick `rdtime` skew), dump every hart's stage & age directly to UART0.
+        if mtime.saturating_sub(last_stall_print) > seconds(5) {
+            let mut stalled = false;
+            for h in 0..=7 {
+                let lt = HART_DIAG[h].last_tick.load(Ordering::Relaxed);
+                if lt != 0 && mtime.saturating_sub(lt) > seconds(5) {
+                    stalled = true;
+                    break;
+                }
             }
-            last_online_weight_tick = mtime;
+            if stalled {
+                last_stall_print = mtime;
+                uart::print_no_lock(b"[STALL-DIAG] nic=");
+                uart::print_hex_no_lock(kernel_common::uboot::UBOOT_NIC_STAGE.load(Ordering::Relaxed));
+                for h in 0..16 {
+                    let lt = HART_DIAG[h].last_tick.load(Ordering::Relaxed);
+                    let age_ms = if lt == 0 {
+                        0
+                    } else {
+                        (mtime.saturating_sub(lt) * 1000 / CLINT_FREQ) as usize
+                    };
+                    let stg = HART_DIAG[h].stage.load(Ordering::Relaxed);
+                    uart::print_no_lock(b" h");
+                    uart::print_usize_no_lock(h);
+                    uart::print_no_lock(b"=");
+                    uart::print_hex_no_lock(stg);
+                    uart::print_no_lock(b"/");
+                    uart::print_usize_no_lock(age_ms);
+                }
+                uart::print_no_lock(b"\n");
+            }
         }
 
-        // 1. Hardware Waveshare HDMI SimpleFB dashboard refresh
+        // 1. Hardware Waveshare HDMI SimpleFB dashboard refresh (100% lock-free `try_lock` + `cbo.clean`)
         if mtime - last_hdmi > seconds(1) {
             let stored_now = node_mon.ledger.block_count();
             let confirmed_now = node_mon.ledger.confirmed_count();
@@ -2560,7 +2714,7 @@ fn run_hdmi_display_and_monitor_loop(
             MON_PEERS_OUT.store(ch_info.outbound, Ordering::Relaxed);
             MON_BPS.store(hdmi_bps as usize, Ordering::Relaxed);
             let unchecked = node_mon.unchecked.len();
-            let bpq = node_mon.block_processor.total_queue_len();
+            let bpq = node_mon.block_processor.try_total_queue_len().unwrap_or(0);
             let aec = node_mon.active.try_read().map(|a| a.len()).unwrap_or(0);
             kernel_common::hdmi_fb::update_dashboard(
                 ch_info.total,
@@ -2605,11 +2759,16 @@ fn run_hdmi_display_and_monitor_loop(
             let cache_mb = (cached_pages * 4) / 1024;
             cached_db_kb = db_kb;
 
-            let (used, free_heap) = {
-                let h = ALLOCATOR.0.lock();
-                (h.used(), h.free())
+            let (used, free_heap) = match ALLOCATOR.0.try_lock() {
+                Some(h) => (h.used(), h.free()),
+                None => (
+                    MON_HEAP_USED_MB.load(Ordering::Relaxed) * 1024 * 1024,
+                    MON_HEAP_FREE_MB.load(Ordering::Relaxed) * 1024 * 1024,
+                ),
             };
-            let slab_mb = InterruptSafeAllocator::slab_cached_bytes() / 1024 / 1024;
+            let slab_mb = InterruptSafeAllocator::try_slab_cached_bytes()
+                .map(|b| b / 1024 / 1024)
+                .unwrap_or_else(|| MON_SLAB_MB.load(Ordering::Relaxed));
             let stored_count = node_mon.ledger.block_count();
             let confirmed_count = node_mon.ledger.confirmed_count();
 
@@ -2761,23 +2920,16 @@ fn run_hdmi_display_and_monitor_loop(
                 }
             }
 
-            node_mon.tick_monitor();
+            node_mon.tick_monitor_log_only();
             DB_PAGES_FREE.store(free_pages, Ordering::Relaxed);
             last_tick = mtime;
         }
 
-        let _ = &exec;
-        let mut worked = false;
-        if !node_mon.signature_checker.is_empty_relaxed() {
-            for _ in 0..4 {
-                if timed_help_verify(&node_mon, hart_id, false) > 0 {
-                    worked = true;
-                } else {
-                    break;
-                }
-            }
+        let _ = (&exec, hart_id, &mut idle_spins);
+        // Hart 15 only runs 1 Hz HDMI/watchdog/stall-check tasks; pause in larger chunks to save A100 power.
+        for _ in 0..4096 {
+            core::hint::spin_loop();
         }
-        adaptive_pause_backoff(worked, &mut idle_spins);
         iterations += 1;
     }
 }
@@ -2888,6 +3040,7 @@ fn run_ledger_a_loop(
     let mut idle_spins = 1u32;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(6, mtime, 0x60);
         if mtime - last_watchdog > seconds(1) {
             kernel_common::watchdog::heartbeat_hart6(mtime);
             kernel_common::watchdog::kick();
@@ -2913,33 +3066,42 @@ fn run_ledger_a_loop(
         // new block commits when ConfirmingSet has a deep queue (>= 16,384) so cementing can drain.
         if node_arc.confirming_set.len() < 16_384 {
             for _ in 0..8 {
+                if kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire) {
+                    break;
+                }
                 let mut batch_worked = false;
                 if node_arc.block_processor.total_queue_len() > 0 {
+                    hart_stage(6, 0x61);
                     node_arc.block_processor.run_once();
                     worked = true;
                     worked_blocks = true;
                     batch_worked = true;
                 }
                 if node_arc.confirming_set.len() >= 128 {
+                    hart_stage(6, 0x62);
                     node_arc.confirming_set.run_once();
                 }
-                if !batch_worked || node_arc.confirming_set.len() >= 16_384 {
+                if !batch_worked
+                    || node_arc.confirming_set.len() >= 16_384
+                    || kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire)
+                {
                     break;
                 }
             }
         }
         if node_arc.confirming_set.len() > 0
+            && !kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire)
             && (node_arc.block_processor.total_queue_len() == 0 || node_arc.confirming_set.len() >= 128)
         {
+            hart_stage(6, 0x62);
             node_arc.confirming_set.run_once();
             worked = true;
         }
 
         // 2. Atomic WAL checkpoint at a transaction boundary (snapshotting Shards 0..32 on Hart 6
         // in parallel with Shards 32..64 on Hart 5, then offloading synchronous NVMe DMA writes to
-        // Hart 7). Defer periodic timer checkpoints up to 30s while a burst is active (with 500ms
-        // trailing hysteresis so brief inter-packet queue dips never trigger premature mid-burst
-        // checkpoints) to avoid redundant NVMe writes.
+        // Hart 7). If any shard approaches K3's hard `max_frames` ceiling (`NEED_URGENT_CHECKPOINT`),
+        // synchronously flush bounded fair WAL relief before processing the next batch.
         let now_after = kernel_common::clint::mtime();
         let bpq_busy = worked_blocks
             || node_arc.block_processor.total_queue_len() > 0
@@ -2950,10 +3112,16 @@ fn run_ledger_a_loop(
         let burst_active = bpq_busy
             || (last_bpq_busy > 0 && now_after.saturating_sub(last_bpq_busy) < millis(500));
         let checkpoint_interval = if burst_active { seconds(30) } else { seconds(10) };
-        if now_after - last_checkpoint > checkpoint_interval
+        if kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire) {
+            hart_stage(6, 0x63);
+            let _ = kernel_common::storage::wal::checkpoint_urgent();
+            last_checkpoint = kernel_common::clint::mtime();
+            worked = true;
+        } else if now_after - last_checkpoint > checkpoint_interval
             || kernel_common::storage::bpm::NEED_CHECKPOINT.load(Ordering::Relaxed)
             || (!burst_active && kernel_common::storage::wal::has_more_dirty())
         {
+            hart_stage(6, 0x64);
             if kernel_common::storage::wal::checkpoint_nonblocking() {
                 last_checkpoint = kernel_common::clint::mtime();
                 worked = true;
@@ -2962,6 +3130,7 @@ fn run_ledger_a_loop(
 
         // 3. Periodic node tick
         if mtime - last_node_tick > seconds(2) {
+            hart_stage(6, 0x65);
             node_arc.tick();
             last_node_tick = mtime;
             worked = true;
@@ -3437,6 +3606,7 @@ fn run_maintenance_and_network_loop(
     let mut last_net_active = 0u64;
     loop {
         let mtime = kernel_common::clint::mtime();
+        hart_beat(1, mtime, 0x10);
 
         // 0. Process delegated storage requests from other harts
         kernel_common::storage::process_delegated_requests();
@@ -3448,10 +3618,14 @@ fn run_maintenance_and_network_loop(
         {
             let _intr = kernel_common::uart::InterruptGuard::new();
             kernel_common::net::HART1_WANTS_NET.store(true, Ordering::Release);
+            hart_stage(1, 0x11);
             let mut ctx = kernel_common::net::NET.lock();
             if let Some(ref mut ctx_val) = *ctx {
+                hart_stage(1, 0x12);
                 net_active = ctx_val.poll(mtime);
+                hart_stage(1, 0x13);
                 pending_rpc = poll_rpc_request(ctx_val);
+                hart_stage(1, 0x14);
                 handle_dashboard_server(ctx_val, node_arc.clone());
 
                 if mtime - last_ping > seconds(5) {

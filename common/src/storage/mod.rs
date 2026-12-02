@@ -1,5 +1,6 @@
 pub mod bpm;
 pub mod btree;
+pub mod vlog;
 pub mod wal;
 pub mod wallet_crypto;
 
@@ -75,7 +76,7 @@ pub fn prefetch_write(ptr: *const u8) {
 /// pass and returns an 8-bit mask (`0..=0xFF`) of matching ways.
 #[inline(always)]
 pub fn match_8way_gen_tag(gens: &[u32; 8], tags: &[u32; 8], gen: u32, tag: u32) -> u32 {
-    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    #[cfg(target_arch = "riscv64")]
     {
         let mask: usize;
         // SAFETY: `gens` and `tags` are valid references to 8 `u32` words (32 bytes each).
@@ -103,7 +104,7 @@ pub fn match_8way_gen_tag(gens: &[u32; 8], tags: &[u32; 8], gen: u32, tag: u32) 
         }
         (mask as u32) & 0xFF
     }
-    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    #[cfg(not(target_arch = "riscv64"))]
     {
         let mut m = 0u32;
         for way in 0..8 {
@@ -126,7 +127,7 @@ pub fn match_8way_gen_tag_and_free(
     gen: u32,
     tag: u32,
 ) -> (u32, u32) {
-    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    #[cfg(target_arch = "riscv64")]
     {
         let hit_mask: usize;
         let free_mask: usize;
@@ -157,7 +158,7 @@ pub fn match_8way_gen_tag_and_free(
         }
         ((hit_mask as u32) & 0xFF, (free_mask as u32) & 0xFF)
     }
-    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    #[cfg(not(target_arch = "riscv64"))]
     {
         let mut hit = 0u32;
         let mut free = 0u32;
@@ -178,7 +179,7 @@ pub fn match_8way_gen_tag_and_free(
 /// (`e32, m1, vl=8`) pass and returns an 8-bit mask (`0..=0xFF`) of matching ways.
 #[inline(always)]
 pub fn match_8way_tag(tags: &[u32; 8], tag: u32) -> u32 {
-    #[cfg(all(target_arch = "riscv64", target_feature = "v"))]
+    #[cfg(target_arch = "riscv64")]
     {
         let mask: usize;
         // SAFETY: `tags` is a valid reference to 8 `u32` words (32 bytes).
@@ -198,7 +199,7 @@ pub fn match_8way_tag(tags: &[u32; 8], tag: u32) -> u32 {
         }
         (mask as u32) & 0xFF
     }
-    #[cfg(not(all(target_arch = "riscv64", target_feature = "v")))]
+    #[cfg(not(target_arch = "riscv64"))]
     {
         let mut m = 0u32;
         for way in 0..8 {
@@ -421,6 +422,132 @@ fn wallet_journal_checksum(pids: &[u32], pages: &[&[u8; 4096]]) -> u64 {
     h
 }
 
+/// Lock-free single-page NVMe read on the caller hart's hardware I/O queue when native NVMe is active.
+#[inline]
+pub fn fast_read_block(block_id: usize, buf: &mut [u8]) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    if buf.len() < 4096 {
+        return Some(Err(StorageError::IoError));
+    }
+    let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+    Some(unsafe { crate::nvme::read_sectors(lba, 8, buf.as_mut_ptr()) })
+}
+
+/// Lock-free `QD <= 63` scatter multi-page NVMe read into non-contiguous 4 KB frames.
+///
+/// # Safety
+/// Every `*mut [u8; 4096]` in `requests` must point to a valid, exclusively owned 4 KB buffer.
+#[inline]
+pub unsafe fn fast_read_scatter_frames(
+    requests: &[(usize, *mut [u8; 4096])],
+) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    if requests.is_empty() {
+        return Some(Ok(()));
+    }
+    let mut lba_reqs: [(u64, *mut [u8; 4096]); crate::nvme::MAX_SCATTER_BATCH] =
+        [(0, core::ptr::null_mut()); crate::nvme::MAX_SCATTER_BATCH];
+    let mut off = 0usize;
+    while off < requests.len() {
+        let n = (requests.len() - off).min(crate::nvme::MAX_SCATTER_BATCH);
+        for i in 0..n {
+            let (block_id, ptr) = requests[off + i];
+            lba_reqs[i] = ((block_id as u64) * 8 + STORAGE_BASE_LBA, ptr);
+        }
+        if let Err(e) = crate::nvme::read_4k_scatter(&lba_reqs[..n]) {
+            return Some(Err(e));
+        }
+        off += n;
+    }
+    Some(Ok(()))
+}
+
+/// Lock-free contiguous multi-page NVMe read into non-contiguous 4 KB frames (`1..=DMA_BOUNCE_PAGES`).
+///
+/// # Safety
+/// Every `*mut [u8; 4096]` in `dests` must point to a valid, exclusively owned 4 KB buffer.
+#[inline]
+pub unsafe fn fast_read_contiguous_into_frames(
+    start_block_id: usize,
+    dests: &[*mut [u8; 4096]],
+) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    let n = dests.len();
+    if n == 0 || n > DMA_BOUNCE_PAGES {
+        return Some(Err(StorageError::IoError));
+    }
+    let mut lba_reqs: [(u64, *mut [u8; 4096]); DMA_BOUNCE_PAGES] =
+        [(0, core::ptr::null_mut()); DMA_BOUNCE_PAGES];
+    for (i, &dst) in dests.iter().enumerate() {
+        lba_reqs[i] = (((start_block_id + i) as u64) * 8 + STORAGE_BASE_LBA, dst);
+    }
+    Some(crate::nvme::read_4k_scatter(&lba_reqs[..n]))
+}
+
+/// Lock-free multi-page contiguous NVMe write on the dedicated background write queue (`Queue 3`),
+/// allowing Cluster 1 B-Tree leaf reads on `Queues 0..2` to proceed concurrently without waiting.
+#[inline]
+pub fn fast_write_blocks(block_id: usize, buf: &[u8]) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    debug_assert!(buf.len() % 4096 == 0);
+    let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+    let sectors = (buf.len() / 512) as u64;
+    // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
+    Some(unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) })
+}
+
+/// Lock-free single-4KB NVMe `Force Unit Access` (`FUA`) commit-block write on `Queue 3`.
+#[inline]
+pub fn fast_write_block_fua(block_id: usize, buf: &[u8; 4096]) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+    // SAFETY: `buf` is a valid 4096-byte slice.
+    Some(unsafe { crate::nvme::write_block_4k_fua(lba, buf.as_ptr()) })
+}
+
+/// Lock-free `QD <= 63` scatter 4 KB NVMe writes on the dedicated background write queue (`Queue 3`).
+///
+/// # Safety
+/// Every `(block_id, src_ptr)` entry in `requests` must reference a distinct `block_id` and a valid
+/// 4 KB readable buffer.
+#[inline]
+pub unsafe fn fast_write_scatter_frames(
+    requests: &[(usize, *const [u8; 4096])],
+) -> Option<Result<(), StorageError>> {
+    if !crate::nvme::is_active() {
+        return None;
+    }
+    if requests.is_empty() {
+        return Some(Ok(()));
+    }
+    let mut lba_reqs: [(u64, *const [u8; 4096]); crate::nvme::MAX_SCATTER_BATCH] =
+        [(0, core::ptr::null()); crate::nvme::MAX_SCATTER_BATCH];
+    let mut off = 0usize;
+    while off < requests.len() {
+        let n = (requests.len() - off).min(crate::nvme::MAX_SCATTER_BATCH);
+        for i in 0..n {
+            let (block_id, ptr) = requests[off + i];
+            lba_reqs[i] = ((block_id as u64) * 8 + STORAGE_BASE_LBA, ptr);
+        }
+        if let Err(e) = crate::nvme::write_4k_scatter(&lba_reqs[..n]) {
+            return Some(Err(e));
+        }
+        off += n;
+    }
+    Some(Ok(()))
+}
+
 impl StorageContext {
     pub fn new_uboot(info: uboot::DeviceInfo) -> Self {
         Self {
@@ -452,6 +579,13 @@ impl StorageContext {
                     return Err(StorageError::IoError);
                 }
                 let count = 8;
+                if crate::nvme::is_active() {
+                    if buf.len() < 4096 {
+                        return Err(StorageError::IoError);
+                    }
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::read_sectors(lba, count, buf.as_mut_ptr()) };
+                }
                 if (buf.as_ptr() as usize) % 64 != 0 {
                     let ret = uboot::dev_read(info, lba, count, self.dma_bounce[0].bytes.as_mut_ptr());
                     if ret > 0 {
@@ -495,6 +629,13 @@ impl StorageContext {
                     return Err(StorageError::IoError);
                 }
                 let count = 8;
+                if crate::nvme::is_active() {
+                    if buf.len() < 4096 {
+                        return Err(StorageError::IoError);
+                    }
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::write_sectors(lba, count, buf.as_ptr()) };
+                }
                 let ret = if (buf.as_ptr() as usize) % 64 != 0 {
                     self.dma_bounce[0].bytes.copy_from_slice(&buf[..4096]);
                     uboot::dev_write(info, lba, count, self.dma_bounce[0].bytes.as_ptr())
@@ -622,6 +763,13 @@ impl StorageContext {
             StorageBackend::UBoot(info) => {
                 let lba = (block_id * 8) as u64 + STORAGE_BASE_LBA;
                 let count = 8;
+                if crate::nvme::is_active() {
+                    if buf.len() < 4096 {
+                        return Err(StorageError::IoError);
+                    }
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::read_sectors(lba, count, buf.as_mut_ptr()) };
+                }
                 if (buf.as_ptr() as usize) % 64 != 0 {
                     let ret = uboot::dev_read(info, lba, count, self.dma_bounce[0].bytes.as_mut_ptr());
                     if ret > 0 {
@@ -667,6 +815,9 @@ impl StorageContext {
         }
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
+                if let Some(res) = fast_read_contiguous_into_frames(start_block_id, dests) {
+                    return res;
+                }
                 let lba = (start_block_id * 8) as u64 + STORAGE_BASE_LBA;
                 let count = (n * 8) as u64;
                 let ret = uboot::dev_read(
@@ -705,6 +856,13 @@ impl StorageContext {
             StorageBackend::UBoot(info) => {
                 let lba = (block_id * 8) as u64 + STORAGE_BASE_LBA;
                 let count = 8;
+                if crate::nvme::is_active() {
+                    if buf.len() < 4096 {
+                        return Err(StorageError::IoError);
+                    }
+                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
+                    return unsafe { crate::nvme::write_sectors(lba, count, buf.as_ptr()) };
+                }
                 let ret = if (buf.as_ptr() as usize) % 64 != 0 {
                     self.dma_bounce[0].bytes.copy_from_slice(&buf[..4096]);
                     uboot::dev_write(info, lba, count, self.dma_bounce[0].bytes.as_ptr())
@@ -738,6 +896,12 @@ impl StorageContext {
     /// `buf` must be a multiple of 4096 bytes and 64-byte aligned (e.g. a slice of `AlignedBlock`s).
     pub fn read_blocks(&mut self, block_id: usize, buf: &mut [u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
+        if matches!(self.backend, StorageBackend::UBoot(_)) && crate::nvme::is_active() {
+            let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+            let sectors = (buf.len() / 512) as u64;
+            // SAFETY: `buf` is valid for writes of `sectors * 512` bytes.
+            return unsafe { crate::nvme::read_sectors(lba, sectors, buf.as_mut_ptr()) };
+        }
         for (i, chunk) in buf.chunks_mut(Self::IO_CHUNK_PAGES * 4096).enumerate() {
             let first = block_id + i * Self::IO_CHUNK_PAGES;
             match &mut self.backend {
@@ -762,6 +926,12 @@ impl StorageContext {
     /// Writes `buf.len() / 4096` consecutive pages starting at `block_id` (same alignment rules).
     pub fn write_blocks(&mut self, block_id: usize, buf: &[u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
+        if matches!(self.backend, StorageBackend::UBoot(_)) && crate::nvme::is_active() {
+            let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
+            let sectors = (buf.len() / 512) as u64;
+            // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
+            return unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) };
+        }
         for (i, chunk) in buf.chunks(Self::IO_CHUNK_PAGES * 4096).enumerate() {
             let first = block_id + i * Self::IO_CHUNK_PAGES;
             match &mut self.backend {
@@ -798,11 +968,15 @@ impl StorageContext {
     }
 
     /// Reads `buf.len() / 512` raw 512-byte sectors starting at `lba` on U-Boot block storage.
-    /// `buf` must be a multiple of 4096 bytes and 64-byte aligned in low DRAM (< 0x8000_0000).
     pub fn read_raw_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
+                if crate::nvme::is_active() {
+                    let sectors = (buf.len() / 512) as u64;
+                    // SAFETY: `buf` is valid for writes of `sectors * 512` bytes.
+                    return unsafe { crate::nvme::read_sectors(lba, sectors, buf.as_mut_ptr()) };
+                }
                 for (i, chunk) in buf.chunks_mut(Self::IO_CHUNK_PAGES * 4096).enumerate() {
                     let cur_lba = lba + (i * Self::IO_CHUNK_PAGES * 8) as u64;
                     let sectors = (chunk.len() / 512) as u64;
@@ -817,11 +991,15 @@ impl StorageContext {
     }
 
     /// Writes `buf.len() / 512` raw 512-byte sectors starting at `lba` on U-Boot block storage.
-    /// `buf` must be a multiple of 4096 bytes and 64-byte aligned in low DRAM (< 0x8000_0000).
     pub fn write_raw_lba(&mut self, lba: u64, buf: &[u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
         match &mut self.backend {
             StorageBackend::UBoot(info) => {
+                if crate::nvme::is_active() {
+                    let sectors = (buf.len() / 512) as u64;
+                    // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
+                    return unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) };
+                }
                 for (i, chunk) in buf.chunks(Self::IO_CHUNK_PAGES * 4096).enumerate() {
                     let cur_lba = lba + (i * Self::IO_CHUNK_PAGES * 8) as u64;
                     let sectors = (chunk.len() / 512) as u64;
@@ -844,6 +1022,10 @@ pub fn flush_all_shards() {
 }
 
 pub fn init_uboot_blk() {
+    init_uboot_blk_with_wipe(false);
+}
+
+pub fn init_uboot_blk_with_wipe(force_wipe: bool) {
     tracing::debug!("[storage] Scanning U-Boot devices for Storage...");
 
     let mut ssd_info = None;
@@ -887,6 +1069,7 @@ pub fn init_uboot_blk() {
         max_devices -= 1;
     }
 
+    let is_nvme_ssd = ssd_info.is_some();
     let target_info = if let Some(info) = ssd_info {
         tracing::info!("[storage] Selecting NVMe SSD as primary storage.");
         Some(info)
@@ -907,18 +1090,19 @@ pub fn init_uboot_blk() {
             );
         }
         let storage = StorageContext::new_uboot(info);
-        init_shards(storage);
+        init_shards(storage, is_nvme_ssd, force_wipe);
     } else {
         tracing::warn!("[storage] No U-Boot Storage Device found. Allocating 128MB RAM Disk!");
         let storage = StorageContext::new_ramdisk(128);
-        init_shards(storage);
+        init_shards(storage, false, force_wipe);
     }
 }
 
-const STORAGE_MAGIC: u64 = 0x5348415244534834; // "SHARDSH4": header v4 (slotted-page B-Tree + embedded successor)
+const STORAGE_MAGIC_V4: u64 = 0x5348415244534834; // "SHARDSH4": legacy inline B-Tree layout
+const STORAGE_MAGIC: u64 = 0x5348415244534835; // "SHARDSH5": 64-shard B-Tree + 1 GiB WAL + 3-stripe VLOG
 const HEADER_PAGE: usize = 0;
 
-fn write_header(
+fn write_header_v4(
     storage: &mut StorageContext,
     shard_size: usize,
     wal_epoch: u64,
@@ -926,7 +1110,7 @@ fn write_header(
     wal_pages: usize,
 ) -> Result<(), StorageError> {
     let mut h = AlignedBlock::new();
-    h.bytes[0..8].copy_from_slice(&STORAGE_MAGIC.to_le_bytes());
+    h.bytes[0..8].copy_from_slice(&STORAGE_MAGIC_V4.to_le_bytes());
     h.bytes[8..16].copy_from_slice(&(shard_size as u64).to_le_bytes());
     h.bytes[16..20].copy_from_slice(&(SHARD_COUNT as u32).to_le_bytes());
     h.bytes[24..32].copy_from_slice(&wal_epoch.to_le_bytes());
@@ -935,7 +1119,32 @@ fn write_header(
     storage.write_block(HEADER_PAGE, &h.bytes)
 }
 
-fn init_shards(mut storage: StorageContext) {
+fn write_header_v5(
+    storage: &mut StorageContext,
+    shard_size: usize,
+    wal_epoch: u64,
+    wal_base: usize,
+    wal_pages: usize,
+    vlog_base: usize,
+    vlog_pages: usize,
+    vlog_pos: [u64; vlog::VLOG_STRIPES],
+) -> Result<(), StorageError> {
+    let mut h = AlignedBlock::new();
+    h.bytes[0..8].copy_from_slice(&STORAGE_MAGIC.to_le_bytes());
+    h.bytes[8..16].copy_from_slice(&(shard_size as u64).to_le_bytes());
+    h.bytes[16..20].copy_from_slice(&(SHARD_COUNT as u32).to_le_bytes());
+    h.bytes[24..32].copy_from_slice(&wal_epoch.to_le_bytes());
+    h.bytes[32..40].copy_from_slice(&(wal_base as u64).to_le_bytes());
+    h.bytes[40..48].copy_from_slice(&(wal_pages as u64).to_le_bytes());
+    h.bytes[48..56].copy_from_slice(&(vlog_base as u64).to_le_bytes());
+    h.bytes[56..64].copy_from_slice(&(vlog_pages as u64).to_le_bytes());
+    h.bytes[64..72].copy_from_slice(&vlog_pos[0].to_le_bytes());
+    h.bytes[72..80].copy_from_slice(&vlog_pos[1].to_le_bytes());
+    h.bytes[80..88].copy_from_slice(&vlog_pos[2].to_le_bytes());
+    storage.write_block(HEADER_PAGE, &h.bytes)
+}
+
+fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool, force_wipe: bool) {
     let capacity_sectors = storage.capacity();
     let total_pages = (capacity_sectors / 8) as usize;
     tracing::info!(
@@ -949,37 +1158,71 @@ fn init_shards(mut storage: StorageContext) {
     let _ = storage.read_block(HEADER_PAGE, &mut header_data.bytes);
 
     let magic = u64::from_le_bytes(header_data.bytes[0..8].try_into().unwrap());
+    let hdr_shards = u32::from_le_bytes(header_data.bytes[16..20].try_into().unwrap()) as usize;
     let mut shard_size = 0usize;
     let mut wal_epoch = 0u64;
     let mut wal_base = 0usize;
     let mut wal_pages = 0usize;
-    if magic == STORAGE_MAGIC {
+    let mut vlog_base = 0usize;
+    let mut vlog_pages = 0usize;
+    let mut vlog_pos = [0u64; vlog::VLOG_STRIPES];
+
+    if (magic == STORAGE_MAGIC || magic == STORAGE_MAGIC_V4) && hdr_shards == SHARD_COUNT {
         shard_size = u64::from_le_bytes(header_data.bytes[8..16].try_into().unwrap()) as usize;
         wal_epoch = u64::from_le_bytes(header_data.bytes[24..32].try_into().unwrap());
         wal_base = u64::from_le_bytes(header_data.bytes[32..40].try_into().unwrap()) as usize;
         wal_pages = u64::from_le_bytes(header_data.bytes[40..48].try_into().unwrap()) as usize;
+        if magic == STORAGE_MAGIC {
+            vlog_base = u64::from_le_bytes(header_data.bytes[48..56].try_into().unwrap()) as usize;
+            vlog_pages = u64::from_le_bytes(header_data.bytes[56..64].try_into().unwrap()) as usize;
+            vlog_pos[0] = u64::from_le_bytes(header_data.bytes[64..72].try_into().unwrap());
+            vlog_pos[1] = u64::from_le_bytes(header_data.bytes[72..80].try_into().unwrap());
+            vlog_pos[2] = u64::from_le_bytes(header_data.bytes[80..88].try_into().unwrap());
+        }
     }
 
-    let layout_ok = shard_size != 0
+    let base_layout_ok = shard_size != 0
         && wal_base == 1 + SHARD_COUNT * (shard_size + 1)
         && wal_pages >= 64
-        && wal_pages % 2 == 0
-        && wal_base + wal_pages <= total_pages;
+        && wal_pages % 2 == 0;
+    let v5_layout_ok = magic == STORAGE_MAGIC
+        && base_layout_ok
+        && vlog_base == wal_base + wal_pages
+        && vlog_pages >= vlog::VLOG_STRIPES * 16
+        && vlog_pages % vlog::VLOG_STRIPES == 0
+        && vlog_base + vlog_pages <= total_pages;
+    let v4_layout_ok =
+        magic == STORAGE_MAGIC_V4 && base_layout_ok && wal_base + wal_pages <= total_pages;
 
-    if !layout_ok {
-        // First time initialisation, old header format, or invalid header: lay out
-        // [header | 16 shards | WAL] and clear every shard's metadata page so stale data from a
-        // previous layout is never interpreted as a B-tree.
-        // WAL: up to 256 MB (two 128 MB areas), at most 1/8 of a small device.
-        wal_pages = core::cmp::min(wal::WAL_PAGES, (total_pages / 8) & !1);
-        if wal_pages < 64 || total_pages <= 1 + wal_pages + 2 * SHARD_COUNT {
+    let use_vlog: bool;
+
+    if force_wipe || (!v5_layout_ok && !v4_layout_ok) {
+        // Format `SHARDSH5`: `[Header (1p) | 64 B-Tree Shards | 1 GiB WAL | 3-Stripe VLOG]`.
+        vlog_pages = if total_pages >= 512 {
+            ((total_pages / 2) / vlog::VLOG_STRIPES) * vlog::VLOG_STRIPES
+        } else {
+            0
+        };
+        let rem_pages = total_pages.saturating_sub(vlog_pages);
+        wal_pages = core::cmp::min(wal::WAL_PAGES_V5, (rem_pages / 8) & !1);
+        if wal_pages < 64 || rem_pages <= 1 + wal_pages + 2 * SHARD_COUNT {
             tracing::error!("[storage] Drive too small for WAL layout!");
             return;
         }
-        shard_size = (total_pages - 1 - wal_pages) / SHARD_COUNT - 1;
+        shard_size = (rem_pages - 1 - wal_pages) / SHARD_COUNT - 1;
         wal_base = 1 + SHARD_COUNT * (shard_size + 1);
-        wal_epoch = 1;
-        tracing::info!("[storage] Initializing new storage header (WAL layout)...");
+        vlog_base = wal_base + wal_pages;
+        vlog_pos = [0u64; vlog::VLOG_STRIPES];
+        wal_epoch = wal_epoch.wrapping_add(1).max(1);
+        use_vlog = vlog_pages >= vlog::VLOG_STRIPES * 16;
+
+        tracing::info!(
+            "[storage] Formatting SHARDSH5 layout (force_wipe={}, shard_mb={}, wal_mb={}, vlog_mb={})...",
+            force_wipe,
+            (SHARD_COUNT * shard_size * 4) / 1024,
+            (wal_pages * 4) / 1024,
+            (vlog_pages * 4) / 1024,
+        );
 
         let zero = AlignedBlock::new();
         let _ = storage.write_raw_lba(BLOOM_HEADER_LBA, &zero.bytes);
@@ -987,18 +1230,57 @@ fn init_shards(mut storage: StorageContext) {
             let base_page = 1 + i * (shard_size + 1);
             let _ = storage.write_block(base_page, &zero.bytes);
         }
-        // Invalidate any stale WAL by writing the (new) header with a fresh epoch.
-        if write_header(&mut storage, shard_size, wal_epoch, wal_base, wal_pages).is_err() {
-            tracing::error!("[storage] FAILED to write header");
+        if write_header_v5(
+            &mut storage,
+            shard_size,
+            wal_epoch,
+            wal_base,
+            wal_pages,
+            vlog_base,
+            vlog_pages,
+            vlog_pos,
+        )
+        .is_err()
+        {
+            tracing::error!("[storage] FAILED to write SHARDSH5 header");
+        }
+    } else if v5_layout_ok {
+        use_vlog = true;
+        let (replayed, recovered_vlog) =
+            wal::recover_with_vlog(&mut storage, wal_base, wal_pages / 2, wal_epoch);
+        if let Some(vpos) = recovered_vlog {
+            vlog_pos = vpos;
+        }
+        tracing::info!(
+            "[storage] SHARDSH5 WAL recovery: replayed pages={}, vlog_pos=[{}, {}, {}]",
+            replayed,
+            vlog_pos[0],
+            vlog_pos[1],
+            vlog_pos[2]
+        );
+        wal_epoch = wal_epoch.wrapping_add(1).max(1);
+        if write_header_v5(
+            &mut storage,
+            shard_size,
+            wal_epoch,
+            wal_base,
+            wal_pages,
+            vlog_base,
+            vlog_pages,
+            vlog_pos,
+        )
+        .is_err()
+        {
+            tracing::error!("[storage] FAILED to write SHARDSH5 header");
         }
     } else {
-        // Crash recovery: re-apply the last committed WAL batch (idempotent), then start a new
-        // epoch so every previous batch becomes invalid before any direct write happens.
+        // Legacy `SHARDSH4` mount (100% backward-compatible for non-wiped drives).
+        use_vlog = false;
         let replayed = wal::recover(&mut storage, wal_base, wal_pages / 2, wal_epoch);
-        tracing::info!("[storage] WAL recovery: replayed pages={}", replayed);
-        wal_epoch += 1;
-        if write_header(&mut storage, shard_size, wal_epoch, wal_base, wal_pages).is_err() {
-            tracing::error!("[storage] FAILED to write header");
+        tracing::info!("[storage] SHARDSH4 WAL recovery: replayed pages={}", replayed);
+        wal_epoch = wal_epoch.wrapping_add(1).max(1);
+        if write_header_v4(&mut storage, shard_size, wal_epoch, wal_base, wal_pages).is_err() {
+            tracing::error!("[storage] FAILED to write SHARDSH4 header");
         }
     }
 
@@ -1013,21 +1295,45 @@ fn init_shards(mut storage: StorageContext) {
         && {
             // Guard against DRAM address wrap-around (e.g. bit 33 aliasing onto low DRAM):
             // verify writing `high_dram_end - 8` does NOT alias `(high_dram_end - 8) - 0x2_0000_0000`
-            // if `high_dram_end > 0x3_0000_0000`.
+            // if `high_dram_end > 0x3_0000_0000`, flushing both cache lines via `Zicbom` `cbo.flush`
+            // so write-back L1/L2 cache tags cannot mask physical LPDDR5 aliasing.
             if high_dram_end > 0x3_0000_0000 {
-                let low_alias = (high_dram_end - 8) - 0x2_0000_0000;
-                // SAFETY: `low_alias` is an 8-byte aligned DRAM address in `0x1_0000_0000 .. 0x3_0000_0000`;
-                // we save and restore `low_alias` if safe, or reject if in kernel/stack range.
+                let hi_addr = high_dram_end - 8;
+                let low_alias = hi_addr - 0x2_0000_0000;
+                // SAFETY: `hi_addr` was already verified readable/writable via `probe_rw_u64`, and
+                // `low_alias` is an 8-byte aligned DRAM address in `HEAP_START .. 0x3_0000_0000`.
+                // `cbo.flush` writes back and invalidates both 64-byte cache lines to physical DRAM,
+                // and both original 64-bit values are restored before returning.
                 if low_alias >= crate::soc::HEAP_START {
                     unsafe {
+                        let saved_hi = core::ptr::read_volatile(hi_addr as *const u64);
                         let saved_low = core::ptr::read_volatile(low_alias as *const u64);
-                        core::ptr::write_volatile((high_dram_end - 8) as *mut u64, saved_low ^ 0x55AA_55AA_55AA_55AA);
                         #[cfg(target_arch = "riscv64")]
-                        core::arch::asm!("fence rw, rw", options(nostack));
+                        {
+                            let low_line = low_alias & !63usize;
+                            let hi_line = hi_addr & !63usize;
+                            core::arch::asm!("cbo.flush 0({0})", in(reg) low_line, options(nostack, preserves_flags));
+                            core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
+                            core::ptr::write_volatile(hi_addr as *mut u64, saved_low ^ 0x55AA_55AA_55AA_55AA);
+                            core::arch::asm!("cbo.flush 0({0})", in(reg) hi_line, options(nostack, preserves_flags));
+                            core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
+                        }
                         #[cfg(not(target_arch = "riscv64"))]
-                        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                        {
+                            core::ptr::write_volatile(hi_addr as *mut u64, saved_low ^ 0x55AA_55AA_55AA_55AA);
+                            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                        }
                         let after_low = core::ptr::read_volatile(low_alias as *const u64);
+                        core::ptr::write_volatile(hi_addr as *mut u64, saved_hi);
                         core::ptr::write_volatile(low_alias as *mut u64, saved_low);
+                        #[cfg(target_arch = "riscv64")]
+                        {
+                            let low_line = low_alias & !63usize;
+                            let hi_line = hi_addr & !63usize;
+                            core::arch::asm!("cbo.flush 0({0})", in(reg) hi_line, options(nostack, preserves_flags));
+                            core::arch::asm!("cbo.flush 0({0})", in(reg) low_line, options(nostack, preserves_flags));
+                            core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
+                        }
                         after_low == saved_low
                     }
                 } else {
@@ -1049,18 +1355,45 @@ fn init_shards(mut storage: StorageContext) {
         tracing::info!("[storage] Using Bank 0 Heap Sector Cache (640 MB, 10240 frames/shard)");
     }
 
+    // Activate native K3 multi-queue (`QD=64`) PCIe Gen3 NVMe PRP driver after reading a golden
+    // reference header block via U-Boot for byte-for-byte `.bss` + High-DRAM scatter verification.
+    if is_nvme_ssd {
+        if let StorageBackend::UBoot(ref info) = storage.backend {
+            let uboot_cookie = info.cookie;
+            let total_dev_sectors = info.block_count;
+            let mut ref_hdr = AlignedBlock::new();
+            if storage.read_block(HEADER_PAGE, &mut ref_hdr.bytes).is_ok() {
+                let _ = crate::nvme::try_init(
+                    uboot_cookie,
+                    total_dev_sectors,
+                    STORAGE_BASE_LBA,
+                    &ref_hdr.bytes,
+                    use_high_dram,
+                );
+            }
+        }
+    }
+
     let shared_storage = Arc::new(Mutex::new(storage));
     *GLOBAL_STORAGE.lock() = Some(shared_storage.clone());
     wal::init(wal_base, wal_pages / 2, wal_epoch);
+    if use_vlog {
+        vlog::init(vlog_base, vlog_pages, vlog_pos);
+    } else {
+        vlog::disable();
+    }
 
     for i in 0..SHARD_COUNT {
         // Shards start at Page 1 to avoid colliding with the header
         let base_page = 1 + (i * (shard_size + 1));
-        let bpm = if use_high_dram {
+        let mut bpm = if use_high_dram {
             bpm::BufferPool::new_high_dram(shared_storage.clone(), i, base_page)
         } else {
-            bpm::BufferPool::new(shared_storage.clone(), 10240, base_page)
+            let mut pool = bpm::BufferPool::new(shared_storage.clone(), 10240, base_page);
+            pool.set_shard_index(i);
+            pool
         };
+        bpm.set_shard_index(i);
         let btree = btree::BTree::new(bpm);
         *SHARDS[i].lock() = Some(btree);
     }

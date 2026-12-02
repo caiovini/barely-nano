@@ -34,7 +34,7 @@ impl BloomDelta {
     fn new() -> Self {
         let layout = alloc::alloc::Layout::from_size_align(
             MAX_DELTA_PAGES * core::mem::size_of::<kernel_common::storage::AlignedBlock>(),
-            64,
+            4096,
         )
         .expect("valid bloom delta layout");
         // SAFETY: `layout` has non-zero size (`MAX_DELTA_PAGES * 4096`) and 64-byte alignment;
@@ -75,7 +75,7 @@ impl BlockBloomFilter {
         let len = BLOOM_BUCKETS * 4;
         let layout = alloc::alloc::Layout::from_size_align(
             len * core::mem::size_of::<AtomicU64>(),
-            64,
+            4096,
         )
         .expect("valid bloom layout");
         // SAFETY: `layout` has non-zero size (`len * 8`) and 64-byte alignment; `AtomicU64` has the
@@ -626,6 +626,46 @@ impl BlockSortEntry {
     }
 }
 
+#[inline(always)]
+fn encode_vlog_ref(vlog_addr: u64, successor: &BlockHash, out: &mut [u8; 41]) -> usize {
+    if successor.is_zero() {
+        out[0] = 0x80;
+        out[1..9].copy_from_slice(&vlog_addr.to_le_bytes());
+        9
+    } else {
+        out[0] = 0xC0;
+        out[1..9].copy_from_slice(&vlog_addr.to_le_bytes());
+        out[9..41].copy_from_slice(successor.as_bytes());
+        41
+    }
+}
+
+#[inline(always)]
+fn decode_vlog_ref(val: &[u8]) -> Option<(u64, BlockHash)> {
+    if val.len() == 9 && val[0] == 0x80 {
+        let addr = u64::from_le_bytes(val[1..9].try_into().unwrap());
+        Some((addr, BlockHash::zero()))
+    } else if val.len() == 41 && val[0] == 0xC0 {
+        let addr = u64::from_le_bytes(val[1..9].try_into().unwrap());
+        let succ = BlockHash::from_bytes(val[9..41].try_into().unwrap());
+        Some((addr, succ))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn deserialize_vlog_entry(
+    vlog_addr: u64,
+    succ: BlockHash,
+    hash: BlockHash,
+) -> Option<(SavedBlock, BlockHash)> {
+    let mut buf = [0u8; 272];
+    let len = kernel_common::storage::vlog::read_record(vlog_addr, hash.as_bytes(), &mut buf)?;
+    let (block, _) = SavedBlock::deserialize_compact(&buf[..len], Some(hash)).ok()?;
+    Some((block, succ))
+}
+
 impl BtreeBlockStore {
     pub const TABLE_ID: u8 = 2;
 
@@ -661,22 +701,41 @@ impl BtreeBlockStore {
         let hash = block.hash();
         get_block_bloom().insert(hash.as_bytes());
         let key = self.make_key(&hash);
-        let mut buffer = [0u8; 272];
-        let total_len = block.serialize_compact(successor, &mut buffer);
-
         let shard_idx = get_shard_index(&key);
+        let stripe = kernel_common::storage::vlog::shard_to_stripe(shard_idx);
+        let mut buffer = [0u8; 272];
+        let mut ref_buf = [0u8; 41];
+        let val_slice: &[u8] = if kernel_common::storage::vlog::is_enabled() {
+            let body_len = block.serialize_compact(&BlockHash::zero(), &mut buffer);
+            if let Some(vlog_addr) = kernel_common::storage::vlog::append_record(
+                stripe,
+                hash.as_bytes(),
+                &buffer[..body_len],
+            ) {
+                let ref_len = encode_vlog_ref(vlog_addr, successor, &mut ref_buf);
+                &ref_buf[..ref_len]
+            } else {
+                let total_len = block.serialize_compact(successor, &mut buffer);
+                &buffer[..total_len]
+            }
+        } else {
+            let total_len = block.serialize_compact(successor, &mut buffer);
+            &buffer[..total_len]
+        };
+
         tracing::debug!("BlockStore: putting block {} into shard {}", hash, shard_idx);
         let (has_db, is_new) = {
             let mut lock = SHARDS[shard_idx].lock();
             if let Some(db) = lock.as_mut() {
                 (
                     true,
-                    db.insert_compact_block(key, &buffer[0..total_len], successor.is_zero()),
+                    db.insert_compact_block(key, val_slice, successor.is_zero()),
                 )
             } else {
                 (false, false)
             }
         };
+        kernel_common::storage::vlog::flush_ready_chunks(stripe);
         if is_new {
             BLOCK_COUNT.fetch_add(1, Ordering::Relaxed);
             self.cache.block_count.fetch_add(1, Ordering::Relaxed);
@@ -699,13 +758,16 @@ impl BtreeBlockStore {
         }
         let bloom = get_block_bloom();
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let vlog_on = kernel_common::storage::vlog::is_enabled();
         let mut key = [0u8; KEY_SIZE];
         key[0] = Self::TABLE_ID;
         let mut buffer = [0u8; 272];
+        let mut ref_buf = [0u8; 41];
         let mut i = 0;
         let n = items.len();
         while i < n {
             let shard_idx = (items[i].0.as_bytes()[0] >> 2) as usize;
+            let stripe = kernel_common::storage::vlog::shard_to_stripe(shard_idx);
             let mut j = i + 1;
             while j < n && ((items[j].0.as_bytes()[0] >> 2) as usize) == shard_idx {
                 j += 1;
@@ -717,18 +779,48 @@ impl BtreeBlockStore {
                 let mut lock = SHARDS[shard_idx].lock();
                 if let Some(db) = lock.as_mut() {
                     has_db = true;
+                    db.prefetch_keys_iter(shard_items.len(), |idx| {
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(shard_items[idx].0.as_bytes());
+                        k
+                    });
                     for (hash, block, successor) in shard_items.iter() {
                         key[1..33].copy_from_slice(hash.as_bytes());
-                        let total_len = block.serialize_compact(successor, &mut buffer);
-                        if db.insert_compact_block(
-                            key,
-                            &buffer[0..total_len],
-                            successor.is_zero(),
-                        ) {
+                        let inserted = if vlog_on {
+                            let body_len =
+                                block.serialize_compact(&BlockHash::zero(), &mut buffer);
+                            if let Some(vlog_addr) = kernel_common::storage::vlog::append_record(
+                                stripe,
+                                hash.as_bytes(),
+                                &buffer[..body_len],
+                            ) {
+                                let ref_len = encode_vlog_ref(vlog_addr, successor, &mut ref_buf);
+                                db.insert_compact_block(
+                                    key,
+                                    &ref_buf[..ref_len],
+                                    successor.is_zero(),
+                                )
+                            } else {
+                                let total_len = block.serialize_compact(successor, &mut buffer);
+                                db.insert_compact_block(
+                                    key,
+                                    &buffer[..total_len],
+                                    successor.is_zero(),
+                                )
+                            }
+                        } else {
+                            let total_len = block.serialize_compact(successor, &mut buffer);
+                            db.insert_compact_block(key, &buffer[..total_len], successor.is_zero())
+                        };
+                        if inserted {
                             new_in_shard += 1;
                         }
                     }
                 }
+            }
+            if vlog_on {
+                kernel_common::storage::vlog::flush_ready_chunks(stripe);
             }
             for (hash, _, _) in shard_items {
                 bloom.insert(hash.as_bytes());
@@ -778,13 +870,16 @@ impl BtreeBlockStore {
 
         let bloom = get_block_bloom();
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let vlog_on = kernel_common::storage::vlog::is_enabled();
         let mut key = [0u8; KEY_SIZE];
         key[0] = Self::TABLE_ID;
         let mut buffer = [0u8; 272];
+        let mut ref_buf = [0u8; 41];
         let mut i = 0;
         let n = sorted_indices.len();
         while i < n {
             let shard_idx = sorted_indices[i].shard();
+            let stripe = kernel_common::storage::vlog::shard_to_stripe(shard_idx);
             let mut j = i + 1;
             while j < n && sorted_indices[j].shard() == shard_idx {
                 j += 1;
@@ -797,6 +892,13 @@ impl BtreeBlockStore {
                 if let Some(db) = lock.as_mut() {
                     has_db = true;
                     let sn = shard_indices.len();
+                    db.prefetch_keys_iter(sn, |idx| {
+                        let (hash, _, _) = get_entry(&blocks_slices, shard_indices[idx].idx);
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(hash.as_bytes());
+                        k
+                    });
                     for (k, entry) in shard_indices.iter().enumerate() {
                         if !cfg!(test) && k + 3 < sn {
                             let p = get_entry(&blocks_slices, shard_indices[k + 3].idx) as *const _
@@ -812,16 +914,40 @@ impl BtreeBlockStore {
                         }
                         let (hash, block, successor) = get_entry(&blocks_slices, entry.idx);
                         key[1..33].copy_from_slice(hash.as_bytes());
-                        let total_len = block.serialize_compact(successor, &mut buffer);
-                        if db.insert_compact_block(
-                            key,
-                            &buffer[0..total_len],
-                            successor.is_zero(),
-                        ) {
+                        let inserted = if vlog_on {
+                            let body_len =
+                                block.serialize_compact(&BlockHash::zero(), &mut buffer);
+                            if let Some(vlog_addr) = kernel_common::storage::vlog::append_record(
+                                stripe,
+                                hash.as_bytes(),
+                                &buffer[..body_len],
+                            ) {
+                                let ref_len = encode_vlog_ref(vlog_addr, successor, &mut ref_buf);
+                                db.insert_compact_block(
+                                    key,
+                                    &ref_buf[..ref_len],
+                                    successor.is_zero(),
+                                )
+                            } else {
+                                let total_len = block.serialize_compact(successor, &mut buffer);
+                                db.insert_compact_block(
+                                    key,
+                                    &buffer[..total_len],
+                                    successor.is_zero(),
+                                )
+                            }
+                        } else {
+                            let total_len = block.serialize_compact(successor, &mut buffer);
+                            db.insert_compact_block(key, &buffer[..total_len], successor.is_zero())
+                        };
+                        if inserted {
                             new_in_shard += 1;
                         }
                     }
                 }
+            }
+            if vlog_on {
+                kernel_common::storage::vlog::flush_ready_chunks(stripe);
             }
             {
                 let sn = shard_indices.len();
@@ -864,6 +990,76 @@ impl BtreeBlockStore {
         }
     }
 
+    /// Batch-prefetches non-resident B-Tree leaf pages for a sorted slice of `BlockHash`es across
+    /// K3's 64 shards (`>> 2`) using `QD <= 63` multi-queue NVMe scatter reads, skipping hashes
+    /// already answered by `BlockBloomFilter` or `.bss` `HOT_BLOCKS`.
+    pub fn prefetch_sorted_hashes(&self, sorted_hashes: &[BlockHash]) {
+        if sorted_hashes.len() <= 1 {
+            return;
+        }
+        let mut i = 0;
+        let n = sorted_hashes.len();
+        while i < n {
+            let shard_idx = (sorted_hashes[i].as_bytes()[0] >> 2) as usize;
+            let mut j = i + 1;
+            while j < n && ((sorted_hashes[j].as_bytes()[0] >> 2) as usize) == shard_idx {
+                j += 1;
+            }
+            let slice = &sorted_hashes[i..j];
+            if slice.len() > 1 {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    db.prefetch_keys_iter(slice.len(), |idx| {
+                        let h = &slice[idx];
+                        if !self.may_exist(h) || self.is_hot(h) {
+                            return [0u8; KEY_SIZE];
+                        }
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(h.as_bytes());
+                        k
+                    });
+                }
+            }
+            i = j;
+        }
+    }
+
+    /// Batch-prefetches non-resident B-Tree leaf pages for a sorted slice of `(BlockHash, flags)`
+    /// `PrefetchReads` queries across K3's 64 shards (`>> 2`) using `QD <= 63` multi-queue NVMe
+    /// scatter reads, skipping hashes that miss `BlockBloomFilter` or hit `.bss` `HOT_BLOCKS`.
+    pub fn prefetch_sorted_query_hashes(&self, sorted_queries: &[(BlockHash, u8)]) {
+        if sorted_queries.len() <= 1 {
+            return;
+        }
+        let mut i = 0;
+        let n = sorted_queries.len();
+        while i < n {
+            let shard_idx = (sorted_queries[i].0.as_bytes()[0] >> 2) as usize;
+            let mut j = i + 1;
+            while j < n && ((sorted_queries[j].0.as_bytes()[0] >> 2) as usize) == shard_idx {
+                j += 1;
+            }
+            let slice = &sorted_queries[i..j];
+            if slice.len() > 1 {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    db.prefetch_keys_iter(slice.len(), |idx| {
+                        let h = &slice[idx].0;
+                        if !self.may_exist(h) || self.is_hot(h) {
+                            return [0u8; KEY_SIZE];
+                        }
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(h.as_bytes());
+                        k
+                    });
+                }
+            }
+            i = j;
+        }
+    }
+
     #[inline]
     pub fn is_hot(&self, hash: &BlockHash) -> bool {
         !cfg!(test) && hot_block_exists(hash)
@@ -902,20 +1098,39 @@ impl BtreeBlockStore {
                 return Some(cached);
             }
         }
+        enum BlockLookup {
+            Inline(Option<(SavedBlock, BlockHash)>),
+            Vlog(u64, BlockHash),
+        }
         let key = self.make_key(hash);
         let shard_idx = get_shard_index(&key);
-        let mut lock = SHARDS[shard_idx].lock();
-        if let Some(db) = lock.as_mut() {
-            if let Some(Some((block, succ))) = db.get_with(&key, |value| {
-                SavedBlock::deserialize_compact(value, Some(*hash)).ok()
-            }) {
-                drop(lock);
-                if !cfg!(test) {
-                    hot_block_put(hash, &block, Some(succ));
-                }
-                tracing::debug!("BlockStore: found block {}", hash);
-                return Some(block);
+        let lookup = {
+            let mut lock = SHARDS[shard_idx].lock();
+            if let Some(db) = lock.as_mut() {
+                db.get_with(&key, |value| {
+                    if let Some((vlog_addr, succ)) = decode_vlog_ref(value) {
+                        BlockLookup::Vlog(vlog_addr, succ)
+                    } else {
+                        BlockLookup::Inline(SavedBlock::deserialize_compact(value, Some(*hash)).ok())
+                    }
+                })
+            } else {
+                None
             }
+        };
+        let resolved = match lookup {
+            Some(BlockLookup::Inline(res)) => res,
+            Some(BlockLookup::Vlog(vlog_addr, succ)) => {
+                deserialize_vlog_entry(vlog_addr, succ, *hash)
+            }
+            None => None,
+        };
+        if let Some((block, succ)) = resolved {
+            if !cfg!(test) {
+                hot_block_put(hash, &block, Some(succ));
+            }
+            tracing::debug!("BlockStore: found block {}", hash);
+            return Some(block);
         }
         tracing::debug!("BlockStore: NOT found block {} in shard {}", hash, shard_idx);
         None
@@ -1041,9 +1256,13 @@ impl BtreeBlockStore {
                     let mut hash_bytes = [0u8; 32];
                     hash_bytes.copy_from_slice(&key[1..33]);
                     let known_hash = BlockHash::from_bytes(hash_bytes);
-                    Ok(SavedBlock::deserialize_compact(value, Some(known_hash))
-                        .ok()
-                        .map(|(b, _)| b))
+                    if let Some((vlog_addr, succ)) = decode_vlog_ref(value) {
+                        Ok(deserialize_vlog_entry(vlog_addr, succ, known_hash).map(|(b, _)| b))
+                    } else {
+                        Ok(SavedBlock::deserialize_compact(value, Some(known_hash))
+                            .ok()
+                            .map(|(b, _)| b))
+                    }
                 }) {
                     match step {
                         Ok(Some(block)) => f(block),
@@ -1091,9 +1310,13 @@ impl BtreeBlockStore {
                     let mut hash_bytes = [0u8; 32];
                     hash_bytes.copy_from_slice(&key[1..33]);
                     let known_hash = BlockHash::from_bytes(hash_bytes);
-                    Ok(SavedBlock::deserialize_compact(value, Some(known_hash))
-                        .ok()
-                        .map(|(b, _)| b))
+                    if let Some((vlog_addr, succ)) = decode_vlog_ref(value) {
+                        Ok(deserialize_vlog_entry(vlog_addr, succ, known_hash).map(|(b, _)| b))
+                    } else {
+                        Ok(SavedBlock::deserialize_compact(value, Some(known_hash))
+                            .ok()
+                            .map(|(b, _)| b))
+                    }
                 }) {
                     match step {
                         Ok(Some(block)) => {

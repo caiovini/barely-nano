@@ -3,7 +3,9 @@
 //! Probes `WDT_BASE` trap-safely after `trap::init()` so unmapped or disabled
 //! watchdog MMIO on SpacemiT K3 never causes an unhandled load/store fault.
 
-use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_arch = "riscv64")]
+use core::sync::atomic::AtomicU8;
 
 #[cfg(target_arch = "riscv64")]
 const WDT_BASE: usize = crate::soc::WDT_BASE;

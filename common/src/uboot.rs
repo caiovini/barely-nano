@@ -15,8 +15,9 @@ use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use spin::Mutex;
 
 static UBOOT_LOCK: Mutex<()> = Mutex::new(());
-static UBOOT_NET_LOCK: Mutex<()> = Mutex::new(());
 static UBOOT_GP: AtomicUsize = AtomicUsize::new(0);
+/// Lock-free breadcrumb tracking active U-Boot NIC FFI entry (`0=idle, 1=rx_batch, 2=tx_batch, 3=tx_one`).
+pub static UBOOT_NIC_STAGE: AtomicUsize = AtomicUsize::new(0);
 
 /// Byte offset of `gd->jt` inside `struct global_data` on 64-bit RISC-V (`GD_JT`).
 pub const GD_JT_OFFSET: usize = 0x20;
@@ -274,7 +275,7 @@ pub fn eth_check_tx_stall() {}
 pub fn eth_get_name() -> &'static str {
     let jt = UBOOT_JT.load(Ordering::Relaxed);
     if !jt.is_null() {
-        let _lock = UBOOT_NET_LOCK.lock();
+        let _lock = UBOOT_LOCK.lock();
         let _ctx = UBootContext::enter();
         unsafe {
             let ptr = ((*jt).eth_get_name)() as *const u8;
@@ -296,17 +297,19 @@ pub fn eth_get_name() -> &'static str {
 pub fn eth_send(_info: &DeviceInfo, buffer: &[u8]) -> i32 {
     let jt = UBOOT_JT.load(Ordering::Relaxed);
     if !jt.is_null() {
-        let _lock = UBOOT_NET_LOCK.lock();
+        UBOOT_NIC_STAGE.store(0x10, Ordering::Relaxed);
+        let _lock = UBOOT_LOCK.lock();
+        UBOOT_NIC_STAGE.store(0x13, Ordering::Relaxed);
         let _ctx = UBootContext::enter();
-        unsafe {
-            return ((*jt).eth_send)(buffer.as_ptr() as *mut c_void, buffer.len() as c_int);
-        }
+        let ret = unsafe { ((*jt).eth_send)(buffer.as_ptr() as *mut c_void, buffer.len() as c_int) };
+        UBOOT_NIC_STAGE.store(0, Ordering::Relaxed);
+        return ret;
     }
     -1
 }
 
 /// Sends a batch of raw network packets using U-Boot's `eth_send` Jump Table entry,
-/// amortizing `UBOOT_NET_LOCK` and `gp` context switching across the entire batch.
+/// amortizing `UBOOT_LOCK` and `gp` context switching across the entire batch.
 pub fn eth_send_batch(
     _info: &DeviceInfo,
     slots: &[[u8; 1536]],
@@ -318,7 +321,9 @@ pub fn eth_send_batch(
     if jt.is_null() || count == 0 {
         return 0;
     }
-    let _lock = UBOOT_NET_LOCK.lock();
+    UBOOT_NIC_STAGE.store(0x20, Ordering::Relaxed);
+    let _lock = UBOOT_LOCK.lock();
+    UBOOT_NIC_STAGE.store(0x22, Ordering::Relaxed);
     let _ctx = UBootContext::enter();
     let total_slots = slots.len();
     let mut sent = 0;
@@ -334,6 +339,7 @@ pub fn eth_send_batch(
         curr_idx = (curr_idx + 1) % total_slots;
         sent += 1;
     }
+    UBOOT_NIC_STAGE.store(0, Ordering::Relaxed);
     sent
 }
 
@@ -341,7 +347,7 @@ pub fn eth_send_batch(
 pub fn eth_receive(_info: &DeviceInfo, buffer: &mut [u8]) -> i32 {
     let jt = UBOOT_JT.load(Ordering::Relaxed);
     if !jt.is_null() {
-        let _lock = UBOOT_NET_LOCK.lock();
+        let _lock = UBOOT_LOCK.lock();
         let _ctx = UBootContext::enter();
         unsafe {
             let copied =
@@ -367,7 +373,9 @@ pub fn eth_receive_batch(
     if jt.is_null() || max_count == 0 {
         return 0;
     }
-    let _lock = UBOOT_NET_LOCK.lock();
+    UBOOT_NIC_STAGE.store(0x30, Ordering::Relaxed);
+    let _lock = UBOOT_LOCK.lock();
+    UBOOT_NIC_STAGE.store(0x31, Ordering::Relaxed);
     let _ctx = UBootContext::enter();
     let total_slots = slots.len();
     let mut received = 0;
@@ -385,6 +393,7 @@ pub fn eth_receive_batch(
             break;
         }
     }
+    UBOOT_NIC_STAGE.store(0, Ordering::Relaxed);
     received
 }
 
@@ -433,7 +442,7 @@ pub fn dev_open(info: &mut DeviceInfo) -> i32 {
         return -1;
     }
     if info.type_ == DEV_TYP_NET {
-        let _lock = UBOOT_NET_LOCK.lock();
+        let _lock = UBOOT_LOCK.lock();
         let _ctx = UBootContext::enter();
         unsafe {
             ((*jt).eth_set_current)();
@@ -462,7 +471,7 @@ pub fn dev_close(info: &mut DeviceInfo) -> i32 {
         return -1;
     }
     if info.type_ == DEV_TYP_NET {
-        let _lock = UBOOT_NET_LOCK.lock();
+        let _lock = UBOOT_LOCK.lock();
         let _ctx = UBootContext::enter();
         unsafe {
             ((*jt).eth_halt)();

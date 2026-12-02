@@ -445,6 +445,12 @@ impl BtreeAccountStore {
                 let mut lock = SHARDS[shard_idx].lock();
                 if let Some(db) = lock.as_mut() {
                     has_db = true;
+                    db.prefetch_keys_iter(shard_items.len(), |idx| {
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(shard_items[idx].0.as_bytes());
+                        k
+                    });
                     for (account, (first_old_info, target_info)) in shard_items {
                         key[1..33].copy_from_slice(account.as_bytes());
                         if !target_info.head.is_zero() {
@@ -569,6 +575,43 @@ impl BtreeAccountStore {
             return true;
         }
         hot_account_exists(account)
+    }
+
+    /// Batch-prefetches non-resident B-Tree leaf pages for a sorted slice of `Account`s across
+    /// K3's 64 shards (`>> 2`), skipping accounts filtered by `ACCOUNT_BLOOM` or cached in `HOT_ACCOUNTS`.
+    pub fn prefetch_sorted_accounts(&self, sorted_accounts: &[Account]) {
+        if sorted_accounts.len() <= 1 {
+            return;
+        }
+        let bloom_ready = !cfg!(test) && ACCOUNT_BLOOM_READY.load(Ordering::Acquire);
+        let mut i = 0;
+        let n = sorted_accounts.len();
+        while i < n {
+            let shard_idx = (sorted_accounts[i].as_bytes()[0] >> 2) as usize;
+            let mut j = i + 1;
+            while j < n && ((sorted_accounts[j].as_bytes()[0] >> 2) as usize) == shard_idx {
+                j += 1;
+            }
+            let slice = &sorted_accounts[i..j];
+            if slice.len() > 1 {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    db.prefetch_keys_iter(slice.len(), |idx| {
+                        let acc = &slice[idx];
+                        if (bloom_ready && !account_bloom_may_contain(acc.as_bytes()))
+                            || (!cfg!(test) && hot_account_exists(acc))
+                        {
+                            return [0u8; KEY_SIZE];
+                        }
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(acc.as_bytes());
+                        k
+                    });
+                }
+            }
+            i = j;
+        }
     }
 
     pub fn get(&self, account: &Account) -> Option<AccountInfo> {

@@ -216,6 +216,95 @@ impl BlockGenerator {
             }
 
             let num_accounts = self.accounts.len();
+            if remaining >= 64 && num_accounts >= 8 && self.accounts.iter().all(|a| a.is_open) {
+                let start_rr = self.round_robin_idx;
+                self.round_robin_idx += remaining;
+                let base_steps = remaining / num_accounts;
+                let extra_rem = remaining % num_accounts;
+                let start_mod = start_rr % num_accounts;
+
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(8)
+                    .clamp(1, 32);
+                let chunk_size = (num_accounts + n_threads - 1) / n_threads;
+                let mut per_acc_blocks: Vec<Vec<Block>> =
+                    (0..num_accounts).map(|_| Vec::new()).collect();
+
+                std::thread::scope(|s| {
+                    for (chunk_idx, (acc_chunk, out_chunk)) in self
+                        .accounts
+                        .chunks_mut(chunk_size)
+                        .zip(per_acc_blocks.chunks_mut(chunk_size))
+                        .enumerate()
+                    {
+                        let acc_base = chunk_idx * chunk_size;
+                        s.spawn(move || {
+                            for (local_i, (acc, out_vec)) in
+                                acc_chunk.iter_mut().zip(out_chunk.iter_mut()).enumerate()
+                            {
+                                let acc_idx = acc_base + local_i;
+                                let dist = (acc_idx + num_accounts - start_mod) % num_accounts;
+                                let steps = base_steps + usize::from(dist < extra_rem);
+                                out_vec.reserve_exact(steps);
+                                for _ in 0..steps {
+                                    match strategy {
+                                        Strategy::Chained => {
+                                            let send_amount = Amount::raw(1000);
+                                            if acc.balance > send_amount {
+                                                acc.balance = acc.balance - send_amount;
+                                            }
+                                            let dest =
+                                                PrivateKey::from(rand::random::<u64>()).account();
+                                            let root = Root::from(acc.frontier);
+                                            let work =
+                                                Self::compute_work_internal(dev_threshold, &root);
+                                            let block: Block = StateBlockArgs {
+                                                key: &acc.key,
+                                                previous: acc.frontier,
+                                                representative: acc.representative,
+                                                balance: acc.balance,
+                                                link: dest.into(),
+                                                work,
+                                            }
+                                            .into();
+                                            acc.frontier = block.hash();
+                                            out_vec.push(block);
+                                        }
+                                        Strategy::Change => {
+                                            let new_rep = PublicKey::from(rand::random::<u64>());
+                                            acc.representative = new_rep;
+                                            let root = Root::from(acc.frontier);
+                                            let work =
+                                                Self::compute_work_internal(dev_threshold, &root);
+                                            let block: Block = StateBlockArgs {
+                                                key: &acc.key,
+                                                previous: acc.frontier,
+                                                representative: new_rep,
+                                                balance: acc.balance,
+                                                link: Link::zero(),
+                                                work,
+                                            }
+                                            .into();
+                                            acc.frontier = block.hash();
+                                            out_vec.push(block);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+
+                let mut cursors = vec![0usize; num_accounts];
+                for p in 0..remaining {
+                    let acc_idx = (start_rr + p) % num_accounts;
+                    let step_i = cursors[acc_idx];
+                    cursors[acc_idx] = step_i + 1;
+                    blocks.push(per_acc_blocks[acc_idx][step_i].clone());
+                }
+                return BlockBatch { blocks };
+            }
             for _ in 0..remaining {
                 let acc_idx = self.round_robin_idx % num_accounts;
                 self.round_robin_idx += 1;

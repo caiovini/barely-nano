@@ -56,6 +56,19 @@ const PMIC_ADDR: u8 = 0x41;          // 7-bit I2C address (from DTS: reg = <0x41
 const SPM8821_WDT_CTRL: u8 = 0x44;   // WDT control register
 const SPM8821_WDT_ENABLE: u8 = 0x08; // bit 3 = WDT enable
 
+// ── SpacemiT AU4562 CPU Dual-Rail Buck Regulator (`au4562@75` on PWR I2C8) ───
+// Verified from `u-boot-pico-itx-k3/firmware/fsbl.bin` (`0x1e784..0x1eb34`, `0x34578`)
+// and `opensbi_fdt.dtb` (`twsi8@d401d800/au4562@75`):
+//   - `PAGE = 0x00`: `ADCDC_REG2` (`VDD08_M1A100` — A100 clusters, SPL sets 190 = 950 mV)
+//   - `PAGE = 0x01`: `ADCDC_REG1` (`VDD08_X100`   — X100 clusters, SPL sets 188 = 940 mV when DRO > 211)
+//   - `VOUT_MODE`    = reg `0x20` (1 byte)
+//   - `VOUT_COMMAND` = reg `0x21` (2 bytes LE u16, linear range `540..=1000 mV` at `5 mV/LSB`: `190 = 950 mV`)
+const AU4562_ADDR: u8 = 0x75;
+const AU4562_REG_PAGE: u8 = 0x00;
+const AU4562_REG_VOUT_MODE: u8 = 0x20;
+const AU4562_REG_VOUT_CMD: u8 = 0x21;
+const AU4562_SEL_950MV: u16 = 190; // 190 * 5 mV = 950 mV (k3_ds.md V1.10 §5.1 VDD08_X100 Typ = 0.95V)
+
 // Timeout for busy-wait loops (iterations).  At ~10 µs per poll this gives
 // a ~10 ms window before we declare the bus stuck and bail.
 const I2C_TIMEOUT: u32 = 1000;
@@ -266,5 +279,145 @@ pub fn kick() -> bool {
         i2c_reset();
 
         true
+    }
+}
+
+/// Multi-byte register read matching `u-boot-pico-itx-k3/drivers/i2c/k1_i2c.c:__i2c_read`.
+unsafe fn i2c_read_reg(chip: u8, reg: u8, out: &mut [u8]) -> bool {
+    if out.is_empty() {
+        return false;
+    }
+    i2c_reset();
+    if !i2c_write_byte((chip << 1) & 0xFE, true, false, true) {
+        i2c_reset();
+        return false;
+    }
+    if !i2c_write_byte(reg, false, false, true) {
+        i2c_reset();
+        return false;
+    }
+    if !i2c_write_byte((chip << 1) | 0x01, true, false, true) {
+        i2c_reset();
+        return false;
+    }
+    let last = out.len() - 1;
+    for (idx, byte_out) in out.iter_mut().enumerate() {
+        if !wait_isr(0, ISR_IBB) {
+            i2c_reset();
+            return false;
+        }
+        wr(ICR, rd(ICR) & !ICR_START);
+        if idx == last {
+            wr(ICR, rd(ICR) | ICR_STOP);
+            wr(ICR, rd(ICR) | ICR_ACKNAK); // NACK final byte
+        } else {
+            wr(ICR, rd(ICR) & !ICR_STOP);
+            wr(ICR, rd(ICR) & !ICR_ACKNAK); // ACK intermediate bytes
+        }
+        wr(ICR, rd(ICR) & !ICR_ALDIE);
+        wr(ICR, rd(ICR) | ICR_TB);
+
+        if !wait_isr(ISR_IRF, 0) {
+            i2c_reset();
+            return false;
+        }
+        *byte_out = rd(IDBR) as u8;
+        wr(ISR, rd(ISR) | ISR_IRF);
+    }
+    i2c_reset();
+    true
+}
+
+/// Multi-byte register write matching `u-boot-pico-itx-k3/drivers/i2c/k1_i2c.c:__i2c_write`.
+unsafe fn i2c_write_reg(chip: u8, reg: u8, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    i2c_reset();
+    if !i2c_write_byte((chip << 1) & 0xFE, true, false, true) {
+        i2c_reset();
+        return false;
+    }
+    if !i2c_write_byte(reg, false, false, true) {
+        i2c_reset();
+        return false;
+    }
+    let last = data.len() - 1;
+    for (idx, &b) in data.iter().enumerate() {
+        if !i2c_write_byte(b, false, idx == last, true) {
+            i2c_reset();
+            return false;
+        }
+    }
+    i2c_reset();
+    true
+}
+
+/// Aligns SpacemiT K3 `VDD08_X100` (`ADCDC_REG1` on `au4562@75`, PWR I2C8) to `0.950 V` (`950 mV`),
+/// matching `k3_ds.md` V1.10 §5.1 (`VDD08_X100 Typ = 0.95V`) when older SPL firmware (`DRO > 211`)
+/// undervolts X100 to `0.940 V` (`940 mV`, selector `188`).
+///
+/// Cross-checks `PAGE 0` (`VDD08_M1A100`) and `PAGE 1` (`VDD08_X100`) selectors in `[180..=200]`
+/// (`900..=1000 mV`) before writing, and returns `Some((old_x100_mv, new_x100_mv, a100_mv))`.
+pub fn align_k3_vdd_x100_950mv() -> Option<(u16, u16, u16)> {
+    if crate::trap::probe_read_u32(APBC_BASE + APBC_TWSI8_OFFSET).is_none()
+        || crate::trap::probe_read_u32(I2C8_BASE).is_none()
+    {
+        return None;
+    }
+    // SAFETY: Single-threaded boot hart accesses mapped `I2C8_BASE` (`0xd401d800`) after `trap::init()`,
+    // validating both `au4562@75` rail selectors (`900..=1000 mV`) before updating `PAGE 1` `VOUT_COMMAND`.
+    unsafe {
+        // 1. Cross-verify PAGE 0 (`ADCDC_REG2` = `VDD08_M1A100`, expected 190 = 950 mV or 200 = 1000 mV)
+        if !i2c_write_reg(AU4562_ADDR, AU4562_REG_PAGE, &[0x00]) {
+            return None;
+        }
+        let mut vmode = [0u8; 1];
+        if !i2c_read_reg(AU4562_ADDR, AU4562_REG_VOUT_MODE, &mut vmode) {
+            return None;
+        }
+        let mut a100_buf = [0u8; 2];
+        if !i2c_read_reg(AU4562_ADDR, AU4562_REG_VOUT_CMD, &mut a100_buf) {
+            return None;
+        }
+        let a100_sel = u16::from_le_bytes(a100_buf);
+        if !(180..=200).contains(&a100_sel) {
+            return None;
+        }
+
+        // 2. Select PAGE 1 (`ADCDC_REG1` = `VDD08_X100`) and read current selector
+        if !i2c_write_reg(AU4562_ADDR, AU4562_REG_PAGE, &[0x01]) {
+            return None;
+        }
+        if !i2c_read_reg(AU4562_ADDR, AU4562_REG_VOUT_MODE, &mut vmode) {
+            return None;
+        }
+        let mut x100_buf = [0u8; 2];
+        if !i2c_read_reg(AU4562_ADDR, AU4562_REG_VOUT_CMD, &mut x100_buf) {
+            return None;
+        }
+        let old_sel = u16::from_le_bytes(x100_buf);
+        if !(180..=200).contains(&old_sel) {
+            return None;
+        }
+
+        // 3. Raise to 190 (950 mV) if SPL undervolted below 950 mV, then read back to confirm
+        let new_sel = if old_sel < AU4562_SEL_950MV {
+            if !i2c_write_reg(AU4562_ADDR, AU4562_REG_VOUT_CMD, &AU4562_SEL_950MV.to_le_bytes()) {
+                return None;
+            }
+            for _ in 0..5000 {
+                core::hint::spin_loop();
+            }
+            let mut verify_buf = [0u8; 2];
+            if !i2c_read_reg(AU4562_ADDR, AU4562_REG_VOUT_CMD, &mut verify_buf) {
+                return None;
+            }
+            u16::from_le_bytes(verify_buf)
+        } else {
+            old_sel
+        };
+
+        Some((old_sel * 5, new_sel * 5, a100_sel * 5))
     }
 }

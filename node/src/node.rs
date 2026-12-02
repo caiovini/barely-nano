@@ -198,8 +198,16 @@ impl Node {
     }
 
     pub fn tick_monitor(&self) {
+        self.tick_rep_and_telemetry();
+        self.tick_monitor_log_only();
+    }
+
+    pub fn tick_rep_and_telemetry(&self) {
         self.rep_tiers_calculator.calculate_tiers();
         self.telemetry.trigger_if_due();
+    }
+
+    pub fn tick_monitor_log_only(&self) {
         if let Some(mut guard) = self.monitor.try_lock() {
             let cancel_token = rsnano_core::utils::CancellationToken::new();
             rsnano_core::utils::Tickable::tick(&mut *guard, &cancel_token);

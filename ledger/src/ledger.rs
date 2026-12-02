@@ -400,6 +400,7 @@ fn execute_prefetch_slice(
     pend_q: &[rsnano_core::PendingKey],
     pend_r: &mut [Option<rsnano_core::PendingInfo>],
 ) {
+    store.block.prefetch_sorted_query_hashes(hash_q);
     for ((hash, flags), out) in hash_q.iter().zip(hash_r.iter_mut()) {
         if (flags & PREFETCH_NEED_BLOCK) != 0 {
             let blk = store.block.get(hash);
@@ -411,9 +412,11 @@ fn execute_prefetch_slice(
             *out = (exists, None);
         }
     }
+    store.account.prefetch_sorted_accounts(acct_q);
     for (acc, out) in acct_q.iter().zip(acct_r.iter_mut()) {
         *out = store.account.get(acc);
     }
+    store.pending.prefetch_sorted_keys(pend_q);
     for (pk, out) in pend_q.iter().zip(pend_r.iter_mut()) {
         *out = store.pending.get(pk);
     }
@@ -425,6 +428,7 @@ fn execute_cement_prefetch_slice(
     hashes: &[BlockHash],
     blocks: &mut [Option<SavedBlock>],
 ) {
+    store.block.prefetch_sorted_hashes(hashes);
     for (h, out) in hashes.iter().zip(blocks.iter_mut()) {
         *out = store.block.get(h);
     }
@@ -435,9 +439,7 @@ fn execute_conf_heights_slice(
     store: &BtreeStore,
     heights: &[(Account, rsnano_core::ConfirmationHeightInfo)],
 ) {
-    for (account, conf_height) in heights {
-        store.confirmation_height.put(account, conf_height);
-    }
+    store.confirmation_height.put_batch(heights);
 }
 
 /// SAFETY: Caller must guarantee all raw pointers inside `job` remain valid and exclusively
@@ -543,7 +545,7 @@ pub(crate) fn prefetch_cement_blocks_parallel(
     let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
     let c_online = stripe_guard.is_some()
         && LEDGER_C_ONLINE.load(Ordering::Relaxed)
-        && !kernel_common::storage::wal::is_wal_bg_pending();
+        && !kernel_common::storage::wal::is_wal_bg_blocking_ledger_c();
 
     if b_online && c_online && n >= 12 {
         let cut1 = sorted_hashes.partition_point(|h| (h.as_bytes()[0] >> 2) < 21);
@@ -636,7 +638,7 @@ pub(crate) fn flush_conf_heights_parallel(
     let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
     let c_online = stripe_guard.is_some()
         && LEDGER_C_ONLINE.load(Ordering::Relaxed)
-        && !kernel_common::storage::wal::is_wal_bg_pending();
+        && !kernel_common::storage::wal::is_wal_bg_blocking_ledger_c();
 
     if b_online && c_online && n >= 12 {
         let cut1 = sorted_heights.partition_point(|(a, _)| (a.as_bytes()[0] >> 2) < 21);
@@ -2486,7 +2488,7 @@ impl Ledger {
                 let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
                 let c_online = stripe_guard.is_some()
                     && LEDGER_C_ONLINE.load(Ordering::Relaxed)
-                    && !kernel_common::storage::wal::is_wal_bg_pending();
+                    && !kernel_common::storage::wal::is_wal_bg_blocking_ledger_c();
 
                 if b_online && c_online {
                     let h_cut1 =
@@ -2660,7 +2662,7 @@ impl Ledger {
             let b_val_online = val_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
             let c_val_online = val_guard.is_some()
                 && LEDGER_C_ONLINE.load(Ordering::Relaxed)
-                && !kernel_common::storage::wal::is_wal_bg_pending();
+                && !kernel_common::storage::wal::is_wal_bg_blocking_ledger_c();
 
             if b_val_online && c_val_online {
                 while batch_slots.len() < len {
@@ -3340,7 +3342,7 @@ impl Ledger {
             let b_online = stripe_guard.is_some() && LEDGER_B_ONLINE.load(Ordering::Relaxed);
             let c_online = stripe_guard.is_some()
                 && LEDGER_C_ONLINE.load(Ordering::Relaxed)
-                && !kernel_common::storage::wal::is_wal_bg_pending();
+                && !kernel_common::storage::wal::is_wal_bg_blocking_ledger_c();
 
             if ran_3_stripe_val && !(b_online && c_online) {
                 for st in stripes.iter() {
@@ -4905,6 +4907,543 @@ mod slotted_btree_tests {
 
         for i in 0..kernel_common::storage::SHARD_COUNT {
             *kernel_common::storage::SHARDS[i].lock() = None;
+        }
+    }
+
+    #[test]
+    fn wal_fair_waterfilling_and_cyclic_cursor_prevent_64_shard_starvation() {
+        use core::sync::atomic::Ordering;
+        use kernel_common::storage::{bpm, wal, GLOBAL_STORAGE, SHARDS, SHARD_COUNT};
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        *GLOBAL_STORAGE.lock() = Some(storage.clone());
+
+        let shard_span = 128usize;
+        let wal_base = 1 + SHARD_COUNT * shard_span;
+        // `area_pages = 300` -> `half_batch_limit(300) == 140` (`< 32 * 8 = 256`), exercising
+        // water-filling across all 32 shards in each half (`0..32` and `32..64`).
+        wal::init(wal_base, 300, 1);
+        wal::set_wal_bg_online(true);
+        bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+        bpm::NEED_URGENT_CHECKPOINT.store(false, Ordering::Release);
+
+        for i in 0..SHARD_COUNT {
+            let mut pool = BufferPool::new(storage.clone(), 48, 1 + i * shard_span);
+            pool.set_shard_index(i);
+            *SHARDS[i].lock() = Some(BTree::new(pool));
+        }
+
+        // Skew dirty load heavily onto Shards 0 and 32 (48 dirty pages each) while upper shards
+        // 31 and 63 hold 20 dirty pages each. Under sequential iteration, Shards 0 & 32 would
+        // monopolize the budget; max-min water-filling + cyclic `dirty_cursor` must clean upper
+        // shards even while hot pages `1..=4` in Shards 31 & 63 are re-dirtied on every round!
+        for &(s, cnt) in &[(0usize, 48usize), (31, 20), (32, 48), (63, 20)] {
+            let mut g = SHARDS[s].lock();
+            let db = g.as_mut().unwrap();
+            for pid in 1..=cnt {
+                let mut pg = db.bpm.new_page(pid).unwrap();
+                pg.data_mut()[32] = (s as u8) ^ (pid as u8);
+            }
+            assert_eq!(db.bpm.dirty_count(), cnt);
+        }
+
+        for round in 1..=4u8 {
+            assert!(wal::checkpoint_nonblocking());
+            for &s in &[31usize, 63usize] {
+                let mut g = SHARDS[s].lock();
+                let db = g.as_mut().unwrap();
+                for pid in 1..=4 {
+                    let mut pg = db.bpm.fetch_page(pid).unwrap();
+                    pg.data_mut()[33] = round;
+                }
+            }
+            assert!(wal::try_run_wal_bg_flush());
+        }
+
+        for &s in &[31usize, 63usize] {
+            let g = SHARDS[s].lock();
+            let db = g.as_ref().unwrap();
+            assert!(
+                db.bpm.dirty_count() <= 4,
+                "All 20 cold pages in shard {} must be cleaned despite continuous hot-page churn (dirty_count={})",
+                s,
+                db.bpm.dirty_count()
+            );
+        }
+
+        // Verify urgent synchronous relief clears `NEED_URGENT_CHECKPOINT` and drains remaining pages.
+        bpm::NEED_URGENT_CHECKPOINT.store(true, Ordering::Release);
+        let flushed = wal::checkpoint_urgent().unwrap();
+        assert!(flushed > 0);
+        assert!(!bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire));
+
+        let _ = wal::checkpoint().unwrap();
+        for i in 0..SHARD_COUNT {
+            let g = SHARDS[i].lock();
+            let db = g.as_ref().unwrap();
+            assert_eq!(db.bpm.dirty_count(), 0);
+            assert!(db.bpm.cached_page_count() <= db.bpm.target_frames());
+        }
+
+        wal::set_wal_bg_online(false);
+        bpm::NEED_CHECKPOINT.store(false, Ordering::Relaxed);
+        bpm::NEED_URGENT_CHECKPOINT.store(false, Ordering::Release);
+        for i in 0..SHARD_COUNT {
+            bpm::SHARD_DIRTY_EST[i].store(0, Ordering::Relaxed);
+            bpm::SHARD_URGENT[i].store(false, Ordering::Relaxed);
+            *SHARDS[i].lock() = None;
+        }
+        *GLOBAL_STORAGE.lock() = None;
+    }
+
+    #[test]
+    fn btree_prefetch_keys_iter_resolves_and_loads_evicted_leaves_in_batch() {
+        use kernel_common::storage::btree::KEY_SIZE;
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        let pool = BufferPool::new(storage.clone(), 36, 1);
+        let mut tree = BTree::new(pool);
+
+        let make_key = |idx: u32| -> [u8; KEY_SIZE] {
+            let mut k = [0u8; KEY_SIZE];
+            k[0] = 2; // TABLE_BLOCKS (cold leaf priority = 1)
+            let h = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            k[1..9].copy_from_slice(&h.to_be_bytes());
+            k[9..13].copy_from_slice(&idx.to_be_bytes());
+            k
+        };
+
+        for idx in 0..800u32 {
+            let k = make_key(idx);
+            let mut val = [0u8; 216];
+            val[0..4].copy_from_slice(&idx.to_le_bytes());
+            val[212..216].copy_from_slice(&(!idx).to_le_bytes());
+            assert!(tree.insert(k, &val));
+            if idx % 80 == 79 {
+                tree.flush().unwrap();
+                tree.bpm.trim_excess();
+            }
+        }
+        tree.flush().unwrap();
+        tree.bpm.trim_excess();
+        assert!(tree.page_count() > tree.bpm.target_frames());
+
+        let mut evicted_indices = alloc::vec::Vec::new();
+        for idx in 0..800u32 {
+            let k = make_key(idx);
+            if tree.resolve_first_missing_page(&k).is_some() {
+                evicted_indices.push(idx);
+                if evicted_indices.len() == 16 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            evicted_indices.len() >= 10,
+            "Expected evicted leaf pages when tree_pages={} > target_frames={}",
+            tree.page_count(),
+            tree.bpm.target_frames()
+        );
+
+        tree.prefetch_keys_iter(evicted_indices.len(), |i| make_key(evicted_indices[i]));
+        for &idx in &evicted_indices {
+            let k = make_key(idx);
+            assert_eq!(
+                tree.resolve_first_missing_page(&k),
+                None,
+                "Key {} leaf page should be resident immediately after prefetch_keys_iter",
+                idx
+            );
+            let got = tree
+                .get_with(&k, |v| {
+                    (
+                        u32::from_le_bytes(v[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(v[212..216].try_into().unwrap()),
+                    )
+                })
+                .unwrap();
+            assert_eq!(got, (idx, !idx));
+        }
+    }
+
+    #[test]
+    fn k3_uboot_jt_nvme_decoder_resolves_exact_elf_cached_bdev() {
+        // Exact machine code from `u-boot-pico-itx-k3/u-boot`:
+        // 0000000102018928 <blk_get_capacity>:
+        //   102018928: 1141       addi sp,sp,-16
+        //   10201892a: e406       sd   ra,8(sp)
+        //   10201892c: fafff0ef   jal  1020188da <export_get_nvme_blk_dev>
+        let mut blk_get_cap = [0u8; 8];
+        blk_get_cap[0..2].copy_from_slice(&0x1141u16.to_le_bytes());
+        blk_get_cap[2..4].copy_from_slice(&0xe406u16.to_le_bytes());
+        blk_get_cap[4..8].copy_from_slice(&0xfaff_f0efu32.to_le_bytes());
+
+        // Relocated by +0x3fcb_0000 into K3 top-of-DRAM (`0x4fed_xxxx`):
+        let reloc = 0x3fcb_0000usize;
+        let target = kernel_common::nvme::decode_riscv_first_call_target(
+            0x1_0201_8928 + reloc,
+            &blk_get_cap,
+        );
+        assert_eq!(target, Some(0x1_0201_88da + reloc));
+
+        // 00000001020188da <export_get_nvme_blk_dev>:
+        //   1020188da: 1141       addi  sp,sp,-16
+        //   1020188dc: e022       sd    s0,0(sp)
+        //   1020188de: e406       sd    ra,8(sp)
+        //   1020188e0: 000d2417   auipc s0,0xd2
+        //   1020188e4: 1c040413   addi  s0,s0,448 # 1020eaaa0 <cached_bdev.0>
+        let mut export_fn = [0u8; 14];
+        export_fn[0..2].copy_from_slice(&0x1141u16.to_le_bytes());
+        export_fn[2..4].copy_from_slice(&0xe022u16.to_le_bytes());
+        export_fn[4..6].copy_from_slice(&0xe406u16.to_le_bytes());
+        export_fn[6..10].copy_from_slice(&0x000d_2417u32.to_le_bytes());
+        export_fn[10..14].copy_from_slice(&0x1c04_0413u32.to_le_bytes());
+
+        let cached_bdev = kernel_common::nvme::decode_riscv_first_pcrel_addr(
+            0x1_0201_88da + reloc,
+            &export_fn,
+        );
+        assert_eq!(cached_bdev, Some(0x1_020e_aaa0 + reloc));
+    }
+
+    #[test]
+    fn buffer_pool_urgent_checkpoint_fires_when_tail_frame_ratchets_meta_len() {
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(32)));
+        // `BufferPool::new(_, 3840, 1)` configures `target_frames = 3840`, `max_frames = 4096`
+        // (`urgent_margin = 128`), matching K3 High-DRAM overflow geometry.
+        let mut bpm = BufferPool::new(storage, 3840, 1);
+        assert_eq!(bpm.target_frames(), 3840);
+        assert_eq!(bpm.max_frames(), 4096);
+
+        // Fill up to `max_frames - 1` (`4095` dirty pages), ratcheting `meta.len()` to `4095`
+        // with a dirty tail frame (`fid = 4094`).
+        for pid in 0..4095usize {
+            let _g = bpm.new_page(pid).unwrap();
+        }
+        assert!(bpm.needs_urgent_checkpoint());
+
+        // Simulate a partial WAL checkpoint cleaning the OLDEST 500 frames (`0..500`) while
+        // the tail frame (`pid = 4094`) remains dirty (`dirty_count = 3595 < target_frames`).
+        // `trim_excess()` stops at the dirty tail frame, keeping `meta.len() == 4095`.
+        for pid in 0..500usize {
+            let gen = bpm.frame_meta(pid).gen;
+            bpm.mark_clean(pid, gen);
+        }
+        bpm.trim_excess();
+        assert_eq!(bpm.dirty_count(), 3595);
+        assert!(!bpm.needs_urgent_checkpoint());
+
+        // Re-dirty 373 of those clean frames (`dirty_count = 3968 == max_frames - 128`), leaving
+        // exactly `margin = 128` clean/unallocated frames: `needs_urgent_checkpoint()` MUST fire!
+        for pid in 0..373usize {
+            let mut g = bpm.fetch_page(pid).unwrap();
+            g.data_mut()[0] ^= 1;
+        }
+        assert_eq!(bpm.dirty_count(), 3968);
+        assert!(bpm.needs_urgent_checkpoint());
+    }
+
+    #[test]
+    fn buffer_pool_preserves_clean_internal_floor_when_overflow_available() {
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(32)));
+        // `target_frames = 3840`, `max_frames = 4096`, `urgent_margin = 128` -> `min_clean_floor = 128`.
+        let mut bpm = BufferPool::new(storage, 3840, 1);
+
+        // Populate `128` clean internal B-Tree routing pages (`bytes[0] == 0`, `ref_count = 4`).
+        for pid in 0..128usize {
+            {
+                let mut g = bpm.new_page(pid).unwrap();
+                g.data_mut()[0] = 0; // internal node marker
+            }
+            let gen = bpm.frame_meta(pid).gen;
+            bpm.mark_clean(pid, gen);
+        }
+        assert_eq!(bpm.dirty_count(), 0);
+
+        // Fill the remaining `3712` frames up to `target_frames` (`3840` total, `128` clean <= floor).
+        for pid in 128..3840usize {
+            let mut g = bpm.new_page(pid).unwrap();
+            g.data_mut()[0] = 1; // leaf marker
+        }
+        assert_eq!(bpm.cached_page_count(), 3840);
+        assert_eq!(bpm.dirty_count(), 3712);
+
+        // Allocating page `3840` must expand into overflow frame `3840` in O(1) rather than sweeping
+        // `5 * 3840` frames to evict the `128` hot clean internal routing pages!
+        {
+            let mut g = bpm.new_page(3840).unwrap();
+            g.data_mut()[0] = 1;
+        }
+        assert_eq!(bpm.cached_page_count(), 3841);
+        for pid in 0..128usize {
+            assert!(
+                bpm.is_resident(pid),
+                "Clean internal routing page {} must remain resident while overflow headroom exists",
+                pid
+            );
+        }
+    }
+
+    #[test]
+    fn vlog_compact_pending_and_wal_power_loss_recovery() {
+        use super::{Amount, Block, BlockError};
+        use kernel_common::storage::{vlog, wal, GLOBAL_STORAGE, SHARDS, SHARD_COUNT};
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        *GLOBAL_STORAGE.lock() = Some(storage.clone());
+
+        let shard_stride = 64usize;
+        let wal_base = 1 + SHARD_COUNT * shard_stride;
+        let area_pages = 512usize;
+        let vlog_base = wal_base + 2 * area_pages;
+        let vlog_pages = 3000usize;
+        let epoch = 7u64;
+
+        for i in 0..SHARD_COUNT {
+            let mut bpm = BufferPool::new(storage.clone(), 64, 1 + i * shard_stride);
+            bpm.set_shard_index(i);
+            *SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+        wal::init(wal_base, area_pages, epoch);
+        vlog::init(vlog_base, vlog_pages, [0; vlog::VLOG_STRIPES]);
+        assert!(vlog::is_enabled());
+
+        // Deterministically pick 3 accounts across Stripes 0, 1, 2.
+        let mut keys_by_stripe: [Option<rsnano_core::PrivateKey>; 3] = [None, None, None];
+        let mut seed = 100u64;
+        while keys_by_stripe.iter().any(|k| k.is_none()) {
+            let k = rsnano_core::PrivateKey::from(seed);
+            let s = super::acct_stripe(&k.account());
+            if keys_by_stripe[s].is_none() {
+                keys_by_stripe[s] = Some(k);
+            }
+            seed += 1;
+        }
+        let [k0, k1, k2] = keys_by_stripe.map(Option::unwrap);
+
+        let mk_state = |key: &rsnano_core::PrivateKey,
+                        prev: BlockHash,
+                        bal: Amount,
+                        link: rsnano_core::Link|
+         -> Block {
+            rsnano_core::StateBlockArgs {
+                key,
+                previous: prev,
+                representative: key.public_key(),
+                balance: bal,
+                link,
+                work: 0.into(),
+            }
+            .into()
+        };
+
+        let ledger = crate::LedgerBuilder::new()
+            .constants(crate::ledger_constants::LEDGER_CONSTANTS_STUB.clone())
+            .finish()
+            .unwrap();
+        let gen_key = rsnano_core::DEV_GENESIS_KEY.clone();
+        let gen_hash = ledger.constants.genesis_block.hash();
+        let mut gen_bal = Amount::MAX;
+
+        // Batch 1 (committed): Genesis sends 1000 raw to k0, k1, k2; k0 & k1 open; k0 sends 300 raw to k2.
+        gen_bal -= Amount::raw(1000);
+        let g0 = mk_state(&gen_key, gen_hash, gen_bal, k0.account().into());
+        gen_bal -= Amount::raw(1000);
+        let g1 = mk_state(&gen_key, g0.hash(), gen_bal, k1.account().into());
+        gen_bal -= Amount::raw(1000);
+        let g2 = mk_state(&gen_key, g1.hash(), gen_bal, k2.account().into());
+        let o0 = mk_state(&k0, BlockHash::zero(), Amount::raw(1000), g0.hash().into());
+        let o1 = mk_state(&k1, BlockHash::zero(), Amount::raw(1000), g1.hash().into());
+        let s0 = mk_state(&k0, o0.hash(), Amount::raw(700), k2.account().into());
+
+        let batch1 = [g0.clone(), g1.clone(), g2.clone(), o0.clone(), o1.clone(), s0.clone()];
+        let res1 = ledger.process_batch(batch1.iter());
+        for (st, _) in &res1.processed {
+            assert_eq!(*st, Ok(()));
+        }
+
+        // Verify `TABLE_BLOCKS = 2` stores 41-byte VLOG pointer for `o0` (has successor `s0`)
+        // and 9-byte VLOG pointer for `s0` (head block, zero successor)!
+        let raw_cell_len = |table: u8, key_bytes: &[u8]| -> usize {
+            let shard_idx = (key_bytes[0] as usize) >> 2;
+            let mut full_key = [0u8; KEY_SIZE];
+            full_key[0] = table;
+            full_key[1..1 + key_bytes.len()].copy_from_slice(key_bytes);
+            let mut guard = SHARDS[shard_idx].lock();
+            guard
+                .as_mut()
+                .unwrap()
+                .get_with(&full_key, |v| v.len())
+                .expect("B-Tree key must exist")
+        };
+        assert_eq!(raw_cell_len(2, o0.hash().as_bytes()), 41);
+        assert_eq!(raw_cell_len(2, s0.hash().as_bytes()), 9);
+        assert_eq!(ledger.store.successors.get(&o0.hash()), Some(s0.hash()));
+        assert_eq!(ledger.store.successors.get(&s0.hash()), None);
+
+        // Verify `TABLE_PENDING = 7` stores compact `35`-byte `PendingInfo` (instead of 49 bytes) for `300 raw`!
+        let mut pend_key_bytes = [0u8; 64];
+        pend_key_bytes[..32].copy_from_slice(k2.account().as_bytes());
+        pend_key_bytes[32..64].copy_from_slice(s0.hash().as_bytes());
+        assert_eq!(raw_cell_len(7, &pend_key_bytes), 35);
+
+        // Persist Batch 1 atomically via WAL + VLOG flush!
+        let persisted = wal::checkpoint().expect("Batch 1 WAL checkpoint must succeed");
+        assert!(persisted > 0);
+        let committed_vlog_pos = vlog::current_positions();
+        assert!(committed_vlog_pos.iter().any(|&p| p > 0));
+
+        // Batch 2 (UNCOMMITTED before power loss): k2 opens receiving g2 + s0, and k1 sends 250 raw to k0.
+        let o2_uncommitted = mk_state(&k2, BlockHash::zero(), Amount::raw(1000), g2.hash().into());
+        let r2_uncommitted = mk_state(&k2, o2_uncommitted.hash(), Amount::raw(1300), s0.hash().into());
+        let s1_uncommitted = mk_state(&k1, o1.hash(), Amount::raw(750), k0.account().into());
+        let batch2 = [
+            o2_uncommitted.clone(),
+            r2_uncommitted.clone(),
+            s1_uncommitted.clone(),
+        ];
+        let res2 = ledger.process_batch(batch2.iter());
+        for (st, _) in &res2.processed {
+            assert_eq!(*st, Ok(()));
+        }
+        // Flush uncommitted VLOG tail to storage BEFORE WAL commit, then simulate a TORN WAL commit!
+        let _ = vlog::sync_all();
+        assert!(vlog::current_positions() != committed_vlog_pos);
+
+        // Simulate sudden power loss mid-WAL-write (corrupting a hypothetical 2nd WAL batch or
+        // dropping all dirty BufferPools before WAL commit):
+        for i in 0..SHARD_COUNT {
+            *SHARDS[i].lock() = None;
+        }
+        vlog::disable();
+
+        // Reboot & run `recover_with_vlog` on the underlying RamDisk:
+        let (replayed, recovered_vlog) = {
+            let mut disk = storage.lock();
+            wal::recover_with_vlog(&mut disk, wal_base, area_pages, epoch)
+        };
+        assert!(replayed > 0);
+        assert_eq!(recovered_vlog, Some(committed_vlog_pos));
+
+        // Mount fresh BufferPools + re-init VLOG from `committed_vlog_pos` (forcing cold VLOG disk reads):
+        let next_epoch = epoch + 1;
+        wal::init(wal_base, area_pages, next_epoch);
+        vlog::init(vlog_base, vlog_pages, committed_vlog_pos);
+        for i in 0..SHARD_COUNT {
+            let mut bpm = BufferPool::new(storage.clone(), 64, 1 + i * shard_stride);
+            bpm.set_shard_index(i);
+            *SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+
+        let recovered_ledger = crate::LedgerBuilder::new()
+            .constants(crate::ledger_constants::LEDGER_CONSTANTS_STUB.clone())
+            .finish()
+            .unwrap();
+
+        // Batch 1 blocks, successors, accounts, and compact pending entries MUST all be intact:
+        for b in &batch1 {
+            let sb = recovered_ledger
+                .store
+                .block
+                .get(&b.hash())
+                .expect("Committed Batch 1 VLOG block must survive power loss");
+            assert_eq!(sb.hash(), b.hash());
+        }
+        assert_eq!(
+            recovered_ledger.store.successors.get(&o0.hash()),
+            Some(s0.hash())
+        );
+        assert_eq!(recovered_ledger.store.successors.get(&o1.hash()), None);
+        assert_eq!(
+            recovered_ledger
+                .store
+                .pending
+                .get(&rsnano_core::PendingKey::new(k2.account(), s0.hash()))
+                .unwrap()
+                .amount,
+            Amount::raw(300)
+        );
+
+        // Uncommitted Batch 2 blocks MUST NOT exist, and re-applying Batch 2 after recovery MUST succeed!
+        for b in &batch2 {
+            assert!(recovered_ledger.store.block.get(&b.hash()).is_none());
+        }
+        let res2_retry = recovered_ledger.process_batch(batch2.iter());
+        for (st, _) in &res2_retry.processed {
+            assert_eq!(*st, Ok::<(), BlockError>(()));
+        }
+        assert_eq!(
+            recovered_ledger.store.account.get(&k2.account()).unwrap().balance,
+            Amount::raw(1300)
+        );
+
+        // Clean up global storage & VLOG state so subsequent unit tests run in default mode.
+        vlog::disable();
+        for i in 0..SHARD_COUNT {
+            *SHARDS[i].lock() = None;
+        }
+        *GLOBAL_STORAGE.lock() = None;
+    }
+
+    #[test]
+    fn btree_128_max_keys_packs_compact_vlog_leaves_and_rebalances() {
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(8)));
+        let bpm = BufferPool::new(storage, 256, 1);
+        let mut tree = BTree::new(bpm);
+
+        // 78 compact 9-byte VLOG block cells (`51 B` each = `3,978 B`) must fit inside a SINGLE
+        // 4 KB leaf page (`page_count() == 2`: page 0 metadata + page 1 root leaf) now that
+        // `MAX_KEYS = 128` and `page_is_full_for_insert` uses exact leaf headroom!
+        let make_key = |i: usize| -> [u8; KEY_SIZE] {
+            let mut k = [0u8; KEY_SIZE];
+            k[0] = 2; // TABLE_BLOCKS
+            let h = ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).to_be_bytes();
+            k[1..9].copy_from_slice(&h);
+            k[9..17].copy_from_slice(&(i as u64).to_be_bytes());
+            k
+        };
+
+        for i in 0..78usize {
+            let mut val = [0u8; 9];
+            val[0] = 0x80;
+            val[1..9].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(tree.insert(make_key(i), &val));
+        }
+        assert_eq!(
+            tree.page_count(),
+            2,
+            "78 compact 9B VLOG entries must pack into a single 4KB leaf before splitting"
+        );
+
+        // Insert up to 300 entries, expand half of them in-place to 41B successors, then delete all.
+        for i in 78..300usize {
+            let mut val = [0u8; 9];
+            val[0] = 0x80;
+            val[1..9].copy_from_slice(&(i as u64).to_le_bytes());
+            assert!(tree.insert(make_key(i), &val));
+        }
+        for i in (0..300usize).step_by(2) {
+            let succ = [(i as u8).wrapping_add(1); 32];
+            assert!(tree.update_compact_successor_32(&make_key(i), &succ));
+        }
+        for i in 0..300usize {
+            let v = tree.search(&make_key(i)).expect("entry must exist");
+            if i % 2 == 0 {
+                assert_eq!(v.len(), 41);
+                assert_eq!(v[0], 0xC0);
+                assert_eq!(&v[9..41], &[(i as u8).wrapping_add(1); 32]);
+            } else {
+                assert_eq!(v.len(), 9);
+                assert_eq!(v[0], 0x80);
+            }
+        }
+        for step in 0..300usize {
+            let idx = (step * 137 + 11) % 300;
+            tree.delete(make_key(idx));
+            assert!(!tree.contains_key(&make_key(idx)));
         }
     }
 }

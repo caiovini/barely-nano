@@ -7,6 +7,7 @@ pub mod clint;
 pub mod crypto;
 pub mod logger;
 pub mod net;
+pub mod nvme;
 pub mod hdmi_fb;
 pub mod pmic_wdt;
 pub mod sbi;

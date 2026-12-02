@@ -9,7 +9,7 @@ All benchmarks preserve **100% Nano protocol integrity and RSNano consensus comp
 - Every block's 32-byte Blake2b hash is computed from its raw wire fields (`StateBlock::finish_batch_16`) and validated against the network Proof-of-Work entry threshold.
 - Every non-local block undergoes full Ed25519 curve decompression, S-scalar malleability enforcement (`s[31] & 0xE0 == 0` matching RSNano `ed25519-dalek-blake2b`), and signature verification (`verify_batch_16` on `VLEN=1024` A100 cores / `verify_batch_4` on `VLEN=256` X100 cores).
 - Every block is validated in causal DAG order through all 14 `BlockValidator` consensus rules (`duplicate`, `account existence`, `frontier continuity`, `burn account`, `pending receive existence & amount`, `balance underflow`, `epoch rules`, `work threshold`, and `signature status`) via lock-free 3-stripe parallel account execution across Harts 6, 5, and 7 (`BatchCommitSlot` `Release`/`Acquire` cross-stripe `send → receive` handoff).
-- Every committed block is persisted into the 64-shard slotted-page B-Tree (`blocks`, `accounts`, `pending`, `successors`, `rep_weights`), buffered in the 12.00 GB High-DRAM Buffer Pool, and flushed to the 1 TB NVMe SSD via the dual-area checksummed Write-Ahead Log (WAL).
+- Every committed block is persisted via the **`SHARDSH5` Hybrid Storage Engine**: immutable compact `SavedBlock` bodies (`<= 240 B`) are streamed sequentially into a **3-stripe append-only Block Value Log (`VLOG`)**, while the **64-shard `MAX_KEYS = 128` slotted-page B-Tree** (`blocks` `9 B`/`41 B` `VLOG` pointers, `accounts`, compact `33..=48 B` `pending`, `rep_weights`) is buffered in the **`11.26 GiB` High-DRAM Buffer Pool** (`75%` = `8.25 GiB` dirty coalescing window) and committed crash-safely to the 1 TB PCIe Gen3 ×4 NVMe SSD via **8 hardware NVMe queues (`QD=64`)** and a **dedicated `Hart 14` asynchronous `256 MB` (`65,536`-page) zero-copy `FUA` + inline RVV `vle64.v` (`WAL_CMT2`) Write-Ahead Log**.
 
 ### Headline Performance Highlights
 
@@ -17,18 +17,21 @@ All benchmarks preserve **100% Nano protocol integrity and RSNano consensus comp
 | :--- | :---: | :--- |
 | **Firmware Binary Size (`barely-nano.bin`)** | **`4.1 MB`** | All 8-way `.bss` L2 hot caches & canonicalized Ed25519 comb tables in `.bss` |
 | **10GbE SFP+ Peak Wire Ingress (`10k` / `50k` / `100k`)** | **`8,220,263.6`** (`1.22 ms`) / **`3,207,659.8`** (`15.59 ms`) / **`2,736,495.7 BPS`** (`36.54 ms`) | `2.19 MB` / `10.94 MB` / `21.88 MB` TCP payload ingested with `0` packet drops |
-| **Peak End-to-End Node Commit Rate (`256` accounts, `100k` blks)** | **`155,227.6 BPS`** (`644.22 ms`) | **`+93.4%`** over initial `80,265.7 BPS` baseline (`+110.0%` vs earliest `73.9k` baseline; `0` orphans) |
-| **Peak End-to-End Node Commit Rate (`256` accounts, `50k` blks)** | **`154,135.5 BPS`** (`324.39 ms`) | **`+78.8%`** over initial `86,206.2 BPS` baseline (`0` orphans, `0` mid-burst WAL ckpts) |
-| **Peak End-to-End Node Commit Rate (`10` accounts, `50k` blks)** | **`147,732.3 BPS`** (`338.45 ms`, `suite13`) / **`142,452.5 BPS`** (`350.99 ms`, `suite16`) | **`+61.0%`** over initial `91,780.2 BPS` baseline (`500,000 BPS` paced stream, `0` orphans) |
+| **Peak In-DRAM Node Commit Rate (`256` acc, `100k` / `50k` blks)** | **`155,227.6 BPS`** (`644.22 ms`) / **`154,135.5 BPS`** (`324.39 ms`) | **`135k–155k BPS`** across cold-boot & steady-state bursts (`+93.4%` vs `80.3k` baseline; `0` orphans) |
+| **Peak In-DRAM Node Commit Rate (`10` acc, `50k` blks)** | **`147,732.3 BPS`** (`338.45 ms`, `suite13`) / **`142,452.5 BPS`** (`350.99 ms`, `suite16`) | **`+61.0%`** over initial `91,780.2 BPS` baseline (`500,000 BPS` paced stream, `0` orphans) |
 | **Peak Cold-Start Commit Rate (`256` accounts, `10k` blks)** | **`124,139.8 BPS`** (`80.55 ms`) | **`+46.6%`** over initial `84,653.8 BPS` cold start from Genesis (`1 → 10,001` blocks) |
 | **Sustained `200k` Steady-State / `210k` Full-Suite Commit Rate** | **`151,561.1 BPS`** (`1,319.60 ms`) / **`149,983.9 BPS`** (`1,400.15 ms`) | **`+77.8%`** over initial `84,378.8 BPS` (`2,488.77 ms`) full-suite aggregate (`0` orphans) |
+| **Out-of-Core Burst Commit Rate @ `116.7M` Blocks (`51.85 GiB` DB)** | **`39,839.0 BPS`** (`50,000` blks in `1.26 s`, `116,686,001 → 116,736,001`) | **`4.6×` larger than RAM** (`30.65 GiB` B-Tree + `21.20 GiB` `VLOG`; `3 × QD=63` NVMe 4 KB reads, `0` orphans) |
+| **Out-of-Core Continuous Rate @ `65.5M` Blocks (`28.96 GiB` DB)** | **`66,079.0 BPS`** (`t = 20m`, `9.67M` NVMe leaf misses) | Concurrent `Queues 0..2` NVMe reads + `Queue 3` (`Hart 14`) **`450 ms` / `256 MB` `vle64.v`+`FUA` WAL** |
+| **1-Hour Unthrottled Out-of-Core Endurance (`1 → 116,686,001` blks)** | **`116,686,000` blocks (`32,412.8 BPS` 1-hr avg)** | **`+53.7%` (`+40.75M` blks)** vs `75.93M` inline B-Tree baseline; `51.85 GiB` NVMe ledger, `0` orphans |
+| **256 MB Zero-Copy `FUA` + RVV `vle64.v` WAL Checkpoint (`Hart 14`)** | **`450 ms / 256 MB`** (`65,536` pages; `6.37 s` total NVMe flush in 1 hr) | **`7.4×` faster** than LLVM `vlseg8e8.v` (`3,343 ms`); **`98.94%`** full 3-stripe execution on Harts `5, 6, 7` |
 | **Heterogeneous Ed25519 Throughput (`X100` / `A100`)** | **`57.5 – 68.9 µs / sig`** (`X100`) / **`81.6 – 85.6 µs / sig`** (`A100`) | 4-limb `X100` comb + fused `VLEN=1024` `Fe51x16` (`-62%` stack vector load/stores, `2.8×` vs baseline) |
 | **Pure Hart 6 Core Throughput (`ledger + post`, cycle-normalized)** | **`8,910 – 9,256 cycles / block`** (**`237,687 – 246,908 BPS`** @ `2.20 GHz`) | **`223,642 BPS`** (`4.47 µs/blk` = `939 ms`) measured across `210,000` blocks @ `2.07 GHz` (`suite16`) |
 | **Pure Validator Pre-Scan + Parallel Inserter (`cre + insr`)** | **`734,265.7 BPS`** (`1.36 µs / block` = `2,819 cyc/blk`) | `0.82 µs/blk` Loop 1 + **`0.10 µs/blk`** (`20 ms`) Loop 2 + **`0.36 µs/blk`** (`76 ms`) 3-stripe inserter |
 | **Pure 14-Rule 3-Stripe Consensus Validation (`lprof_validate_ms`)** | **`1,590,909.1 BPS`** (`0.63 µs / block` = `1,301 cyc/blk`) | Lock-free DAG-ordered 3-stripe validation across Harts 6, 5 & 7 (`-56.6%` vs single-hart `304 ms`) |
 | **Pure 3-Stripe B-Tree + WAL Insertion Rate (`lprof_insert_ms`)** | **`477,272.7 BPS`** (`2.10 µs / block` = `4,337 cyc/blk`) | Zero-copy `put_batch_indexed_multi` + 16-byte `BlockSortEntry` & `PendingSortEntry` |
 | **Post-Commit Event & Defer-Drop Stage (`prof_post_ms`)** | **`2,592,592.6 BPS`** (`0.39 µs / block` = `798 cyc/blk`) | Deduplicated `ProcessedBlock` (`-33%` size) + off-Hart-6 `Arc<BlockContext>` drops |
-| **Cross-Hart 64-Shard Lock Contention (`shard_wait_ms`)** | **`0 ms / 0 ms / 0 ms`** | Zero lock wait across Harts 5, 6, and 7 over all `210,000` blocks (`350 / 351 / 347 ms` hold) |
+| **Cross-Hart 64-Shard Lock Contention (`shard_wait_ms`)** | **`0 ms / 0 ms / 0 ms`** (`210k` in-RAM) / **`< 1.85%`** (`116.7M` 1-hr) | Zero lock wait in-RAM; `17.0×` reduction in `Hart 14` WAL shard-lock hold (`504.8 s → 29.8 s`) |
 
 ---
 
@@ -40,9 +43,9 @@ All benchmarks preserve **100% Nano protocol integrity and RSNano consensus comp
 | **CPU Clusters (16 Harts)** | **Cluster 0 & 1:** `8× X100 @ 2.4 GHz` (4-issue OoO, `VLEN=256`, `Zvkb`, `2 MB` L2 per cluster)<br>**Cluster 2 & 3:** `8× A100 @ 2.0 GHz` (`VLEN=1024`, `Zvkb`, 16-way SIMD crypto workers) |
 | **Target Compilation Flags** | `riscv64gc-unknown-none-elf`, `-C target-feature=+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zicond,+zihintpause,+zvbb,+zvbc,+zvkb` |
 | **Target 10GbE NIC** | Onboard **Realtek RTL8127ATF 10GbE SFP+** (`pcie@80800000` `PCIE-2` Gen3 ×2, `eth1: eth_rtl8169`, `10.10.10.2/24`, `1024` TX / `512` RX descriptors) |
-| **Target NVMe Storage** | **1 TB M.2 2280 PCIe Gen3 ×4 NVMe SSD** (`pcie@80000000` `PCIE-0`, 64-bit zero-copy PRP DMA, `NVME_Q_DEPTH = 64`, `256 KB` batch transfers) |
+| **Target NVMe Storage** | **1 TB M.2 2280 PCIe Gen3 ×4 NVMe SSD** (`pcie@80000000` `PCIE-0`, **8 I/O Queues × `QD=64`** per-hart lock-free PRP1/PRP2 zero-copy DMA: `Queues 0..2` = Harts `6, 5, 7` Ledger Stripes + `VLOG`, `Queue 3` = `Hart 14` async `256 MB` WAL + scatter home writes, `Queues 4..7` = reader harts; `16 × 128 KB` = `2 MB`/doorbell pipelined sequential writes, `QD <= 63` 4 KB scatter I/O, native NVMe `FUA` commit writes) |
 | **Host Load Generator** | x86_64 Linux workstation with **Mellanox MT27710 ConnectX-4 Lx 10GbE SFP+** (`enp5s0f1np1`, `10.10.10.1/24`) via 10GbE SFP+ DAC cable (`OEM SFP-H10GB-CU1M`) |
-| **Memory Layout** | **`3.00 GB` Heap** (`0x1_1800_0000 .. 0x1_D800_0000`), **`12.00 GB` 64-Shard Buffer Pool** (`0x1_E000_0000 .. 0x4_F000_0000`), **8-Way `#[repr(C, align(64))]` `VLEN=256` `.bss` L2 Hot Caches** (`HOT_BLOCKS` 65,536 slots, `HOT_PENDING` 32,768 slots, `HOT_ACCOUNTS` 8,192 slots, `HOT_CONF_HEIGHT` 8,192 slots, `HOT_REP_WEIGHTS` 1,024 slots, `COMB_CACHE` 2,048 slots) |
+| **Memory & Storage Layout** | **`3.00 GB` Heap** (`0x1_1800_0000 .. 0x1_D800_0000`), **`11.26 GiB` (`11,520 MB`) 64-Shard Buffer Pool** (`0x1_E000_0000 .. 0x4_B000_0000`, `75%` = `8.25 GiB` dirty coalescing watermark) + **`2 × 256 MB` Page-Aligned Zero-Copy WAL Buffers** + **`3 × 4 MB` 3-Stripe `VLOG` Rings**, **8-Way `#[repr(C, align(64))]` `VLEN=256` `.bss` L2 Hot Caches** (`HOT_BLOCKS` 65,536 slots, `HOT_PENDING` 32,768 slots, `HOT_ACCOUNTS` 8,192 slots, `HOT_CONF_HEIGHT` 8,192 slots, `HOT_REP_WEIGHTS` 1,024 slots, `COMB_CACHE` 2,048 slots) |
 
 ---
 
@@ -166,4 +169,97 @@ Across all 120 thirty-second telemetry intervals (`0s → 3,600s`), commit rate 
    - Even across `322,504` small paced mini-batches (`~33.9` blocks/batch) reaching `~171,000` blocks per shard, pure 3-stripe 64-shard B-Tree ledger processing sustained **`83,268.0 BPS` (`12.01 µs / block`)** average across the full hour (`+31.2%` over pre-Round-4's `63,455.8 BPS`), with 3-stripe 14-rule consensus validation averaging **`966,622.5 BPS` (`1.03 µs/blk`, `+77.3%`)** and `< 0.011%` cross-hart shard lock wait (`309 / 386 / 282 ms` over `3,600.4 s`).
 3. **30.0% Lower NVMe SSD Write Amplification & Continuous Dual-Area WAL Integrity:**
    - Burst-deferred `WAL_MORE_DIRTY` checkpointing reduced 1-hour dual-area WAL checkpoints by **`31.7%`** (`6,180` $\rightarrow$ **`4,222` checkpoints**, `17,290,326` WAL pages = `17,290,326` applied home pages) and cut total NVMe sectors written by **`30.0%`** (`188.5 GiB` $\rightarrow$ **`132.1 GiB`** = `276,982,928` sectors in `108.81 s` cumulative NVMe device time, **`~1.21 GiB/s`** effective NVMe PRP DMA write bandwidth, and only `329 ms` total I/O wait across the entire hour).
+
+---
+
+## 6. 1-Hour Unthrottled Out-of-Core Endurance Benchmark (`116,686,001` Blocks / `51.85 GiB` NVMe Ledger)
+
+While Section 5 validated paced endurance (`10.95M` blocks / `5.90 GiB` B-Tree fitting `100%` inside LPDDR5 DRAM), true bare-metal production readiness requires sustaining maximum unthrottled ingestion **far beyond physical RAM capacity** (`4.6×` larger than the `11.26 GiB` Buffer Pool) without database bloat, SSD cache-flush stalls, or stripe serialization.
+
+To push the SpacemiT K3 Pico-ITX and its 1 TB PCIe Gen3 ×4 NVMe SSD to their physical limits, `tools/nano-stress` was executed **completely unthrottled** (`--duration 3600 --accounts 256 --rate 0 --batch-size 2000`) for **1 full hour (`3,600 seconds`)**, followed immediately by a pre-generated **`50,000`-block out-of-core burst** on top of the resulting **`116.7 million`-block (`51.85 GiB`) NVMe ledger**.
+
+### A. `SHARDSH5` Out-of-Core Storage & NVMe Architecture
+
+Six targeted systems optimizations transformed out-of-core endurance from **`75.93M` blocks (`21,083.3 BPS`)** to **`116.69M` blocks (`32,412.8 BPS` 1-hr average, `39,839.0 BPS` out-of-core burst)** while preserving `100%` Nano protocol and crash-recovery semantics:
+
+1. **8-Queue (`QD=64`) Per-Hart Zero-Copy PCIe Gen3 NVMe PRP Driver (`common/src/nvme.rs`):**
+   - Replaced U-Boot's single-queue bounce-buffered driver with a bare-metal 8-queue (`NVME_Q_DEPTH = 64`) PCIe Gen3 ×4 driver performing direct 64-bit `PRP1`/`PRP2` DMA into High-DRAM (`0x1_0000_0000 .. 0x4_D000_0000`).
+   - Isolates `Queues 0..2` for Ledger Stripe Harts `6, 5, 7` (`QD <= 63` parallel 4 KB leaf reads + `256 KB` sequential `VLOG` bursts), `Queue 3` exclusively for `Hart 14` background WAL + scatter home writes (`16 × 128 KB` = `2 MB`/doorbell pipelined writes), and `Queues 4..7` for RPC/network readers.
+   - Uses NVMe **`Force Unit Access` (`FUA`, `CDW12` bit 30)** on the 4 KB `WAL_CMT2` commit sector (with automatic `NVMe Flush` fallback if unsupported), avoiding global volatile write-cache stalls across concurrent queues.
+2. **`SHARDSH5` 3-Stripe Append-Only Block Value Log (`VLOG`, `common/src/storage/vlog.rs`):**
+   - Separates immutable compact `SavedBlock` payloads (`<= 240 B`, padded so records never cross a 4 KB NVMe sector boundary) into 3 lock-free sequential stripes (`4 MB` in-RAM ring per stripe, flushed in `256 KB` sequential DMA bursts to a `512 GiB` NVMe `VLOG` region before WAL commit).
+   - Shrinks `TABLE_BLOCKS` B-Tree leaf values from `~217 B` inline blocks down to **`9 B`** (`[0x80, vlog_addr_le]` when `successor == 0`, true for all frontier sends/receives) or **`41 B`** (`[0xC0, vlog_addr_le, successor_32]` once superseded), with full `SHARDSH4` inline backward compatibility.
+3. **Compact Variable-Length `PendingInfo` (`33..=48 B`) & Dense `MAX_KEYS = 128` B-Tree Leaves (`common/src/storage/btree.rs`):**
+   - Encodes decimal-scaled / zero-trimmed `Amount` payloads in `35 B` (vs fixed `49 B`) and raises slotted B-Tree leaf capacity from `MAX_KEYS = 64` to **`128`** (`page_is_full_for_insert` exact leaf byte-headroom check), packing up to **`78–80` block index entries per 4 KB leaf** and cutting total B-Tree footprint per block by **`> 51%`** (`~552.7 B/blk` inline $\rightarrow$ **`~263.6 – 282.1 B/blk`** across `blocks` + `pending` + `accounts` + internal nodes).
+   - Doubles the number of block/pending index entries cached inside the **`11.26 GiB` LPDDR5 Buffer Pool** from `~21M` blocks to **`~45M` blocks** before the first NVMe random read miss occurs.
+4. **Dedicated `Hart 14` Asynchronous `256 MB` (`65,536`-Page) Zero-Copy WAL (`common/src/storage/wal.rs`):**
+   - Moved `try_run_wal_bg_flush()` off `Hart 7` (`Ledger-C`) onto dedicated A100 `Hart 14` (`set_wal_bg_dedicated_hart(true)`), keeping Harts `5, 6, 7` in **`98.94%` full 3-stripe execution** (`286,076 / 289,129` batches) while `Hart 14` still contributes **`6,952,866` Ed25519 signature verifications** during its `30%` idle WAL headroom.
+   - `PageAlignedVec` (`align(4096)`) buffers + `BufferPool::mark_clean_batch` + lock-free `SHARD_WATERMARK` atomic refresh cut `Hart 14`'s 64-shard lock hold **`17.0×`** (`504.8 s` $\rightarrow$ **`29.8 s`** across the full hour).
+5. **Explicit Inline RVV 1.0 `vle64.v` (`e64, m4`) WAL Checksum (`WAL_CMT2`):**
+   - Replaced LLVM's auto-vectorized microcoded `vlseg8e8.v` byte-gather in `checksum_v2_update` (and bypassed Rust's unstable `#[cfg(target_feature = "v")]` gate on `no_std` stable/nightly builds by gating on `#[cfg(target_arch = "riscv64")]`) with 6 lines of explicit unit-stride RVV 1.0 `vle64.v` (`e64, m4`, `256 B`/loop), accelerating `256 MB` (`65,536`-page) WAL checkpoints **`7.4×`** from `3,343 ms` down to **`450 ms`** (`> 568 MB/s` end-to-end checksum + NVMe DMA + `FUA` commit).
+6. **`75%` (`8.25 GiB`) Dirty Buffer Pool Watermark Coalescing (`common/src/storage/bpm.rs`):**
+   - Raised `needs_checkpoint_watermark()` from `25%` (`2.75 GiB`) to **`75%` (`8.25 GiB`)** so repeated block/account/pending updates coalesce in LPDDR5 RAM before flushing (`1.75×` total NVMe write amplification across the first `35.27M` blocks; `-34.2%` fewer WAL checkpoints than Run 2 while committing `+6.12M` more blocks).
+
+### B. 3-Way 1-Hour (`3,600 s`) Unthrottled Endurance Progression
+
+All three runs started from a wiped Genesis ledger (`1` block) under identical power (`200W` PSU) and load-generator parameters (`--duration 3600 --accounts 256 --rate 0 --batch-size 2000`):
+
+| 1-Hour Endurance Metric | **Run 1: Inline `SHARDSH4` Baseline** (`64`-Key Inline B-Tree, `64 MB` WAL) | **Run 2: `SHARDSH5` + 3-Stripe `VLOG`** (`128 MB` WAL on `Hart 14`, `MAX_KEYS=64`) | **Run 3: Final `SHARDSH5` Production** (`MAX_KEYS=128` + `256 MB FUA` + `vle64.v` + `75%` WM) | **Total Gain (Run 3 vs Run 1)** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Ledger Blocks Committed (`3,600 s`)** | `75,932,001` (`+75.93M`) | `110,568,001` (`+110.57M`) | **`116,686,001` (`+116.69M`)** | **`+53.7%` (`+40,754,000` blks)** |
+| **1-Hour Sustained Average Commit Rate** | `21,083.3 BPS` | `30,713.3 BPS` | **`32,412.8 BPS`** | **`+53.7%` (`+11,329.5 BPS`)** |
+| **Unchecked Orphans / Recount Drift** | `0` / `0` | `0` / `0` | **`0` / `0` (`sum == 116,686,001`)** | **`100.000%` exact convergence** |
+| **64-Shard B-Tree Footprint (`db_kb`)** | `41,967,900 KB` (`40.02 GiB`) | `30,478,492 KB` (`29.07 GiB`) | **`32,139,560 KB` (`30.65 GiB`)** | **`-49.9%` B-Tree bytes / block** (`566 B → 282 B`) |
+| **3-Stripe `VLOG` Footprint (`vlog_kb`)** | — *(inline in B-Tree)* | `21,060,563 KB` (`20.09 GiB`) | **`22,225,897 KB` (`21.20 GiB`)** | **`51.85 GiB` total NVMe ledger (`4.6×` RAM)** |
+| **WAL Checkpoints (`wal_checkpoints`)** | `8,854` (`73.88M` pages) | `2,342` (`76.64M` pages) | **`1,541` (`100.79M` pages)** | **`5.75×` fewer checkpoints** |
+| **NVMe Flush Calls / Time (`io_flush_n` / `ms`)** | `18,040` flushes | `9,368` flushes (`58.78 s`) | **`3,082` flushes (`6.37 s` total!)** | **`5.85×` fewer flushes (`9.2×` less flush wait)** |
+| **WAL Checkpoint Time (`wal_ckpt_ms`)** | `2,044,000 ms` | `3,475,307 ms` (`96.5%` `Hart 14`) | **`2,531,516 ms` (`70.3%` `Hart 14`)** | **`450 ms / 256 MB` (`30%` spare `Hart 14` duty)** |
+| **`Hart 14` Shard-Lock Hold (`shard_hold_ms`)** | — *(ran on `Hart 7`)* | `504,769 ms` | **`29,758 ms`** | **`17.0×` lower WAL lock hold** |
+| **`Hart 6` Active Block Processing Duty** | — | `1,926,100 ms` (`53.5%`) | **`3,245,770 ms` (`90.2%`)** | **`+68.5%` active ledger compute utilization** |
+| **3-Stripe Full Concurrency (`stripe2/stripe1`)** | degraded during `Hart 7` WAL | `99.9%+` | **`98.94%` (`286,076 / 289,129`)** | Lock-free 3-stripe execution preserved |
+| **Heap Memory Usage (`3.00 GB` Pool)** | `421 MB` (`2,650 MB` free) | `651 MB` (`2,420 MB` free) | **`651 MB` (`2,420 MB` free, `61 MB` slab)** | Flat & bounded (`+256 MB` = zero-copy WAL) |
+
+### C. Run 3 (`116,686,001` Blocks) Timeline & Hardware Telemetry Breakdown
+
+*Note on host generator mode:* In `--duration 3600` mode, `tools/nano-stress` executes `generate_batch(2000)` $\rightarrow$ TCP send $\rightarrow$ `block_count` RPC serially on a single thread (`~29 ms`/batch), capping the host sender at **`~68,400 BPS`** while the ledger fits in RAM (`K3`'s internal processing rate at `35.27M` blocks was **`106,685 BPS`** = `330.6 s` active `Hart 6` time). Pre-generated `--blocks` bursts bypass host generation overhead and measure true K3 speed (**`135k–155k BPS`** in-RAM; **`39,839.0 BPS`** out-of-core at `116.7M` blocks).
+
+| Elapsed Point | Stored Blocks | B-Tree + `VLOG` (`Total DB`) | Buffer Pool Misses (`bpm_miss_n`) | WAL Checkpoints (`NVMe Written`) | Measured Window / Cumulative Rate | Operational Regime |
+| :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`t ~ 8.5 min`** (`u=523s`) | `35,271,252` | `9.04 + 6.41 GiB` (**`15.45 GiB`**) | **`0`** (`100%` RAM hit) | **`44`** (`27.12 GiB` = **`1.75×` WA**) | **`68,368 BPS`** *(internal K3: **`106,685 BPS`**)* | In-DRAM B-Tree + sequential `VLOG` (`450 ms`/ckpt) |
+| **`t ~ 20 min`** (`u=1,228s`) | `65,532,636` | `17.05 + 11.90 GiB` (**`28.96 GiB`**) | `9,671,164` (`2.6×` RAM) | `428` (`221.3 GiB` written) | **`66,079 BPS`** *(cumul. `54.5k BPS`)* | True out-of-core inside NVMe SSD pSLC cache |
+| **`t ~ 41 min`** (`u=2,486s`) | `98,990,966` | `25.81 + 18.21 GiB` (**`44.02 GiB`**) | `38,412,910` (`3.9×` RAM) | `1,089` (`558.4 GiB` written) | **`26,596 BPS`** *(21m out-of-core avg)* | Deep out-of-core (`Hart 6` `87.8%` active duty) |
+| **`t = 60.0 min`** (`u=3,715s`) | **`116,686,001`** | **`30.65 + 21.20 GiB` (`51.85 GiB`)** | **`64,336,902`** (`4.6×` RAM) | **`1,541`** (`791.0 GiB` written) | **`32,412.8 BPS` 1-hr avg** | Past `~600 GiB` nonstop TLC folding; `0` orphans |
+| **Post-Run `50k` Burst** | **`116,736,001`** | **`30.66 + 21.21 GiB` (`51.87 GiB`)** | `+~28,000` leaf reads | `0` mid-burst (`8.25 GiB` window) | **`39,839.0 BPS`** (`50,000` in `1.26 s`) | **True out-of-core burst speed @ `116.7M` blks** |
+
+#### Final 1-Hour Hardware Telemetry Counters (`GET /api/metrics` @ `116,686,001` Blocks)
+
+- **Hart 6 Pipeline Breakdown (`90.2%` Active Block Processing Duty = `3,245,770 ms` / `3,600,000 ms`):**
+  - `prof_sig_ms = 90,140 ms` (`0.77 µs/blk`) | `prof_ledger_ms = 3,114,709 ms` (`26.69 µs/blk` incl. out-of-core NVMe 4 KB leaf reads) | `prof_post_ms = 40,921 ms` (`0.35 µs/blk` = `2.85M BPS`).
+  - Inside `prof_ledger_ms`: `lprof_create_validator_ms = 483,771 ms` (`4.15 µs/blk`) | `lprof_inserter_ms = 50,579 ms` (`0.43 µs/blk` = `2.31M BPS`) | **`lprof_validate_ms = 60,943 ms` (`0.52 µs/blk` = `1,914,674 BPS` across `116.69M` blocks!)** | `lprof_insert_ms = 2,506,510 ms` (`21.48 µs/blk`, dominated by `64.34M` out-of-core 4 KB B-Tree leaf reads).
+- **Balanced 3-Stripe Parallelism & NVMe Random Read IOPS (`Queues 0..2`):**
+  - `bpm_miss_n = 64,336,902` (`249.0 GiB` across `65,275,065` NVMe 4 KB read ops, `io_read_wait_ms = 2,774 ms`), evenly balanced across Harts `5, 6, 7`: **`21,102,873` / `21,325,158` / `21,892,987` misses** (`1,987.4 s` / `2,005.2 s` / `2,053.4 s` cumulative `bpm_miss_ms`, **`~94 µs`** per 4 KB PCIe Gen3 NVMe random read across 3 parallel queues = **`~31,900` parallel 4 KB random read IOPS**).
+  - 3-stripe shard-lock hold `shard_hold_ms_h5/h6/h7 = 2,440.1 s / 2,485.4 s / 2,528.1 s` (`< 3.5%` spread across 1 hour!), with cross-hart lock wait `shard_wait_ms_h5/h6/h7 = 59.8 s / 66.7 s / 53.2 s` (**`< 1.85%`** of wall time).
+- **13-Hart Heterogeneous Ed25519 Verification (`116,686,000` Signatures Verified):**
+  - `verify16_calls = 4,885,670` (`75,342,643` lanes verified on `VLEN=1024` A100 Harts `8..14`, including **`6,952,866` signatures verified by `Hart 14`** between WAL flushes!) + `verify4_calls = 10,313,567` (`VLEN=256` X100 Harts `0..4, 6`), with only `89,089` scalar fallbacks (`0.076%`).
+- **Full 64-Shard Post-Endurance Integrity Audit (`/api/recount_start` + Cold `VLOG` RPC):**
+  - Parallel 64-shard B-Tree recount completed with `done = true`, `accounts = 257` (`Genesis` + `256` stress accounts × `455,804` blocks + `257`), **`sum_block_count = 116,686,001` (`100.000%` exact match with `TABLE_META` header)**, and **`orphan_conf_entries = 0`**.
+  - Cold `blocks_info` JSON-RPC queries on `VLOG` block #1 (`1403154CB4...`, written at `t = 0.01s`) and block #431,906 (`641BE54219...`) returned full 216-byte state blocks, Ed25519 signatures, PoW, balances, and dynamic `successor` pointers reconstructed seamlessly from the 3-stripe NVMe `VLOG` + compact `41 B` `TABLE_BLOCKS` cell.
+
+### D. Post-Endurance Out-of-Core Burst (`116,686,001 → 116,736,001` Blocks) & Throughput Regimes
+
+Immediately after the 1-hour endurance run completed, a pre-generated **`50,000`-block burst** (`--blocks 50000 --accounts 10 --rate 500000 --target 10.10.10.2:7075 --rpc http://10.10.10.2:7076 --network dev`) was executed directly against the **`51.85 GiB` (`116,686,001`-block) out-of-core ledger**:
+
+- **10GbE TCP Stream Time:** `320.89 ms` (`10,937.50 KB` = **`155,819.0 BPS`** wire send rate)
+- **Ledger Block Growth:** `116,686,001 → 116,736,001` (**`+50,000` blocks**, `unchecked = 0`)
+- **End-to-End Commit Time & Rate:** **`1.26 s` (`39,839.0 BPS`)**
+
+Together, the benchmarks characterize all four hardware operating regimes of `barely-nano` on the SpacemiT K3 Pico-ITX:
+
+| Operating Regime | Ledger Footprint | Measured Sustained / Burst Rate | Hardware Bottleneck |
+| :--- | :---: | :---: | :--- |
+| **1. Cold-Boot / In-DRAM Operation** (`0 .. ~45M` blocks) | `< 11.26 GiB` B-Tree (`100%` LPDDR5) | **`135,000 – 155,228 BPS`** (`106.7k+` continuous) | Pure 16-hart CPU + LPDDR5 bandwidth (`0` NVMe reads) |
+| **2. Out-of-Core Burst / Normal Network Sync** (`@ 116.7M+` blocks) | **`51.85 GiB+` (`4.6×` RAM)** | **`39,839.0 BPS`** | `3 × QD=63` PCIe Gen3 NVMe 4 KB random leaf read IOPS (`8.25 GiB` RAM absorbs dirty writes) |
+| **3. Continuous Unthrottled Out-of-Core (Inside SSD pSLC Cache)** | `15.5 .. 44.0 GiB` (`45M .. 99M` blks) | **`26,596 – 66,079 BPS`** | Concurrent `Queues 0..2` NVMe 4 KB reads + `Queue 3` (`Hart 14`) `512 MB` WAL/Home DMA |
+| **4. Nonstop Torture Past Consumer SSD pSLC Exhaustion** (`> 600 GiB` written) | `44.0 .. 51.85 GiB` (`99M .. 116.7M` blks) | **`15,000 – 18,000 BPS`** (**`32,412.8 BPS`** 1-hr avg) | Consumer TLC NAND internal folding under nonstop multi-hundred-GiB writes; recovers immediately to **`39.8k BPS`** once idle |
+
 

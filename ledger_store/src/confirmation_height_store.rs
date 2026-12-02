@@ -129,6 +129,66 @@ impl BtreeConfirmationHeightStore {
         }
     }
 
+    /// Applies a key-sorted slice of `(Account, ConfirmationHeightInfo)` across K3's 64 shards
+    /// (`>> 2`), acquiring each shard B-Tree lock and `HOT_CONF_HEIGHT` shard lock at most once.
+    pub fn put_batch(&self, items: &[(Account, ConfirmationHeightInfo)]) {
+        if items.is_empty() {
+            return;
+        }
+        let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
+        let mut key = [0u8; KEY_SIZE];
+        key[0] = Self::TABLE_ID;
+        let mut buffer = [0u8; 64];
+        let mut i = 0;
+        let n = items.len();
+        while i < n {
+            let shard_idx = (items[i].0.as_bytes()[0] >> 2) as usize;
+            let mut j = i + 1;
+            while j < n && ((items[j].0.as_bytes()[0] >> 2) as usize) == shard_idx {
+                j += 1;
+            }
+            let shard_items = &items[i..j];
+            let mut has_db = false;
+            {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(db) = lock.as_mut() {
+                    has_db = true;
+                    db.prefetch_keys_iter(shard_items.len(), |idx| {
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(shard_items[idx].0.as_bytes());
+                        k
+                    });
+                    for (account, info) in shard_items {
+                        key[1..33].copy_from_slice(account.as_bytes());
+                        let mut adapter = MutStreamAdapter::new(&mut buffer);
+                        info.serialize(&mut adapter);
+                        let len = adapter.bytes_written();
+                        db.insert(key, &buffer[0..len]);
+                    }
+                }
+            }
+            if has_db {
+                if !cfg!(test) {
+                    let mut hot_guard = HOT_CONF_HEIGHT[shard_idx].lock();
+                    for (account, info) in shard_items {
+                        let (_, slot) = hot_conf_slot(account);
+                        hot_guard[slot] = HotConfEntry {
+                            gen,
+                            present: 1,
+                            account: *account,
+                            info: info.clone(),
+                        };
+                    }
+                }
+                for (account, info) in shard_items {
+                    crate::unconfirmed_account_on_conf_put(account, info.height);
+                }
+            }
+            i = j;
+        }
+    }
+
     pub fn del(&self, account: &Account) {
         hot_conf_height_del(account);
         let key = self.make_key(account);

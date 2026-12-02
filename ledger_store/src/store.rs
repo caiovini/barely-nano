@@ -224,6 +224,7 @@ impl BtreeStore {
                 db.wipe();
             }
         }
+        kernel_common::storage::vlog::reset_all();
         self.block.clear_bloom();
         self.account.clear_bloom();
         self.pruned.set_has_pruned(false);

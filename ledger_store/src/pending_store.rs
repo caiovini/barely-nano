@@ -1,4 +1,4 @@
-use rsnano_core::{Account, BlockHash, PendingKey, PendingInfo, utils::{Serialize, Deserialize, BufferReader, MutStreamAdapter}};
+use rsnano_core::{Account, BlockHash, PendingKey, PendingInfo, utils::{Deserialize, BufferReader}};
 use kernel_common::storage::{SHARDS, get_shard_index, SHARD_COUNT};
 use kernel_common::storage::btree::KEY_SIZE;
 use alloc::vec::Vec;
@@ -210,10 +210,8 @@ impl BtreePendingStore {
         key_bytes[0] = Self::TABLE_ID;
         key_bytes[1..65].copy_from_slice(&key.to_bytes());
 
-        let mut val_bytes = [0u8; 64];
-        let mut adapter = MutStreamAdapter::new(&mut val_bytes);
-        info.serialize(&mut adapter);
-        let len = adapter.bytes_written();
+        let mut val_bytes = [0u8; 49];
+        let len = info.serialize_compact(&mut val_bytes);
         
         let shard_idx = get_shard_index(&key_bytes);
         let mut lock = SHARDS[shard_idx].lock();
@@ -239,10 +237,9 @@ impl BtreePendingStore {
         let shard_idx = get_shard_index(&key_bytes);
         let mut lock = SHARDS[shard_idx].lock();
         let btree = lock.as_mut()?;
-        let found = btree.get_with(&key_bytes, |val_bytes| {
-            let mut reader = BufferReader::new(val_bytes);
-            PendingInfo::deserialize(&mut reader).ok()
-        }).flatten();
+        let found = btree
+            .get_with(&key_bytes, PendingInfo::deserialize_compact)
+            .flatten();
         drop(lock);
         if !cfg!(test) {
             if let Some(ref info) = found {
@@ -276,7 +273,7 @@ impl BtreePendingStore {
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
         let mut key_bytes = [0u8; KEY_SIZE];
         key_bytes[0] = Self::TABLE_ID;
-        let mut val_bytes = [0u8; 64];
+        let mut val_bytes = [0u8; 49];
         let mut i = 0;
         let n = items.len();
         while i < n {
@@ -293,14 +290,20 @@ impl BtreePendingStore {
                 let mut lock = SHARDS[shard_idx].lock();
                 if let Some(btree) = lock.as_mut() {
                     has_db = true;
+                    btree.prefetch_keys_iter(shard_items.len(), |idx| {
+                        let pk = &shard_items[idx].0;
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(pk.receiving_account.as_bytes());
+                        k[33..65].copy_from_slice(pk.send_block_hash.as_bytes());
+                        k
+                    });
                     for (key, op) in shard_items {
                         key_bytes[1..33].copy_from_slice(key.receiving_account.as_bytes());
                         key_bytes[33..65].copy_from_slice(key.send_block_hash.as_bytes());
                         match op {
                             Some(info) => {
-                                let mut adapter = MutStreamAdapter::new(&mut val_bytes);
-                                info.serialize(&mut adapter);
-                                let len = adapter.bytes_written();
+                                let len = info.serialize_compact(&mut val_bytes);
                                 btree.insert(key_bytes, &val_bytes[0..len]);
                             }
                             None => {
@@ -335,7 +338,7 @@ impl BtreePendingStore {
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
         let mut key_bytes = [0u8; KEY_SIZE];
         key_bytes[0] = Self::TABLE_ID;
-        let mut val_bytes = [0u8; 64];
+        let mut val_bytes = [0u8; 49];
         let mut i = 0;
         let n = sorted_indices.len();
         while i < n {
@@ -351,6 +354,14 @@ impl BtreePendingStore {
                 if let Some(btree) = lock.as_mut() {
                     has_db = true;
                     let sn = shard_indices.len();
+                    btree.prefetch_keys_iter(sn, |idx| {
+                        let (pk, _) = get_item(shard_indices[idx].idx as usize);
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(pk.receiving_account.as_bytes());
+                        k[33..65].copy_from_slice(pk.send_block_hash.as_bytes());
+                        k
+                    });
                     for (k, entry) in shard_indices.iter().enumerate() {
                         if !cfg!(test) && k + 4 < sn {
                             let (ahead_k, _) = get_item(shard_indices[k + 4].idx as usize);
@@ -363,9 +374,7 @@ impl BtreePendingStore {
                         key_bytes[33..65].copy_from_slice(key.send_block_hash.as_bytes());
                         match op {
                             Some(info) => {
-                                let mut adapter = MutStreamAdapter::new(&mut val_bytes);
-                                info.serialize(&mut adapter);
-                                let len = adapter.bytes_written();
+                                let len = info.serialize_compact(&mut val_bytes);
                                 btree.insert(key_bytes, &val_bytes[0..len]);
                             }
                             None => {
@@ -393,6 +402,43 @@ impl BtreePendingStore {
                         Some(info) => hot_pending_put_in_shard(&mut hot_guard, gen, key, info),
                         None => hot_pending_del_in_shard(&mut hot_guard, key),
                     }
+                }
+            }
+            i = j;
+        }
+    }
+
+    /// Batch-prefetches non-resident B-Tree leaf pages for a sorted slice of `PendingKey`s across
+    /// K3's 64 shards (`>> 2`), skipping keys already present in `.bss` `HOT_PENDING`.
+    pub fn prefetch_sorted_keys(&self, sorted_keys: &[PendingKey]) {
+        if sorted_keys.len() <= 1 {
+            return;
+        }
+        let mut i = 0;
+        let n = sorted_keys.len();
+        while i < n {
+            let shard_idx = (sorted_keys[i].receiving_account.as_bytes()[0] >> 2) as usize;
+            let mut j = i + 1;
+            while j < n
+                && ((sorted_keys[j].receiving_account.as_bytes()[0] >> 2) as usize) == shard_idx
+            {
+                j += 1;
+            }
+            let slice = &sorted_keys[i..j];
+            if slice.len() > 1 {
+                let mut lock = SHARDS[shard_idx].lock();
+                if let Some(btree) = lock.as_mut() {
+                    btree.prefetch_keys_iter(slice.len(), |idx| {
+                        let pk = &slice[idx];
+                        if !cfg!(test) && hot_pending_exists(pk) {
+                            return [0u8; KEY_SIZE];
+                        }
+                        let mut k = [0u8; KEY_SIZE];
+                        k[0] = Self::TABLE_ID;
+                        k[1..33].copy_from_slice(pk.receiving_account.as_bytes());
+                        k[33..65].copy_from_slice(pk.send_block_hash.as_bytes());
+                        k
+                    });
                 }
             }
             i = j;
@@ -431,8 +477,7 @@ impl BtreePendingStore {
                 if k[0] != Self::TABLE_ID || &k[1..33] != account.as_bytes() {
                     return Err(());
                 }
-                let mut reader = BufferReader::new(v);
-                if let Ok(info) = PendingInfo::deserialize(&mut reader) {
+                if let Some(info) = PendingInfo::deserialize_compact(v) {
                     let mut key_reader = BufferReader::new(&k[1..]);
                     if let Ok(key) = PendingKey::deserialize(&mut key_reader) {
                         return Ok(Some((key, info)));
@@ -476,12 +521,12 @@ impl BtreePendingStore {
                     if k[0] != Self::TABLE_ID {
                         return Err(());
                     }
-                    let mut reader = BufferReader::new(v);
-                    if let Ok(info) = PendingInfo::deserialize(&mut reader) {
-                        let mut key_reader = BufferReader::new(&k[1..]);
-                        if let Ok(key) = PendingKey::deserialize(&mut key_reader) {
-                            return Ok(Some((key, info)));
-                        }
+                    let Some(info) = PendingInfo::deserialize_compact(v) else {
+                        return Ok(None);
+                    };
+                    let mut key_reader = BufferReader::new(&k[1..]);
+                    if let Ok(key) = PendingKey::deserialize(&mut key_reader) {
+                        return Ok(Some((key, info)));
                     }
                     Ok(None)
                 }) {
@@ -532,12 +577,12 @@ impl BtreePendingStore {
                     if k[0] != Self::TABLE_ID {
                         return Err(());
                     }
-                    let mut reader = BufferReader::new(v);
-                    if let Ok(info) = PendingInfo::deserialize(&mut reader) {
-                        let mut key_reader = BufferReader::new(&k[1..]);
-                        if let Ok(key) = PendingKey::deserialize(&mut key_reader) {
-                            return Ok(Some((key, info)));
-                        }
+                    let Some(info) = PendingInfo::deserialize_compact(v) else {
+                        return Ok(None);
+                    };
+                    let mut key_reader = BufferReader::new(&k[1..]);
+                    if let Ok(key) = PendingKey::deserialize(&mut key_reader) {
+                        return Ok(Some((key, info)));
                     }
                     Ok(None)
                 }) {
@@ -579,12 +624,12 @@ impl BtreePendingStore {
                     if k[0] != Self::TABLE_ID {
                         return Err(());
                     }
-                    let mut reader = BufferReader::new(v);
-                    if let Ok(info) = PendingInfo::deserialize(&mut reader) {
-                        let mut key_reader = BufferReader::new(&k[1..]);
-                        if let Ok(key) = PendingKey::deserialize(&mut key_reader) {
-                            return Ok(Some((key, info)));
-                        }
+                    let Some(info) = PendingInfo::deserialize_compact(v) else {
+                        return Ok(None);
+                    };
+                    let mut key_reader = BufferReader::new(&k[1..]);
+                    if let Ok(key) = PendingKey::deserialize(&mut key_reader) {
+                        return Ok(Some((key, info)));
                     }
                     Ok(None)
                 }) {
