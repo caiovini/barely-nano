@@ -1106,20 +1106,50 @@ fn run_consensus_and_elections_loop(
         let bpq_idle = node_arc.block_processor.approx_queue_len() == 0
             && node_arc.inbound_message_queue.is_empty_relaxed();
 
-        // 0. Read-only diagnostic ledger recount & initial unconfirmed index seeding
-        //    (starts 10s after boot when block burst queues are idle, 1024 accounts / 5ms).
-        //    Never writes to the store or the cached counters unless triggered via /api/recount_repair.
-        if bpq_idle && mtime - last_recount_step > millis(5) && mtime - loop_start > seconds(10) {
+        // 0. Idle ledger recount, unconfirmed index seeding & consensus-safe structural self-repair
+        //    (starts 10s after boot when block & cementing queues are idle, 1024 accounts / 5ms).
+        //    When `auto_repair = true` in `config.toml` (default), automatically heals structural
+        //    anomalies and reconciles cached counters without requiring `/api/recount_repair`.
+        if bpq_idle
+            && mtime - last_recount_step > millis(5)
+            && mtime - loop_start > seconds(10)
+            && node_arc.confirming_set.try_len() == Some(0)
+        {
+            let auto_repair = node_arc.config.enable_auto_repair;
             let mut to_bootstrap = alloc::vec::Vec::new();
             if let Some(mut rc) = rsnano_ledger::LEDGER_RECOUNT.try_lock() {
                 if !rc.started {
-                    if rc.repair_requested {
+                    let run_repair = if rc.repair_requested {
+                        true
+                    } else if rc.read_only_requested {
+                        false
+                    } else {
+                        auto_repair
+                    };
+                    if run_repair {
                         rc.start_repair(&node_arc.ledger.store, mtime);
-                        tracing::info!("[recount] Ledger recount + orphan/confirmation-height repair started");
+                        tracing::info!(
+                            "[recount] Idle structural self-repair & counter recount started (auto_repair={})",
+                            auto_repair
+                        );
                     } else {
                         rc.start(&node_arc.ledger.store, mtime);
-                        tracing::info!("[recount] Read-only ledger recount started");
+                        tracing::info!(
+                            "[recount] Read-only ledger recount started (auto_repair={})",
+                            auto_repair
+                        );
                     }
+                } else if rc.done
+                    && auto_repair
+                    && mtime.saturating_sub(rc.end_tick) > seconds(60)
+                    && node_arc.ledger.confirmed_count() > node_arc.ledger.block_count()
+                {
+                    rc.start_repair(&node_arc.ledger.store, mtime);
+                    tracing::warn!(
+                        "[recount] Counter drift detected (confirmed={} > blocks={}); starting idle structural self-repair",
+                        node_arc.ledger.confirmed_count(),
+                        node_arc.ledger.block_count()
+                    );
                 }
                 if rc.is_running() {
                     let more = node_arc.ledger.recount_step(&mut rc, 1024, mtime);
@@ -1893,7 +1923,8 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
             }
             orphan_hist.push(']');
             alloc::format!(
-                "{{\"started\":{},\"done\":{},\"elapsed_ms\":{},\"accounts\":{},\"sum_block_count\":{},\"conf_entries\":{},\"sum_conf_height\":{},\"unconfirmed_accounts\":{},\"unconfirmed_blocks\":{},\"missing_conf_accounts\":{},\"missing_conf_blocks\":{},\"conf_over_accounts\":{},\"conf_over_blocks\":{},\"orphan_conf_entries\":{},\"orphan_conf_height\":{},\"cached_start\":{{\"blocks\":{},\"confirmed\":{},\"accounts\":{}}},\"cached_end\":{{\"blocks\":{},\"confirmed\":{},\"accounts\":{}}},\"top_gaps\":{},\"orphan_samples\":{},\"missing_conf_samples\":{},\"orphan_hist\":{},\"repair\":{},\"repaired_accounts\":{},\"repaired_blocks\":{},\"repaired_missing_conf_accounts\":{},\"repaired_missing_conf_blocks\":{},\"removed_orphan_conf_entries\":{},\"removed_orphan_conf_height\":{},\"bootstrap_seeded\":{},\"repair_failed\":{},\"counters_applied\":{},\"applied\":{{\"blocks\":{},\"confirmed\":{},\"accounts\":{}}}}}",
+                "{{\"auto_repair\":{},\"started\":{},\"done\":{},\"elapsed_ms\":{},\"accounts\":{},\"sum_block_count\":{},\"conf_entries\":{},\"sum_conf_height\":{},\"unconfirmed_accounts\":{},\"unconfirmed_blocks\":{},\"missing_conf_accounts\":{},\"missing_conf_blocks\":{},\"conf_over_accounts\":{},\"conf_over_blocks\":{},\"orphan_conf_entries\":{},\"orphan_conf_height\":{},\"cached_start\":{{\"blocks\":{},\"confirmed\":{},\"accounts\":{}}},\"cached_end\":{{\"blocks\":{},\"confirmed\":{},\"accounts\":{}}},\"top_gaps\":{},\"orphan_samples\":{},\"missing_conf_samples\":{},\"orphan_hist\":{},\"repair\":{},\"repaired_accounts\":{},\"repaired_blocks\":{},\"removed_blocks\":{},\"repaired_missing_conf_accounts\":{},\"repaired_missing_conf_blocks\":{},\"removed_orphan_conf_entries\":{},\"removed_orphan_conf_height\":{},\"bootstrap_seeded\":{},\"repair_failed\":{},\"counters_applied\":{},\"applied\":{{\"blocks\":{},\"confirmed\":{},\"accounts\":{}}}}}",
+                node.config.enable_auto_repair,
                 rc.started,
                 rc.done,
                 elapsed_ms,
@@ -1922,6 +1953,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
                 rc.repair,
                 rc.repaired_accounts,
                 rc.repaired_blocks,
+                rc.removed_blocks,
                 rc.repaired_missing_conf_accounts,
                 rc.repaired_missing_conf_blocks,
                 rc.removed_orphan_conf_entries,
@@ -2268,8 +2300,7 @@ fn handle_dashboard_server(ctx: &mut kernel_common::net::NetworkContext, node: A
                     let _ = socket.send_slice(hdr.as_bytes());
                     let _ = socket.send_slice(NANO_STRESS_WASM_GZ);
                 } else if first_line.starts_with("GET /api/recount_repair") {
-                    // Re-arms the recount in repair mode (rebuild orphan account records from
-                    // local blocks, then set cached counters from the recounted totals).
+                    // Re-arms the recount in structural + counter repair mode.
                     let accepted = if let Some(mut rc) = rsnano_ledger::LEDGER_RECOUNT.try_lock() {
                         if rc.is_running() {
                             false
@@ -2277,6 +2308,7 @@ fn handle_dashboard_server(ctx: &mut kernel_common::net::NetworkContext, node: A
                             rc.started = false;
                             rc.done = false;
                             rc.repair_requested = true;
+                            rc.read_only_requested = false;
                             true
                         }
                     } else {
@@ -2291,11 +2323,20 @@ fn handle_dashboard_server(ctx: &mut kernel_common::net::NetworkContext, node: A
                     let _ = socket.send_slice(resp.as_bytes());
                 } else if first_line.starts_with("GET /api/recount_start") {
                     // Re-arms the read-only ledger recount; Hart 4 restarts it on its next step.
-                    if let Some(mut rc) = rsnano_ledger::LEDGER_RECOUNT.try_lock() {
-                        rc.started = false;
-                        rc.done = false;
-                    }
-                    let body = "{\"recount\":\"restarting\"}";
+                    let accepted = if let Some(mut rc) = rsnano_ledger::LEDGER_RECOUNT.try_lock() {
+                        if rc.is_running() {
+                            false
+                        } else {
+                            rc.started = false;
+                            rc.done = false;
+                            rc.repair_requested = false;
+                            rc.read_only_requested = true;
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    let body = if accepted { "{\"recount\":\"restarting\"}" } else { "{\"recount\":\"busy\"}" };
                     let resp = alloc::format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         body.len(),

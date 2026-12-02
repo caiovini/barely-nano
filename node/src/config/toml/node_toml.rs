@@ -63,6 +63,8 @@ pub struct NodeToml {
     pub vote_rebroadcaster: Option<VoteRebroadcasterToml>,
     pub peering_port: Option<u16>,
     pub cps_limit: Option<u32>,
+    #[serde(alias = "auto_repair", alias = "recount_auto_repair")]
+    pub enable_auto_repair: Option<bool>,
 }
 
 impl NodeConfig {
@@ -79,6 +81,9 @@ impl NodeConfig {
         }
         if let Some(enable_bounded_backlog) = toml.enable_bounded_backlog {
             self.enable_bounded_backlog = enable_bounded_backlog;
+        }
+        if let Some(enable_auto_repair) = toml.enable_auto_repair {
+            self.enable_auto_repair = enable_auto_repair;
         }
         if let Some(enable_voting) = toml.enable_voting {
             self.enable_voting = enable_voting;
@@ -471,6 +476,7 @@ impl From<&NodeConfig> for NodeToml {
             vote_rebroadcaster: Some(config.into()),
             peering_port: Some(config.network.listening_port),
             cps_limit: Some(config.cps_limit),
+            enable_auto_repair: Some(config.enable_auto_repair),
         }
     }
 }

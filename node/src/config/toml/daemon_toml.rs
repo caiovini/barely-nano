@@ -15,6 +15,8 @@ pub struct BareMetalToml {
     pub gateway: Option<String>,
     pub dns_server: Option<String>,
     pub wipe_blocks: Option<bool>,
+    #[serde(alias = "enable_auto_repair", alias = "recount_auto_repair")]
+    pub auto_repair: Option<bool>,
     pub dashboard_enable: Option<bool>,
     pub dashboard_port: Option<u16>,
     #[serde(alias = "dashboard_wallet_enable")]
@@ -287,6 +289,11 @@ fn split_toml_array(s: &str) -> Vec<&str> {
 
 impl DaemonConfig {
     pub fn merge_toml(&mut self, toml: &DaemonToml) {
+        if let Some(bm) = &toml.bare_metal {
+            if let Some(auto_repair) = bm.auto_repair {
+                self.node.enable_auto_repair = auto_repair;
+            }
+        }
         if let Some(node_toml) = &toml.node {
             self.node.merge_toml(node_toml);
         }
@@ -1029,5 +1036,21 @@ mod tests {
             assert_eq!(rsnano_core::lookup_compact_rep_id(rep), Some(idx as u8));
             assert_eq!(rsnano_core::get_compact_rep_bytes(idx as u8), Some(*rep));
         }
+        assert!(cfg.node.enable_auto_repair);
+    }
+
+    #[test]
+    fn deserialize_auto_repair_option() {
+        let bm_off = DaemonToml::from_toml_str("[bare_metal]\nauto_repair = false\n")
+            .expect("parse bare_metal.auto_repair");
+        let mut cfg = create_default_daemon_config();
+        assert!(cfg.node.enable_auto_repair);
+        cfg.merge_toml(&bm_off);
+        assert!(!cfg.node.enable_auto_repair);
+
+        let node_on = DaemonToml::from_toml_str("[node]\nenable_auto_repair = true\n")
+            .expect("parse node.enable_auto_repair");
+        cfg.merge_toml(&node_on);
+        assert!(cfg.node.enable_auto_repair);
     }
 }
