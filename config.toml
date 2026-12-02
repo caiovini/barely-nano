@@ -11,7 +11,7 @@ network = "live"
 # UART log verbosity level: "off", "error", "warn", "info", "debug", or "trace"
 log_level = "info"
 # Set to true to wipe all blocks from persistent NVMe storage and start from zero (Genesis)
-wipe_blocks = false
+wipe_blocks = true
 # Ethernet MAC address used by the U-Boot / smoltcp interface
 mac_address = "c0:74:2b:f9:15:ec"
 # Static IPv4 address and subnet prefix length
