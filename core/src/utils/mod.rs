@@ -273,7 +273,7 @@ impl From<UnixMillisTimestamp> for UnixTimestamp {
 
 impl From<UnixTimestamp> for UnixMillisTimestamp {
     fn from(value: UnixTimestamp) -> Self {
-        Self::new(value.0 * 1000)
+        Self::new(value.0.saturating_mul(1000))
     }
 }
 
