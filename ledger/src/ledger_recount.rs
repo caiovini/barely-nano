@@ -7,9 +7,12 @@
 //! in small chunks, so the caller (Hart 4) never holds a shard lock for long.
 //!
 //! In read-only mode it never writes to the store and never touches the cached counters.
-//! In repair mode (`start_repair`), orphan confirmation-height rows (account record lost in
-//! the LMDB copy) are queued in `repair_queue` for `Ledger::recount_step` to rebuild from local
-//! blocks, and the cached counters are set from the recounted totals once the pass completes.
+//! In repair mode (`start_repair`), only consensus-safe structural anomalies (orphan
+//! confirmation-height rows, `conf_height > block_count` rows, and broken `AccountInfo.head`
+//! pointers missing from `TABLE_BLOCKS`) are healed from local blocks, and the cached counters
+//! (`block_count`, `confirmed_count`, `account_count`) are reconciled once the pass completes.
+//! Live unconfirmed gaps (`conf_height < block_count` with a valid `head` block) are never
+//! force-cemented; they are seeded into `UnconfirmedAccounts` for normal quorum confirmation.
 
 use alloc::vec::Vec;
 use rsnano_core::{Account, BlockHash};
@@ -78,16 +81,19 @@ pub struct LedgerRecount {
     pub missing_conf_samples: [Account; RECOUNT_SAMPLES],
     pub missing_conf_samples_len: usize,
 
-    /// Repair mode: queue orphan accounts for rebuild and apply corrected counters at the end.
+    /// Repair mode: heal structural anomalies from local blocks and reconcile cached counters.
     pub repair: bool,
-    /// Set by the HTTP trigger; consumed by the driver when (re)starting the scan.
+    /// Set by `GET /api/recount_repair`; consumed by the driver when (re)starting the scan.
     pub repair_requested: bool,
+    /// Set by `GET /api/recount_start`; forces the next pass to run in read-only mode.
+    pub read_only_requested: bool,
     pub repair_queue: Vec<(Account, u64, BlockHash)>,
-    pub missing_conf_queue: Vec<(Account, u64, BlockHash, u64)>,
+    pub missing_conf_queue: Vec<(Account, u64, BlockHash, BlockHash)>,
     pub conf_over_queue: Vec<(Account, u64, BlockHash, u64, BlockHash)>,
     pub bootstrap_accounts: Vec<Account>,
     pub repaired_accounts: u64,
     pub repaired_blocks: u64,
+    pub removed_blocks: u64,
     pub repaired_missing_conf_accounts: u64,
     pub repaired_missing_conf_blocks: u64,
     pub removed_orphan_conf_entries: u64,
@@ -143,12 +149,14 @@ impl LedgerRecount {
             missing_conf_samples_len: 0,
             repair: false,
             repair_requested: false,
+            read_only_requested: false,
             repair_queue: Vec::new(),
             missing_conf_queue: Vec::new(),
             conf_over_queue: Vec::new(),
             bootstrap_accounts: Vec::new(),
             repaired_accounts: 0,
             repaired_blocks: 0,
+            removed_blocks: 0,
             repaired_missing_conf_accounts: 0,
             repaired_missing_conf_blocks: 0,
             removed_orphan_conf_entries: 0,
@@ -274,10 +282,10 @@ impl LedgerRecount {
                 (Some((acc, bc, head, _)), Some((cacc, h, fr))) if acc == cacc => {
                     self.record_account(acc, bc, Some(h));
                     if self.repair {
-                        if h < bc && !head.is_zero() {
-                            self.missing_conf_queue.push((acc, bc, head, h));
-                        } else if h > bc {
+                        if h > bc {
                             self.conf_over_queue.push((acc, bc, head, h, fr));
+                        } else if h < bc && bc > 0 {
+                            self.missing_conf_queue.push((acc, bc, head, fr));
                         }
                     }
                     i += 1;
@@ -285,8 +293,8 @@ impl LedgerRecount {
                 }
                 (Some((acc, bc, head, _)), Some((cacc, _, _))) if acc < cacc => {
                     self.record_account(acc, bc, None);
-                    if self.repair && bc > 0 && !head.is_zero() {
-                        self.missing_conf_queue.push((acc, bc, head, 0));
+                    if self.repair && bc > 0 {
+                        self.missing_conf_queue.push((acc, bc, head, BlockHash::zero()));
                     }
                     i += 1;
                 }
@@ -299,8 +307,8 @@ impl LedgerRecount {
                 }
                 (Some((acc, bc, head, _)), None) => {
                     self.record_account(acc, bc, None);
-                    if self.repair && bc > 0 && !head.is_zero() {
-                        self.missing_conf_queue.push((acc, bc, head, 0));
+                    if self.repair && bc > 0 {
+                        self.missing_conf_queue.push((acc, bc, head, BlockHash::zero()));
                     }
                     i += 1;
                 }

@@ -93,6 +93,7 @@ pub struct NodeConfig {
     pub vote_rebroadcaster_max_queue: usize,
     pub rebroadcast_history: RebroadcastHistoryConfig,
     pub cps_limit: u32,
+    pub enable_auto_repair: bool,
 }
 
 static DEFAULT_LIVE_PEER_NETWORK: Lazy<String> = Lazy::new(|| String::from("peering.nano.org"));
@@ -287,6 +288,7 @@ impl NodeConfig {
             vote_rebroadcaster_max_queue: VoteRebroadcastQueue::DEFAULT_MAX_QUEUE,
             rebroadcast_history: Default::default(),
             cps_limit: 0,
+            enable_auto_repair: true,
         }
     }
 

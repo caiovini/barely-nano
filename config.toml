@@ -12,6 +12,8 @@ network = "live"
 log_level = "info"
 # Set to true to wipe all blocks from persistent NVMe storage and start from zero (Genesis)
 wipe_blocks = false
+# Automatically run consensus-safe structural ledger self-repair & counter reconciliation when idle
+auto_repair = true
 # Ethernet MAC address used by the U-Boot / smoltcp interface
 mac_address = "c0:74:2b:f9:15:ec"
 # Static IPv4 address and subnet prefix length
