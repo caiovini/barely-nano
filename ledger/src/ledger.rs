@@ -1140,7 +1140,7 @@ struct StripeValSharedCtx<'a> {
     pend_results: &'a [Option<rsnano_core::PendingInfo>],
     batch_slots: &'a [BatchCommitSlot],
     batch_now: rsnano_core::utils::UnixMillisTimestamp,
-    has_pruned: bool,
+    bloom_ready: bool,
     any_existing_hash: bool,
     resolve_ctx: *const (),
     resolve_fn: unsafe fn(*const (), usize, bool, bool) -> (bool, u64),
@@ -1357,7 +1357,7 @@ fn validate_one_in_stripe(
     };
 
     let disk_block_exists = if !in_batch_exists {
-        if !cfg!(test) && !shared.has_pruned {
+        if shared.bloom_ready {
             if (meta.flags & META_H_ABSENT_ON_DISK) != 0
                 || (!shared.any_existing_hash && shared.hash_queries.is_empty())
             {
@@ -1422,7 +1422,7 @@ fn validate_one_in_stripe(
     };
 
     let disk_source_exists = if need_source_lookup && !in_batch_source_exists {
-        if !cfg!(test) && !shared.has_pruned {
+        if shared.bloom_ready {
             if (meta.flags & META_SRC_ABSENT_ON_DISK) != 0 {
                 Some(false)
             } else if !shared.store.block.may_exist(&source_hash) {
@@ -2249,7 +2249,9 @@ impl Ledger {
         outcomes.reserve(len);
         let mut all_unique_in_order = true;
         let batch_now = rsnano_core::utils::UnixMillisTimestamp::now();
-        let has_pruned = self.store.pruned.has_pruned();
+        let bloom_ready = (!cfg!(test)
+            || rsnano_ledger_store::BtreePrunedStore::force_bloom_guard_test())
+            && self.store.block.is_bloom_enabled();
         let mut any_existing_hash = false;
         #[cfg(test)]
         let stripe_test_forced = FORCE_STRIPE_VAL_TEST.load(Ordering::Relaxed);
@@ -2291,7 +2293,7 @@ impl Ledger {
                 }
                 let mut meta = PreScanMeta::EMPTY;
                 let h = block.hash();
-                if cfg!(test) || has_pruned {
+                if !bloom_ready {
                     raw_hashes.push((h, PREFETCH_NEED_EXISTS));
                 } else if self.store.block.may_exist(&h) {
                     if self.store.block.is_hot(&h) {
@@ -2383,7 +2385,7 @@ impl Ledger {
                     && in_batch_prev_bal.is_none()
                     && (!matches!(block, Block::State(_)) || !prev_matches_hot_head)
                 {
-                    if cfg!(test) || has_pruned {
+                    if !bloom_ready {
                         raw_hashes.push((prev, PREFETCH_NEED_BLOCK));
                     } else if self.store.block.may_exist(&prev) {
                         if !self.store.block.is_hot(&prev) {
@@ -2431,11 +2433,10 @@ impl Ledger {
                     } else {
                         meta.flags |= META_SRC_NOT_IN_BATCH;
                         if !known_send {
-                            if cfg!(test) {
+                            if !bloom_ready && cfg!(test) {
                                 raw_hashes.push((src, PREFETCH_NEED_EXISTS));
                             }
-                            let src_may_exist =
-                                cfg!(test) || has_pruned || self.store.block.may_exist(&src);
+                            let src_may_exist = !bloom_ready || self.store.block.may_exist(&src);
                             if !src_may_exist {
                                 meta.flags |= META_SRC_ABSENT_ON_DISK;
                             } else if let Some(acc) = acc_opt {
@@ -2699,7 +2700,7 @@ impl Ledger {
                     pend_results,
                     batch_slots,
                     batch_now,
-                    has_pruned,
+                    bloom_ready,
                     any_existing_hash,
                     resolve_ctx: &resolve_verified as *const F as *const (),
                     resolve_fn: call_resolve_verified_trampoline::<F>,
@@ -2835,7 +2836,7 @@ impl Ledger {
                     pend_results,
                     batch_slots,
                     batch_now,
-                    has_pruned,
+                    bloom_ready,
                     any_existing_hash,
                     resolve_ctx: &resolve_verified as *const F as *const (),
                     resolve_fn: call_resolve_verified_trampoline::<F>,
@@ -3087,7 +3088,7 @@ impl Ledger {
 
                 let prefetched = if len >= 4 {
                     let disk_block_exists = if !in_batch_exists {
-                        if !cfg!(test) && !has_pruned {
+                        if bloom_ready {
                             if (meta.flags & META_H_ABSENT_ON_DISK) != 0
                                 || (!any_existing_hash && hash_queries.is_empty())
                             {
@@ -3150,7 +3151,7 @@ impl Ledger {
                         None
                     };
                     let disk_source_exists = if need_source_lookup && !in_batch_source_exists {
-                        if !cfg!(test) && !has_pruned {
+                        if bloom_ready {
                             if (meta.flags & META_SRC_ABSENT_ON_DISK) != 0 {
                                 Some(false)
                             } else if !self.store.block.may_exist(&source_hash) {
@@ -5556,6 +5557,140 @@ mod slotted_btree_tests {
                 })
                 .unwrap();
             assert_eq!(got, (idx, !idx));
+        }
+    }
+
+    #[test]
+    fn pruned_bloom_guard_preserves_old_and_pruned_source_receives() {
+        use super::{Amount, Block, BlockError};
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        *kernel_common::storage::GLOBAL_STORAGE.lock() = Some(storage.clone());
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 128);
+            *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+
+        let ledger = crate::LedgerBuilder::new()
+            .constants(crate::ledger_constants::LEDGER_CONSTANTS_STUB.clone())
+            .finish()
+            .unwrap();
+        ledger.enable_pruning();
+
+        let mk_state = |key: &rsnano_core::PrivateKey,
+                        prev: BlockHash,
+                        bal: Amount,
+                        link: rsnano_core::Link|
+         -> Block {
+            rsnano_core::StateBlockArgs {
+                key,
+                previous: prev,
+                representative: key.public_key(),
+                balance: bal,
+                link,
+                work: 0.into(),
+            }
+            .into()
+        };
+
+        let gen_key = rsnano_core::DEV_GENESIS_KEY.clone();
+        let k0 = rsnano_core::PrivateKey::from(101u64);
+        let k1 = rsnano_core::PrivateKey::from(202u64);
+
+        let gen_open_hash = ledger.constants.genesis_block.hash();
+        let mut gen_bal = Amount::MAX - Amount::raw(500);
+        let send_to_k0 = mk_state(&gen_key, gen_open_hash, gen_bal, k0.account().into());
+        let send_to_k0_hash = send_to_k0.hash();
+        gen_bal -= Amount::raw(500);
+        let gen_frontier = mk_state(&gen_key, send_to_k0_hash, gen_bal, k1.account().into());
+        let gen_frontier_hash = gen_frontier.hash();
+
+        let init_res = ledger.process_batch([&send_to_k0, &gen_frontier].into_iter());
+        assert_eq!(init_res.processed[0].0, Ok(()));
+        assert_eq!(init_res.processed[1].0, Ok(()));
+
+        ledger.store.confirmation_height.put(
+            &gen_key.account(),
+            &rsnano_core::ConfirmationHeightInfo::new(3, gen_frontier_hash),
+        );
+        assert_eq!(ledger.prune_one(&send_to_k0_hash, 16), 1);
+        assert!(ledger.store.block.get(&send_to_k0_hash).is_none());
+        assert!(ledger.store.pruned.exists(&send_to_k0_hash));
+
+        // Wipe and rebuild `BlockBloom` via `scan_count()` to verify `TABLE_PRUNED (5)` is included
+        // while `scan_count()` only counts unpruned `TABLE_BLOCKS (2)` entries (`Genesis` + `gen_frontier`).
+        ledger.store.block.clear_bloom();
+        let unpruned_scanned = ledger.store.block.scan_count();
+        assert_eq!(unpruned_scanned, 2);
+        assert!(ledger.store.block.is_bloom_enabled());
+        assert!(ledger.store.block.may_exist(&send_to_k0_hash));
+
+        rsnano_ledger_store::BtreePrunedStore::set_force_bloom_guard_test(true);
+
+        // Verify `BtreePrunedStore::exists` rejects unknown hashes via `BlockBloom` and finds `send_to_k0`.
+        assert!(ledger.store.pruned.exists(&send_to_k0_hash));
+        assert!(!ledger.store.pruned.exists(&BlockHash::from(0xDEAD_BEEF_CAFE_1234u64)));
+
+        // Build a batch (`len >= 12`) exercising:
+        //  [0] replay of pruned `send_to_k0` -> `Err(BlockError::Old)`
+        //  [1] `k0` open/receive referencing pruned `send_to_k0` -> `Ok(())` (must NOT `GapSource`!)
+        //  [2] `k1` open/receive referencing `gen_frontier` -> `Ok(())`
+        //  [3] orphan receive referencing missing source -> `Err(BlockError::GapSource)`
+        //  [4] orphan block referencing missing previous -> `Err(BlockError::GapPrevious)`
+        //  [5..14] valid chained sends/receives -> `Ok(())`
+        let mut batch: Vec<Block> = Vec::new();
+        batch.push(send_to_k0.clone());
+        let k0_open = mk_state(&k0, BlockHash::zero(), Amount::raw(500), send_to_k0_hash.into());
+        let mut h0 = k0_open.hash();
+        batch.push(k0_open);
+
+        let k1_open = mk_state(&k1, BlockHash::zero(), Amount::raw(500), gen_frontier_hash.into());
+        let mut h1 = k1_open.hash();
+        batch.push(k1_open);
+
+        let k_orphan = rsnano_core::PrivateKey::from(303u64);
+        batch.push(mk_state(
+            &k_orphan,
+            BlockHash::zero(),
+            Amount::raw(10),
+            BlockHash::from(0x7777_8888_9999_AAAAu64).into(),
+        ));
+        batch.push(mk_state(
+            &k_orphan,
+            BlockHash::from(0x1111_2222_3333_4444u64),
+            Amount::raw(10),
+            rsnano_core::Link::zero(),
+        ));
+
+        let mut b0 = Amount::raw(500);
+        let mut b1 = Amount::raw(500);
+        for _ in 0..5 {
+            b0 -= Amount::raw(10);
+            let s = mk_state(&k0, h0, b0, k1.account().into());
+            h0 = s.hash();
+            b1 += Amount::raw(10);
+            let r = mk_state(&k1, h1, b1, h0.into());
+            h1 = r.hash();
+            batch.push(s);
+            batch.push(r);
+        }
+        assert!(batch.len() >= 12);
+
+        let res = ledger.process_batch(batch.iter());
+        rsnano_ledger_store::BtreePrunedStore::set_force_bloom_guard_test(false);
+        rsnano_ledger_store::BtreePrunedStore::new().set_has_pruned(false);
+
+        assert_eq!(res.processed[0].0, Err(BlockError::Old));
+        assert_eq!(res.processed[1].0, Ok(()));
+        assert_eq!(res.processed[2].0, Ok(()));
+        assert_eq!(res.processed[3].0, Err(BlockError::GapSource));
+        assert_eq!(res.processed[4].0, Err(BlockError::GapPrevious));
+        for i in 5..batch.len() {
+            assert_eq!(res.processed[i].0, Ok(()), "batch item {} failed", i);
+        }
+
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            *kernel_common::storage::SHARDS[i].lock() = None;
         }
     }
 }

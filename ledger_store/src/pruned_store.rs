@@ -4,6 +4,7 @@ use kernel_common::storage::{SHARDS, get_shard_index};
 use kernel_common::storage::btree::KEY_SIZE;
 
 static HAS_PRUNED: AtomicBool = AtomicBool::new(false);
+static FORCE_BLOOM_GUARD_TEST: AtomicBool = AtomicBool::new(false);
 
 pub struct BtreePrunedStore {}
 
@@ -12,6 +13,15 @@ impl BtreePrunedStore {
 
     pub fn new() -> Self {
         Self {}
+    }
+
+    pub fn set_force_bloom_guard_test(enabled: bool) {
+        FORCE_BLOOM_GUARD_TEST.store(enabled, Ordering::SeqCst);
+    }
+
+    #[inline(always)]
+    pub fn force_bloom_guard_test() -> bool {
+        FORCE_BLOOM_GUARD_TEST.load(Ordering::Relaxed)
     }
 
     pub fn set_has_pruned(&self, has_pruned: bool) {
@@ -32,6 +42,7 @@ impl BtreePrunedStore {
 
     pub fn put(&self, hash: &BlockHash) {
         HAS_PRUNED.store(true, Ordering::Relaxed);
+        crate::BtreeBlockStore::insert_bloom(hash);
         let key = self.make_key(hash);
         let value = &[]; // Just mark existence
         
@@ -45,6 +56,11 @@ impl BtreePrunedStore {
     #[inline]
     pub fn exists(&self, hash: &BlockHash) -> bool {
         if !HAS_PRUNED.load(Ordering::Relaxed) {
+            return false;
+        }
+        if (!cfg!(test) || FORCE_BLOOM_GUARD_TEST.load(Ordering::Relaxed))
+            && !crate::BtreeBlockStore::may_exist_global(hash)
+        {
             return false;
         }
         let key = self.make_key(hash);
