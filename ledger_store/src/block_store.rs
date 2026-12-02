@@ -946,6 +946,16 @@ impl BtreeBlockStore {
     }
 
     #[inline]
+    pub fn is_bloom_enabled(&self) -> bool {
+        BLOOM_ENABLED.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn insert_bloom(hash: &BlockHash) {
+        get_block_bloom().insert(hash.as_bytes());
+    }
+
+    #[inline]
     pub fn may_exist(&self, hash: &BlockHash) -> bool {
         Self::may_exist_global(hash)
     }
@@ -1061,6 +1071,8 @@ impl BtreeBlockStore {
         let mut count = 0;
         let mut start_key = [0u8; KEY_SIZE];
         start_key[0] = Self::TABLE_ID;
+        let mut pruned_start_key = [0u8; KEY_SIZE];
+        pruned_start_key[0] = crate::BtreePrunedStore::TABLE_ID;
         for i in 0..SHARD_COUNT {
             let mut lock = SHARDS[i].lock();
             if let Some(db) = lock.as_mut() {
@@ -1077,6 +1089,20 @@ impl BtreeBlockStore {
                     #[cfg(not(test))]
                     if count % 5_000_000 == 0 {
                         tracing::info!("[ledger] Bloom scan progress: {} blocks", count);
+                    }
+                }
+                // Include all `TABLE_PRUNED (5)` tombstone hashes so `BlockBloom` maintains `0%`
+                // false negatives across `TABLE_BLOCKS ∪ TABLE_PRUNED` when `enable_pruning = true`.
+                let mut pit = db.iter(pruned_start_key);
+                let mut p_scanned = 0usize;
+                while let Some(k) = pit.next_key() {
+                    if k[0] != crate::BtreePrunedStore::TABLE_ID {
+                        break;
+                    }
+                    bloom.insert(k[1..33].try_into().unwrap());
+                    p_scanned += 1;
+                    if p_scanned % 1000 == 0 {
+                        kernel_common::watchdog::kick();
                     }
                 }
             }
