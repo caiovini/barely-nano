@@ -100,7 +100,11 @@ const BLOOM_MAGIC: u64 = 0x424C_4F4D_5632_0006; // "BLOMV2\0\x06"
 const BLOOM_BUCKETS: usize = 1 << 21; // 2,097,152 buckets
 const BLOOM_WORDS: usize = BLOOM_BUCKETS * 4; // 8,388,608 u64s = 64 MB
 
-// Note: WALLET_STORAGE_LBA = 786_432 (384 MB) is intentionally untouched.
+// Note: WALLET_STORAGE_LBA = 786_432 (384 MB) is intentionally untouched (and scanned read-only for pruning exemptions).
+const WALLET_STORAGE_LBA: u64 = 786_432; // 384 MB offset
+const WALLET_MAX_PAGES: usize = 4096;
+const WALLET_TABLE_ID: u8 = 13;
+const WALLET_META_MAGIC: u32 = 0x5741_4C32; // "WAL2"
 const STORAGE_BASE_LBA: u64 = 1_048_576; // 512 MB offset
 const STORAGE_MAGIC: u64 = 0x5348_4152_4453_4834; // "SHARDSH4"
 const WAL_MAX_PAGES: usize = 65_536; // 256 MB
@@ -634,6 +638,26 @@ fn verify_btree_builder_self_test() -> Result<(), String> {
         }
     }
 
+    // Verify TOML `pruning_exempt_accounts` parsing (inline, multi-line, comments)
+    let sample_toml = r#"
+        [node.experimental]
+        enable_pruning = true
+        pruning_exempt_accounts = [
+            "nano_3yyxgqey7hgtmi4w4cdkdye1pupwxdpasut6buoxxm9cgfguyw4nebsuuhpd", # merchant 1
+            'nano_3wexc5hxxsi6ibipjfcxydms6c9ecygd1zcpcnxgueosboadnge861rpuizo'
+        ]
+    "#;
+    let parsed_exempt = parse_toml_exempt_accounts(sample_toml)?;
+    if parsed_exempt.len() != 2
+        || parsed_exempt[0].0[0] != 0xFB
+        || parsed_exempt[1].0[0] != 0xF1
+    {
+        return Err(format!(
+            "pruning_exempt_accounts parser self-test failed (len={})",
+            parsed_exempt.len()
+        ));
+    }
+
     Ok(())
 }
 
@@ -936,10 +960,180 @@ fn decode_nano_account_bytes(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+static CONFIG_TOML_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+fn active_config_toml_contents() -> String {
+    let path = CONFIG_TOML_PATH
+        .get()
+        .map(|s| s.as_str())
+        .unwrap_or("config.toml");
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|_| String::from(include_str!("../../../config.toml")))
+}
+
+fn extract_quoted_strings(segment: &str, out: &mut Vec<String>) {
+    let bytes = segment.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let ch = bytes[idx];
+        if ch == b'"' || ch == b'\'' {
+            let quote = ch;
+            let start = idx + 1;
+            idx += 1;
+            while idx < bytes.len() && bytes[idx] != quote {
+                idx += 1;
+            }
+            if idx <= bytes.len() {
+                let s = segment[start..idx].trim();
+                if !s.is_empty() {
+                    out.push(String::from(s));
+                }
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn parse_toml_exempt_accounts(toml_str: &str) -> Result<Vec<([u8; 32], String)>, String> {
+    let mut raw_addrs: Vec<String> = Vec::new();
+    let mut in_array = false;
+    for raw_line in toml_str.lines() {
+        let line = match raw_line.find('#') {
+            Some(idx) => &raw_line[..idx],
+            None => raw_line,
+        }
+        .trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_array {
+            if let Some(rest) = line.strip_prefix("pruning_exempt_accounts") {
+                let rest = rest.trim_start();
+                if let Some(after_eq) = rest.strip_prefix('=') {
+                    in_array = true;
+                    let end_bracket = after_eq.find(']');
+                    let slice = match end_bracket {
+                        Some(pos) => &after_eq[..pos],
+                        None => after_eq,
+                    };
+                    extract_quoted_strings(slice, &mut raw_addrs);
+                    if end_bracket.is_some() {
+                        in_array = false;
+                    }
+                }
+            }
+        } else {
+            let end_bracket = line.find(']');
+            let slice = match end_bracket {
+                Some(pos) => &line[..pos],
+                None => line,
+            };
+            extract_quoted_strings(slice, &mut raw_addrs);
+            if end_bracket.is_some() {
+                in_array = false;
+            }
+        }
+    }
+
+    let mut decoded = Vec::with_capacity(raw_addrs.len());
+    for addr in raw_addrs {
+        let bytes = decode_nano_account_bytes(&addr).ok_or_else(|| {
+            format!(
+                "Invalid Nano account in pruning_exempt_accounts: '{}'",
+                addr
+            )
+        })?;
+        decoded.push((bytes, addr));
+    }
+    Ok(decoded)
+}
+
+/// Scans the isolated persistent wallet B-Tree at `WALLET_STORAGE_LBA` (read-only, <= 4,096 pages)
+/// and adds any stored wallet public keys (`Adhoc`, `Deterministic`, `Watch`, `StealthScalar`) or
+/// Cold Spend Public Keys (`spend_public_key`) so existing hardware wallets on NVMe are never pruned.
+fn collect_nvme_wallet_exempt_accounts(file: &File) -> Vec<[u8; 32]> {
+    let mut out: Vec<[u8; 32]> = Vec::new();
+    let base_off = WALLET_STORAGE_LBA * SECTOR_SIZE;
+    let mut meta = [0u8; BLOCK_SIZE];
+    if file.read_exact_at(&mut meta, base_off).is_err() {
+        return out;
+    }
+    let magic = u32::from_le_bytes(meta[0..4].try_into().unwrap());
+    let root_page_id = u32::from_le_bytes(meta[4..8].try_into().unwrap()) as usize;
+    let next_free_page = u32::from_le_bytes(meta[8..12].try_into().unwrap()) as usize;
+    if magic != BTREE_META_MAGIC
+        || root_page_id == 0
+        || root_page_id >= next_free_page
+        || next_free_page > WALLET_MAX_PAGES
+    {
+        return out;
+    }
+
+    let mut visited = vec![false; next_free_page];
+    let mut stack = vec![root_page_id];
+    let mut page = [0u8; BLOCK_SIZE];
+    while let Some(pid) = stack.pop() {
+        if pid == 0 || pid >= next_free_page || visited[pid] {
+            continue;
+        }
+        visited[pid] = true;
+        let off = base_off + (pid as u64) * (BLOCK_SIZE as u64);
+        if file.read_exact_at(&mut page, off).is_err() {
+            continue;
+        }
+        if page[0] > 1 {
+            continue;
+        }
+        let is_leaf = page_is_leaf(&page);
+        let nk = page_num_keys(&page);
+        let fe = page_free_end(&page);
+        if page_free_start(is_leaf, nk) > fe {
+            continue;
+        }
+        for i in 0..nk {
+            let slot_off = page_get_slot(&page, is_leaf, i);
+            if slot_off < fe || slot_off + 3 > BLOCK_SIZE {
+                continue;
+            }
+            let klen = page[slot_off] as usize;
+            let vlen = u16::from_le_bytes([page[slot_off + 1], page[slot_off + 2]]) as usize;
+            if slot_off + 3 + klen + vlen > BLOCK_SIZE || klen < 33 {
+                continue;
+            }
+            let ck = &page[slot_off + 3..slot_off + 3 + klen];
+            let cv = &page[slot_off + 3 + klen..slot_off + 3 + klen + vlen];
+            if ck[0] == WALLET_TABLE_ID {
+                if klen == KEY_SIZE && ck[33..65] != [0u8; 32] {
+                    let mut pk = [0u8; 32];
+                    pk.copy_from_slice(&ck[33..65]);
+                    out.push(pk);
+                } else if vlen == 169 {
+                    let wmagic = u32::from_le_bytes(cv[0..4].try_into().unwrap());
+                    if wmagic == WALLET_META_MAGIC && cv[137..169] != [0u8; 32] {
+                        let mut spk = [0u8; 32];
+                        spk.copy_from_slice(&cv[137..169]);
+                        out.push(spk);
+                    }
+                }
+            }
+        }
+        if !is_leaf {
+            for i in 0..=nk {
+                let child = page_get_child(&page, i) as usize;
+                if child > 0 && child < next_free_page && !visited[child] {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 fn load_compact_rep_lookup() -> &'static CompactRepLookup {
     COMPACT_REP_LOOKUP.get_or_init(|| {
-        let toml_str = std::fs::read_to_string("config.toml")
-            .unwrap_or_else(|_| String::from(include_str!("../../../config.toml")));
+        let toml_str = active_config_toml_contents();
         let mut by_id: Vec<[u8; 32]> = Vec::new();
         let mut in_array = false;
         for raw_line in toml_str.lines() {
@@ -1255,8 +1449,9 @@ impl ConfHeightIndex {
     fn build(
         mmap: &MmapFile,
         shard_table_pages: &[Vec<Vec<u32>>],
+        exempt_sorted: &[[u8; 32]],
         num_threads: usize,
-    ) -> (Self, u64, u64, u64, u64) {
+    ) -> (Self, u64, u64, u64, u64, u64) {
         #[derive(Clone, Copy)]
         struct RawConf {
             account: [u8; 32],
@@ -1266,7 +1461,7 @@ impl ConfHeightIndex {
         }
 
         // Process all 64 shards of ORD_CONF_HEIGHT in parallel (256 sub-buckets per shard = 16,384 buckets total)
-        let shard_outputs: Vec<(Vec<Vec<RawConf>>, u64, u64, u64)> =
+        let shard_outputs: Vec<(Vec<Vec<RawConf>>, u64, u64, u64, u64)> =
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(SHARD_COUNT);
                 for shard_idx in 0..SHARD_COUNT {
@@ -1326,6 +1521,7 @@ impl ConfHeightIndex {
                         let mut shard_acc_cnt = 0u64;
                         let mut shard_multi_cnt = 0u64;
                         let mut shard_conf_sum = 0u64;
+                        let mut shard_exempt_cnt = 0u64;
 
                         for mut b in raw_subs {
                             b.sort_unstable_by(|x, y| {
@@ -1347,15 +1543,25 @@ impl ConfHeightIndex {
                                 shard_acc_cnt += 1;
                                 shard_conf_sum += best.height;
                                 if best.height >= 2 && best.frontier != [0u8; 32] {
-                                    shard_multi_cnt += 1;
-                                    compact.push(best);
+                                    if exempt_sorted.binary_search(&best.account).is_ok() {
+                                        shard_exempt_cnt += 1;
+                                    } else {
+                                        shard_multi_cnt += 1;
+                                        compact.push(best);
+                                    }
                                 }
                             }
                             compact.shrink_to_fit();
                             dedup_subs.push(compact);
                         }
 
-                        (dedup_subs, shard_acc_cnt, shard_multi_cnt, shard_conf_sum)
+                        (
+                            dedup_subs,
+                            shard_acc_cnt,
+                            shard_multi_cnt,
+                            shard_conf_sum,
+                            shard_exempt_cnt,
+                        )
                     }));
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -1365,11 +1571,13 @@ impl ConfHeightIndex {
         let mut total_acc = 0u64;
         let mut total_multi = 0u64;
         let mut total_sum = 0u64;
-        for (subs, acc, multi, sum) in shard_outputs {
+        let mut total_exempt_matched = 0u64;
+        for (subs, acc, multi, sum, exempt_cnt) in shard_outputs {
             raw_buckets.extend(subs);
             total_acc += acc;
             total_multi += multi;
             total_sum += sum;
+            total_exempt_matched += exempt_cnt;
         }
 
         // Verify that every prunable account's confirmed `frontier` block actually exists in
@@ -1505,6 +1713,7 @@ impl ConfHeightIndex {
             total_multi.saturating_sub(torn_missing_frontiers),
             total_sum,
             torn_missing_frontiers,
+            total_exempt_matched,
         )
     }
 
@@ -1971,6 +2180,8 @@ fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let mut ldb_path = String::from("database/data.ldb");
     let mut nvme_path = String::from("/dev/sda");
+    let mut config_path = String::from("config.toml");
+    let mut cli_exempt_raw: Vec<String> = Vec::new();
     let mut dry_run = false;
     let mut prune = false;
     let mut prune_max_depth: Option<u64> = None;
@@ -1986,6 +2197,20 @@ fn run() -> Result<(), String> {
             "--nvme" | "--dev" | "-o" => {
                 i += 1;
                 nvme_path = args.get(i).cloned().ok_or("Missing value for --nvme")?;
+            }
+            "--config" | "-c" => {
+                i += 1;
+                config_path = args.get(i).cloned().ok_or("Missing value for --config")?;
+            }
+            "--exempt" => {
+                i += 1;
+                let val_str = args.get(i).ok_or("Missing value for --exempt")?;
+                for part in val_str.split(',') {
+                    let s = part.trim();
+                    if !s.is_empty() {
+                        cli_exempt_raw.push(String::from(s));
+                    }
+                }
             }
             "--prune" | "--pruned" | "--prunned" | "-p" => {
                 prune = true;
@@ -2013,7 +2238,7 @@ fn run() -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: {} [--ldb <database/data.ldb>] [--nvme </dev/sda>] [--prune] [--prune-depth <1>] [--prune-age <secs>] [--dry-run]",
+                    "Usage: {} [--ldb <database/data.ldb>] [--nvme </dev/sda>] [--config <config.toml>] [--prune] [--prune-depth <1>] [--prune-age <secs>] [--exempt <nano_...>] [--dry-run]",
                     args[0]
                 );
                 return Ok(());
@@ -2046,6 +2271,29 @@ fn run() -> Result<(), String> {
         u64::MAX
     };
 
+    let _ = CONFIG_TOML_PATH.set(config_path.clone());
+    let toml_contents = std::fs::read_to_string(&config_path)
+        .unwrap_or_else(|_| String::from(include_str!("../../../config.toml")));
+    let mut exempt_entries = parse_toml_exempt_accounts(&toml_contents)?;
+    for cli_addr in cli_exempt_raw {
+        let bytes = decode_nano_account_bytes(&cli_addr)
+            .ok_or_else(|| format!("Invalid Nano account passed to --exempt: '{}'", cli_addr))?;
+        exempt_entries.push((bytes, cli_addr));
+    }
+    let mut wallet_exempt_keys: Vec<[u8; 32]> = Vec::new();
+    if prune {
+        if let Ok(ro_nvme) = File::open(&nvme_path) {
+            wallet_exempt_keys = collect_nvme_wallet_exempt_accounts(&ro_nvme);
+        }
+    }
+    let mut exempt_sorted: Vec<[u8; 32]> = exempt_entries
+        .iter()
+        .map(|(b, _)| *b)
+        .chain(wallet_exempt_keys.iter().copied())
+        .collect();
+    exempt_sorted.sort_unstable();
+    exempt_sorted.dedup();
+
     println!("==================================================================");
     println!(" Barely-Nano Direct LMDB -> NVMe B-Tree Migration Tool");
     println!("==================================================================");
@@ -2055,6 +2303,7 @@ fn run() -> Result<(), String> {
         nvme_path,
         if dry_run { " (DRY RUN)" } else { "" }
     );
+    println!("  Config TOML : {}", config_path);
     if prune {
         println!(
             "  Mode        : PRUNED (max_depth={}, cutoff={})",
@@ -2065,6 +2314,27 @@ fn run() -> Result<(), String> {
                 "all confirmed history below max_depth".to_string()
             }
         );
+        if exempt_sorted.is_empty() {
+            println!("  Exempt accs : 0 (set pruning_exempt_accounts in config.toml or --exempt <nano_...>)");
+        } else {
+            let mut names: Vec<&str> = exempt_entries.iter().map(|(_, s)| s.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            if wallet_exempt_keys.is_empty() {
+                println!(
+                    "  Exempt accs : {} ({})",
+                    exempt_sorted.len(),
+                    names.join(", ")
+                );
+            } else {
+                println!(
+                    "  Exempt accs : {} ({} from config/CLI, {} from NVMe hardware wallet)",
+                    exempt_sorted.len(),
+                    names.len(),
+                    wallet_exempt_keys.len()
+                );
+            }
+        }
     } else {
         println!("  Mode        : FULL LEDGER (unpruned)");
     }
@@ -2252,15 +2522,16 @@ fn run() -> Result<(), String> {
             SHARD_COUNT
         );
         std::io::stdout().flush().ok();
-        let (idx, total_conf_acc, multi_acc, conf_sum, torn_frontiers) =
-            ConfHeightIndex::build(&mmap, &shard_table_pages, num_threads);
-        if torn_frontiers > 0 {
+        let (idx, total_conf_acc, multi_acc, conf_sum, torn_frontiers, exempt_matched) =
+            ConfHeightIndex::build(&mmap, &shard_table_pages, &exempt_sorted, num_threads);
+        if torn_frontiers > 0 || exempt_matched > 0 {
             println!(
-                "OK in {:.2}s ({} confirmed accounts, {} verified prunable accounts, {} total confirmed blocks; kept {} hot-copy torn accounts unpruned for self-healing)",
+                "OK in {:.2}s ({} confirmed accounts, {} verified prunable accounts, {} total confirmed blocks; kept {} exempt + {} hot-copy torn accounts unpruned)",
                 idx_t0.elapsed().as_secs_f64(),
                 total_conf_acc,
                 multi_acc,
                 conf_sum,
+                exempt_matched,
                 torn_frontiers
             );
         } else {
