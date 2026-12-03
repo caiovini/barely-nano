@@ -36,5 +36,8 @@ boot.scr
 # database
 database/
 
+# orange pi folder
+u-boot-orangepi-k1/
+
 
 

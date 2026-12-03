@@ -10,10 +10,10 @@ use tokio::{
     time::sleep,
 };
 
-use rsnano_core::{Block, BlockHash, Networks, PrivateKey, ProtocolInfo, RawKey};
+use rsnano_core::{Block, BlockHash, Networks, PrivateKey, ProtocolInfo, RawKey, Vote, DEV_GENESIS_KEY};
 use rsnano_messages::{
-    Message, MessageDeserializer, MessageSerializer, NodeIdHandshake, NodeIdHandshakeQuery,
-    NodeIdHandshakeResponse, Publish,
+    ConfirmAck, Message, MessageDeserializer, MessageSerializer, NodeIdHandshake,
+    NodeIdHandshakeQuery, NodeIdHandshakeResponse, Publish,
 };
 
 pub struct PeerSession {
@@ -179,5 +179,32 @@ impl PeerSession {
 
         self.stream.flush().await.context("Failed to flush socket")?;
         Ok((sent_count, start.elapsed()))
+    }
+
+    /// Sends final `ConfirmAck` votes signed by `DEV_GENESIS_KEY` (`<= 255` frontier hashes per packet)
+    /// so the target `dev` node cements the entire ancestor chain beneath each frontier.
+    pub async fn send_final_votes(&mut self, frontiers: &[BlockHash]) -> Result<()> {
+        if frontiers.is_empty() {
+            return Ok(());
+        }
+        let mut drain_buf = [0u8; 4096];
+        while let Ok(n) = self.stream.try_read(&mut drain_buf) {
+            if n == 0 {
+                break;
+            }
+        }
+        let mut write_buf = Vec::with_capacity(16 * 1024);
+        for chunk in frontiers.chunks(ConfirmAck::HASHES_MAX) {
+            let vote = Vote::new_final(&DEV_GENESIS_KEY, chunk.to_vec());
+            let ack = ConfirmAck::new_with_own_vote(vote);
+            let encoded = self.serializer.serialize(&Message::ConfirmAck(ack));
+            write_buf.extend_from_slice(encoded);
+        }
+        self.stream
+            .write_all(&write_buf)
+            .await
+            .context("Failed to write ConfirmAck votes to socket")?;
+        self.stream.flush().await.context("Failed to flush socket")?;
+        Ok(())
     }
 }

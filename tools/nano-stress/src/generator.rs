@@ -79,6 +79,20 @@ impl BlockGenerator {
         self.current_balance = balance;
     }
 
+    /// Returns the current frontier hashes of the genesis chain and all open stress accounts.
+    pub fn active_frontiers(&self) -> Vec<BlockHash> {
+        let mut out = Vec::with_capacity(1 + self.accounts.len());
+        if !self.current_frontier.is_zero() {
+            out.push(self.current_frontier);
+        }
+        for acc in &self.accounts {
+            if acc.is_open && !acc.frontier.is_zero() {
+                out.push(acc.frontier);
+            }
+        }
+        out
+    }
+
     /// Configure generator to distribute stress traffic across multiple accounts.
     /// If num_accounts <= 1, traffic stays on the genesis account.
     pub fn init_accounts(&mut self, num_accounts: usize) {
@@ -272,7 +286,11 @@ impl BlockGenerator {
                                             out_vec.push(block);
                                         }
                                         Strategy::Change => {
-                                            let new_rep = PublicKey::from(rand::random::<u64>());
+                                            let idx = (rand::random::<u64>() & 255).wrapping_add(1);
+                                            let mut rep_bytes = [0u8; 32];
+                                            rep_bytes[0] = ((idx.wrapping_mul(179)) & 0xFF) as u8;
+                                            rep_bytes[24..32].copy_from_slice(&idx.to_be_bytes());
+                                            let new_rep = PublicKey::from_bytes(rep_bytes);
                                             acc.representative = new_rep;
                                             let root = Root::from(acc.frontier);
                                             let work =
@@ -356,7 +374,11 @@ impl BlockGenerator {
                         blocks.push(block);
                     }
                     Strategy::Change => {
-                        let new_rep = PublicKey::from(rand::random::<u64>());
+                        let idx = (rand::random::<u64>() & 255).wrapping_add(1);
+                        let mut rep_bytes = [0u8; 32];
+                        rep_bytes[0] = ((idx.wrapping_mul(179)) & 0xFF) as u8;
+                        rep_bytes[24..32].copy_from_slice(&idx.to_be_bytes());
+                        let new_rep = PublicKey::from_bytes(rep_bytes);
                         acc.representative = new_rep;
                         let root = Root::from(acc.frontier);
                         let work = Self::compute_work_internal(dev_threshold, &root);

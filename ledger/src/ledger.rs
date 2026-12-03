@@ -2089,15 +2089,15 @@ impl Ledger {
 
         while !hash.is_zero() && hash != genesis_hash && pruned_count < limit {
             if let Some(block) = any.get_block(&hash) {
-                self.store.block.del(&hash);
+                // Insert `TABLE_PRUNED` tombstone before removing `TABLE_BLOCKS` so concurrent
+                // `block_exists_or_pruned` readers never observe a missing gap, and use
+                // `del_pruned` so `cache.block_count` (`unpruned + pruned`) never transiently dips.
                 self.store.pruned.put(&hash);
+                if self.store.block.del_pruned(&hash) {
+                    self.store.cache.pruned_count.fetch_add(1, Ordering::SeqCst);
+                }
                 hash = block.previous();
                 pruned_count += 1;
-                // `store.block.del` decrements `cache.block_count`; restore it because in
-                // RSNano `cache.block_count` is total blocks (`unpruned + pruned`), while
-                // `store.block.count()` is `cache.block.count() - cache.pruned_count`.
-                self.store.cache.block_count.fetch_add(1, Ordering::SeqCst);
-                self.store.cache.pruned_count.fetch_add(1, Ordering::SeqCst);
                 if pruned_count % 256 == 0 {
                     kernel_common::watchdog::kick();
                 }

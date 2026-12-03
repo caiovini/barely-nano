@@ -1101,6 +1101,19 @@ pub fn init_uboot_blk_with_wipe(force_wipe: bool) {
 const STORAGE_MAGIC_V4: u64 = 0x5348415244534834; // "SHARDSH4": legacy inline B-Tree layout
 const STORAGE_MAGIC: u64 = 0x5348415244534835; // "SHARDSH5": 64-shard B-Tree + 1 GiB WAL + 3-stripe VLOG
 const HEADER_PAGE: usize = 0;
+static PRUNING_MODE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_pruning_mode(enabled: bool) {
+    PRUNING_MODE.store(enabled, core::sync::atomic::Ordering::Release);
+    if enabled {
+        vlog::set_append_enabled(false);
+    }
+}
+
+#[inline(always)]
+pub fn pruning_mode() -> bool {
+    PRUNING_MODE.load(core::sync::atomic::Ordering::Acquire)
+}
 
 fn write_header_v4(
     storage: &mut StorageContext,
@@ -1188,8 +1201,9 @@ fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool, force_wipe: bool)
     let v5_layout_ok = magic == STORAGE_MAGIC
         && base_layout_ok
         && vlog_base == wal_base + wal_pages
-        && vlog_pages >= vlog::VLOG_STRIPES * 16
-        && vlog_pages % vlog::VLOG_STRIPES == 0
+        && (vlog_pages == 0
+            || (vlog_pages >= vlog::VLOG_STRIPES * 16
+                && vlog_pages % vlog::VLOG_STRIPES == 0))
         && vlog_base + vlog_pages <= total_pages;
     let v4_layout_ok =
         magic == STORAGE_MAGIC_V4 && base_layout_ok && wal_base + wal_pages <= total_pages;
@@ -1198,7 +1212,9 @@ fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool, force_wipe: bool)
 
     if force_wipe || (!v5_layout_ok && !v4_layout_ok) {
         // Format `SHARDSH5`: `[Header (1p) | 64 B-Tree Shards | 1 GiB WAL | 3-Stripe VLOG]`.
-        vlog_pages = if total_pages >= 512 {
+        // When `enable_pruning = true`, allocate `vlog_pages = 0` so all blocks live inline in the
+        // 64-shard B-Tree and `BtreeBlockStore::del` reclaims 100% of pruned 4 KB pages in place.
+        vlog_pages = if !pruning_mode() && total_pages >= 512 {
             ((total_pages / 2) / vlog::VLOG_STRIPES) * vlog::VLOG_STRIPES
         } else {
             0
@@ -1245,7 +1261,7 @@ fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool, force_wipe: bool)
             tracing::error!("[storage] FAILED to write SHARDSH5 header");
         }
     } else if v5_layout_ok {
-        use_vlog = true;
+        use_vlog = vlog_pages >= vlog::VLOG_STRIPES * 16;
         let (replayed, recovered_vlog) =
             wal::recover_with_vlog(&mut storage, wal_base, wal_pages / 2, wal_epoch);
         if let Some(vpos) = recovered_vlog {
@@ -1379,6 +1395,9 @@ fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool, force_wipe: bool)
     wal::init(wal_base, wal_pages / 2, wal_epoch);
     if use_vlog {
         vlog::init(vlog_base, vlog_pages, vlog_pos);
+        if pruning_mode() {
+            vlog::set_append_enabled(false);
+        }
     } else {
         vlog::disable();
     }

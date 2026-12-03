@@ -705,7 +705,7 @@ impl BtreeBlockStore {
         let stripe = kernel_common::storage::vlog::shard_to_stripe(shard_idx);
         let mut buffer = [0u8; 272];
         let mut ref_buf = [0u8; 41];
-        let val_slice: &[u8] = if kernel_common::storage::vlog::is_enabled() {
+        let val_slice: &[u8] = if kernel_common::storage::vlog::is_append_enabled() {
             let body_len = block.serialize_compact(&BlockHash::zero(), &mut buffer);
             if let Some(vlog_addr) = kernel_common::storage::vlog::append_record(
                 stripe,
@@ -758,7 +758,7 @@ impl BtreeBlockStore {
         }
         let bloom = get_block_bloom();
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
-        let vlog_on = kernel_common::storage::vlog::is_enabled();
+        let vlog_on = kernel_common::storage::vlog::is_append_enabled();
         let mut key = [0u8; KEY_SIZE];
         key[0] = Self::TABLE_ID;
         let mut buffer = [0u8; 272];
@@ -870,7 +870,7 @@ impl BtreeBlockStore {
 
         let bloom = get_block_bloom();
         let gen = kernel_common::storage::STORAGE_GEN.load(Ordering::Acquire);
-        let vlog_on = kernel_common::storage::vlog::is_enabled();
+        let vlog_on = kernel_common::storage::vlog::is_append_enabled();
         let mut key = [0u8; KEY_SIZE];
         key[0] = Self::TABLE_ID;
         let mut buffer = [0u8; 272];
@@ -1183,6 +1183,24 @@ impl BtreeBlockStore {
                 self.cache.block_count.fetch_sub(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Removes the full block body from `TABLE_BLOCKS` during ledger pruning without decrementing
+    /// `cache.block_count` (which in RSNano tracks `unpruned + pruned`), avoiding any transient
+    /// `-1` dip visible to concurrent `block_count()` or `LedgerRecount` readers.
+    pub fn del_pruned(&self, hash: &BlockHash) -> bool {
+        hot_block_del(hash);
+        let key = self.make_key(hash);
+        let shard_idx = get_shard_index(&key);
+        let mut lock = SHARDS[shard_idx].lock();
+        if let Some(db) = lock.as_mut() {
+            if db.contains_key(&key) {
+                db.delete(key);
+                BLOCK_COUNT.fetch_sub(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
     }
 
     pub fn set_count(&self, count: u64) {

@@ -733,6 +733,14 @@ fn boot_hart_main(hart_id: usize) {
         #[cfg(feature = "block-test")]
         let wipe_requested = true;
 
+        let pruning_requested = daemon_toml
+            .node
+            .as_ref()
+            .and_then(|n| n.experimental.as_ref())
+            .and_then(|e| e.enable_pruning)
+            .unwrap_or(false);
+        kernel_common::storage::set_pruning_mode(pruning_requested);
+
         kernel_common::uart::print(b"[boot] storage init starting...\n");
         kernel_common::storage::init_uboot_blk_with_wipe(wipe_requested);
         kernel_common::uart::print(b"[boot] storage init ok\n");

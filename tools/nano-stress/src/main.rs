@@ -24,6 +24,7 @@ struct Args {
     batch_size: usize,
     strategy: Strategy,
     zero_pow: bool,
+    confirm: bool,
     dry_run: bool,
 }
 
@@ -40,6 +41,7 @@ impl Default for Args {
             batch_size: 200,
             strategy: Strategy::Chained,
             zero_pow: false,
+            confirm: false,
             dry_run: false,
         }
     }
@@ -104,6 +106,9 @@ impl Args {
                 "--zero-pow" => {
                     args.zero_pow = true;
                 }
+                "--confirm" | "--vote" => {
+                    args.confirm = true;
+                }
                 "--dry-run" => {
                     args.dry_run = true;
                 }
@@ -120,6 +125,7 @@ impl Args {
                     println!("      --batch-size <SIZE>   Number of blocks per generated batch [default: 200]");
                     println!("      --strategy <STRAT>    Block strategy (chained, change) [default: chained]");
                     println!("      --zero-pow            Set PoW difficulty to 0");
+                    println!("      --confirm             Send DEV_GENESIS_KEY final ConfirmAck votes per batch to cement chains");
                     println!("      --dry-run             Benchmark block generation locally without network transmission");
                     println!("  -h, --help                Print help");
                     std::process::exit(0);
@@ -271,6 +277,10 @@ async fn main() -> Result<()> {
             .as_ref()
             .and_then(|c| c.count.parse().ok())
             .unwrap_or(1);
+        let init_cem: u64 = initial_count
+            .as_ref()
+            .and_then(|c| c.cemented.parse().ok())
+            .unwrap_or(1);
         println!(
             "  -> Continuous duration mode: streaming for {}s (batch_size={}, rate={})",
             duration_secs, args.batch_size, args.rate
@@ -283,11 +293,19 @@ async fn main() -> Result<()> {
 
         while overall_start.elapsed() < target_duration {
             let batch = generator.generate_batch(args.batch_size, args.strategy);
+            let batch_frontiers = if args.confirm {
+                generator.active_frontiers()
+            } else {
+                Vec::new()
+            };
             loop {
                 match session.send_blocks(&batch.blocks, args.rate).await {
                     Ok((sent, _dur)) => {
                         total_sent += sent as u64;
                         expected_count += sent as u64;
+                        if args.confirm {
+                            let _ = session.send_final_votes(&batch_frontiers).await;
+                        }
                         break;
                     }
                     Err(e) => {
@@ -322,14 +340,38 @@ async fn main() -> Result<()> {
                                 (current_c.saturating_sub(last_logged_count)) as f64 / dt;
                             let avg_bps = (current_c.saturating_sub(init_c)) as f64
                                 / overall_start.elapsed().as_secs_f64().max(0.001);
+                            let prune_info = match (&c.full, &c.pruned) {
+                                (Some(f), Some(p)) => format!(", full={}, pruned={}", f, p),
+                                _ => String::new(),
+                            };
+                            let db_info = if let Ok(m) = rpc.get_metrics().await {
+                                let vlog_part = m
+                                    .vlog_kb
+                                    .map(|vk| format!(", vlog={} MB", vk / 1024))
+                                    .unwrap_or_default();
+                                format!(
+                                    " | db={} MB{} (cache={} MB, free_pg={}, miss={}, ckpt={}, heap={} MB)",
+                                    m.db_kb / 1024,
+                                    vlog_part,
+                                    m.db_cache_mb,
+                                    m.db_free_pages,
+                                    m.bpm_miss_n,
+                                    m.wal_checkpoints,
+                                    m.heap_used_mb
+                                )
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "  [t={:4}s / {}s] sent={} | ledger={} (cemented={}, unchecked={}) | window={:.1} bps | avg={:.1} bps",
+                                "  [t={:4}s / {}s] sent={} | ledger={} (cemented={}, unchecked={}{}){} | win={:.1} bps | avg={:.1} bps",
                                 overall_start.elapsed().as_secs(),
                                 duration_secs,
                                 total_sent,
                                 current_c,
                                 c.cemented,
                                 c.unchecked,
+                                prune_info,
+                                db_info,
                                 window_bps,
                                 avg_bps
                             );
@@ -354,13 +396,23 @@ async fn main() -> Result<()> {
             "\n[4/4] Duration {}s reached! Waiting for final blocks to commit (total_sent={})...",
             duration_secs, total_sent
         );
+        if args.confirm {
+            let final_frontiers = generator.active_frontiers();
+            let _ = session.send_final_votes(&final_frontiers).await;
+        }
+        let expected_cemented = init_cem + total_sent;
         let wait_end = Instant::now();
         while wait_end.elapsed() < std::time::Duration::from_secs(15) {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             if let Ok(c) = rpc.get_block_count().await {
                 let current_c: u64 = c.count.parse().unwrap_or(0);
-                if current_c >= expected_count {
+                let cemented_c: u64 = c.cemented.parse().unwrap_or(0);
+                if current_c >= expected_count && (!args.confirm || cemented_c >= expected_cemented) {
                     break;
+                }
+                if args.confirm && current_c >= expected_count {
+                    let final_frontiers = generator.active_frontiers();
+                    let _ = session.send_final_votes(&final_frontiers).await;
                 }
             }
         }
@@ -369,9 +421,13 @@ async fn main() -> Result<()> {
             let growth = final_c.saturating_sub(init_c);
             let e2e_dur = overall_start.elapsed();
             let e2e_bps = (growth as f64) / e2e_dur.as_secs_f64().max(0.001);
+            let prune_info = match (&final_count.full, &final_count.pruned) {
+                (Some(f), Some(p)) => format!(", Full: {}, Pruned: {}", f, p),
+                _ => String::new(),
+            };
             println!(
-                "  -> Final Block Count: {} (Cemented: {}, Unchecked: {}) | Growth: +{} blocks in {:.1?} ({:.1} bps)",
-                final_count.count, final_count.cemented, final_count.unchecked, growth, e2e_dur, e2e_bps
+                "  -> Final Block Count: {} (Cemented: {}, Unchecked: {}{}) | Growth: +{} blocks in {:.1?} ({:.1} bps)",
+                final_count.count, final_count.cemented, final_count.unchecked, prune_info, growth, e2e_dur, e2e_bps
             );
         }
         return Ok(());
@@ -391,6 +447,8 @@ async fn main() -> Result<()> {
         gen_start.elapsed(),
         batches.len()
     );
+
+    let final_frontiers = generator.active_frontiers();
 
     println!(
         "\n[2/4] Connecting to Nano node peering socket on {}...",
@@ -427,6 +485,10 @@ async fn main() -> Result<()> {
         );
     }
 
+    if args.confirm {
+        let _ = session.send_final_votes(&final_frontiers).await;
+    }
+
     let overall_dur = overall_start.elapsed();
     let overall_bps = (total_sent as f64) / overall_dur.as_secs_f64();
     let total_kb = (total_sent * 224) as f64 / 1024.0;
@@ -445,6 +507,11 @@ async fn main() -> Result<()> {
         .as_ref()
         .and_then(|c| c.count.parse::<u64>().ok())
         .map(|c| c + total_sent as u64);
+    let expected_cemented = initial_count
+        .as_ref()
+        .and_then(|c| c.cemented.parse::<u64>().ok())
+        .unwrap_or(1)
+        + total_sent as u64;
 
     let wait_start = Instant::now();
     let max_wait = std::time::Duration::from_secs(((total_sent / 250) + 15) as u64);
@@ -458,8 +525,18 @@ async fn main() -> Result<()> {
             final_count = Some(c);
 
             if let Some(expected) = expected_count {
-                if current_c >= expected {
+                let cemented_c: u64 = final_count
+                    .as_ref()
+                    .and_then(|fc| fc.cemented.parse().ok())
+                    .unwrap_or(0);
+                if current_c >= expected && (!args.confirm || cemented_c >= expected_cemented) {
                     break;
+                }
+                if args.confirm
+                    && current_c >= expected
+                    && wait_start.elapsed().as_millis() % 250 < 10
+                {
+                    let _ = session.send_final_votes(&final_frontiers).await;
                 }
                 if current_c == last_c && current_c > 0 {
                     stable_iterations += 1;
@@ -487,9 +564,13 @@ async fn main() -> Result<()> {
     let e2e_dur = overall_start.elapsed();
 
     if let Some(final_count) = final_count {
+        let prune_info = match (&final_count.full, &final_count.pruned) {
+            (Some(f), Some(p)) => format!(", Full: {}, Pruned: {}", f, p),
+            _ => String::new(),
+        };
         println!(
-            "  -> Current Block Count: {} (Cemented: {}, Unchecked: {})",
-            final_count.count, final_count.cemented, final_count.unchecked
+            "  -> Current Block Count: {} (Cemented: {}, Unchecked: {}{})",
+            final_count.count, final_count.cemented, final_count.unchecked, prune_info
         );
         if let Some(ref init) = initial_count {
             let init_c: u64 = init.count.parse().unwrap_or(0);

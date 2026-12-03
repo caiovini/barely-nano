@@ -37,6 +37,7 @@ const FLUSH_CHUNK_PAGES: u64 = 64;
 const FLUSH_CHUNK_PAGES: u64 = 8;
 
 static VLOG_ENABLED: AtomicBool = AtomicBool::new(false);
+static VLOG_APPEND_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Profiling counters: [0]=appended_records, [1]=appended_bytes, [2]=ring_read_hits, [3]=nvme_reads.
 pub static VLOG_STATS: [AtomicU64; 4] = [
     AtomicU64::new(0),
@@ -117,8 +118,18 @@ pub fn is_enabled() -> bool {
     VLOG_ENABLED.load(Ordering::Acquire)
 }
 
-/// Disables `VLOG` (used when mounting legacy `SHARDSH4` drives without a `VLOG` region).
+#[inline(always)]
+pub fn is_append_enabled() -> bool {
+    VLOG_APPEND_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_append_enabled(enabled: bool) {
+    VLOG_APPEND_ENABLED.store(enabled && is_enabled(), Ordering::Release);
+}
+
+/// Disables `VLOG` (used when mounting legacy `SHARDSH4` or pruned inline drives without a `VLOG` region).
 pub fn disable() {
+    VLOG_APPEND_ENABLED.store(false, Ordering::Release);
     VLOG_ENABLED.store(false, Ordering::Release);
 }
 
@@ -128,6 +139,7 @@ pub fn disable() {
 pub fn init(vlog_base_page: usize, total_vlog_pages: usize, initial_pos: [u64; VLOG_STRIPES]) {
     let per_stripe_pages = total_vlog_pages / VLOG_STRIPES;
     if per_stripe_pages < 16 {
+        VLOG_APPEND_ENABLED.store(false, Ordering::Release);
         VLOG_ENABLED.store(false, Ordering::Release);
         return;
     }
@@ -161,6 +173,7 @@ pub fn init(vlog_base_page: usize, total_vlog_pages: usize, initial_pos: [u64; V
         }
     }
     VLOG_ENABLED.store(true, Ordering::Release);
+    VLOG_APPEND_ENABLED.store(true, Ordering::Release);
 }
 
 /// Resets all 3 `VLOG` stripes to offset `0` (invoked on `wipe_blocks = true`).
@@ -260,7 +273,7 @@ fn flush_full_pages_locked(st: &mut VlogStripe, target_full_page: u64) -> Result
 /// Never crosses a 4 KB page boundary: if `< 4 + payload.len()` bytes remain in the current 4 KB
 /// page, advances to the start of the next 4 KB page (zeroing the tail padding).
 pub fn append_record(stripe: usize, hash_bytes: &[u8; 32], payload: &[u8]) -> Option<u64> {
-    if !is_enabled() || stripe >= VLOG_STRIPES || payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES {
+    if !is_append_enabled() || stripe >= VLOG_STRIPES || payload.is_empty() || payload.len() > MAX_PAYLOAD_BYTES {
         return None;
     }
     let rec_len = RECORD_HDR_BYTES + payload.len();
