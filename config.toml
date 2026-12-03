@@ -11,7 +11,7 @@ network = "live"
 # UART log verbosity level: "off", "error", "warn", "info", "debug", or "trace"
 log_level = "info"
 # Set to true to wipe all blocks from persistent NVMe storage and start from zero (Genesis)
-wipe_blocks = true
+wipe_blocks = false
 # Automatically run consensus-safe structural ledger self-repair & counter reconciliation when idle
 auto_repair = true
 # Ethernet MAC address used by the U-Boot / smoltcp interface
@@ -442,14 +442,14 @@ max_triggered = 65536
 enable_pruning = false
 # Time limit for blocks age after pruning (in seconds: 48 hours = 172800)
 max_pruning_age = 172800
-max_pruning_depth = 0
+max_pruning_depth = 1
 # Accounts whose full block history is never pruned (local wallet and stealth invoice accounts are exempt automatically)
 pruning_exempt_accounts = []
 
 [node.websocket]
 enable = true
 port = 7078
-address = "192.168.1.201"
+address = "10.10.10.2"
 
 [rpc]
 enable = true
