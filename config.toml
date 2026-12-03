@@ -417,12 +417,15 @@ batch_size = 4096
 max_triggered = 65536
 
 [node.experimental]
-enable_pruning = false
+enable_pruning = true
 # Time limit for blocks age after pruning (in seconds: 48 hours = 172800)
 max_pruning_age = 172800
-max_pruning_depth = 0
+max_pruning_depth = 1
 # Accounts whose full block history is never pruned (local wallet and stealth invoice accounts are exempt automatically)
-pruning_exempt_accounts = []
+pruning_exempt_accounts = [
+    "nano_3yyxgqey7hgtmi4w4cdkdye1pupwxdpasut6buoxxm9cgfguyw4nebsuuhpd",
+    "nano_3wexc5hxxsi6ibipjfcxydms6c9ecygd1zcpcnxgueosboadnge861rpuizo"
+]
 
 [node.websocket]
 enable = true
