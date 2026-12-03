@@ -13,6 +13,10 @@ pub struct BlockCountResponse {
     pub count: String,
     pub unchecked: String,
     pub cemented: String,
+    #[serde(default)]
+    pub full: Option<String>,
+    #[serde(default)]
+    pub pruned: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -28,8 +32,19 @@ pub struct AccountInfoResponse {
     pub block_count: String,
 }
 
+#[derive(Debug, Deserialize, Clone)]
+pub struct NodeMetricsResponse {
+    pub db_kb: u64,
+    pub db_cache_mb: u64,
+    pub db_free_pages: u64,
+    pub heap_used_mb: u64,
+    pub bpm_miss_n: u64,
+    pub wal_checkpoints: u64,
+}
+
 pub struct RpcMonitor {
     host_port: String,
+    metrics_host_port: String,
     path: String,
 }
 
@@ -46,7 +61,14 @@ impl RpcMonitor {
             None => (stripped.to_string(), "/".to_string()),
         };
 
-        Self { host_port, path }
+        let host_only = host_port.split(':').next().unwrap_or(&host_port);
+        let metrics_host_port = format!("{}:7080", host_only);
+
+        Self {
+            host_port,
+            metrics_host_port,
+            path,
+        }
     }
 
     async fn post_json<T: DeserializeOwned>(&self, payload: &serde_json::Value) -> Result<T> {
@@ -116,5 +138,34 @@ impl RpcMonitor {
             "account": account
         });
         self.post_json(&payload).await
+    }
+
+    pub async fn get_metrics(&self) -> Result<NodeMetricsResponse> {
+        let request = format!(
+            "GET /api/metrics HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            self.metrics_host_port
+        );
+        let mut stream = timeout(
+            Duration::from_secs(2),
+            TcpStream::connect(&self.metrics_host_port),
+        )
+        .await
+        .context("Metrics connection timed out")??;
+        timeout(Duration::from_secs(2), stream.write_all(request.as_bytes()))
+            .await
+            .context("Metrics write timed out")??;
+        let mut buf = Vec::with_capacity(8192);
+        timeout(Duration::from_secs(2), stream.read_to_end(&mut buf))
+            .await
+            .context("Metrics read timed out")??;
+        let resp_str = String::from_utf8_lossy(&buf);
+        let json_body = if let Some((_, b)) = resp_str.split_once("\r\n\r\n") {
+            b.trim()
+        } else if let Some((_, b)) = resp_str.split_once("\n\n") {
+            b.trim()
+        } else {
+            bail!("Invalid HTTP response from metrics");
+        };
+        Ok(serde_json::from_str::<NodeMetricsResponse>(json_body)?)
     }
 }

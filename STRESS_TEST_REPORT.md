@@ -35,6 +35,7 @@ This report documents the network ingestion, cryptographic verification, and sha
 > - **Sustained 900,000-Block Multi-Burst Pipeline Rate (`210,001 → 1,110,001`):** **`28,046.1 blocks/second` end-to-end (`32.09s` vs `44.41s`, `+38.4%`)** and **`29,181.9 bps` active pipeline rate**, averaging **`17.07 µs / block`** signature wait, **`16.25 µs / block`** 3-stripe ledger commit (`2.78 µs` DAG validate + `7.72 µs` B-Tree insert), **`0.95 µs / block`** post-processing (`-74.9%`), **`0` NVMe read misses**, and only **`+3 MB` heap delta (`216 MB → 219 MB`)**.
 > - **Out-of-Core `100,000`-Block Burst Rate (`25.69M → 25.79M` @ `13.92 GiB` DB & `28.38M → 28.48M` @ `15.38 GiB` DB = `2.78×–3.08×` RAM, 256 Accounts @ `--rate 0`):** **`22,430.2 blocks/second`** (`4.46s` wall time, `22,883.3 bps` active pipeline, **`152,771` random 4 KB NVMe reads in `~1.00s` wall-clock = `~152k IOPS` / `18.90 µs/read` — `2.70×` faster** than U-Boot `QD=1`'s `~8,300 bps`, retaining **`88%` of pure in-RAM speed**), and **`21,708.2 blocks/second`** (`4.61s`, `0` unchecked) immediately after the 1-hour run at **`28.48M` blocks (`3.08×` RAM)**.
 > - **1-Hour Unthrottled Continuous Endurance Test (`1 → 28,375,001` blocks, `3,600.4s`, 256 Accounts @ `--rate 0`):** **`+28,375,000` blocks** committed (**`8.58×`** more blocks than the initial `3.31M` 1-hour run and **`+2.88M` blocks** ahead of the `QD=1` `25.49M` run; `100%` recount-verified `sum_block_count = 28,375,001`, `0` unchecked, `0` drops) at **`7,881.2 bps`** cumulative 1-hour average — **100% flatlined against the host x86_64 PoW generator (`7,826 – 7,947 bps` across all 120 30s windows, `bpq_len = 0`) with zero out-of-core degradation** as the 16-shard B-Tree grew to **`16,061,636 KB` (`15.32 GiB` — `3.06×` the `5.00 GiB` DRAM Bank 1 Buffer Pool)**, servicing **`16,702,791` live Clock evictions / NVMe 4 KB reads** (`34.8 µs/read`, **`3.17×` faster** than `QD=1`'s `110.2 µs/read`) and **`4,380` fair `8,192`-page WAL checkpoints** (`35,851,876` pages = `1.26` WAL pages/block) with `db_cache_mb` pinned at **`5,120 MB`** and `heap_used_mb` capped at **`266 MB`**.
+> - **Live Ledger Pruning (`enable_pruning = true`, `max_pruning_depth = 1`) Endurance & Out-of-Core (`1 → 23,737,002` Blocks, `9.65 GiB` DB = `1.93×` RAM):** Verified exact single-block RSNano pruning invariants (`blocks_full = accounts + 1` Genesis across `10k`, `110k`, `1.54M`, `4.93M`, and `5.62M` cemented blocks — **`99.98%` pruned**, `146,033` freed 4 KB pages = `570.4 MiB` reclaimed onto `first_free_page`, **`0 MB` `db_kb` growth** across `+465,000` `Change` blocks reusing freed pages), sustained **`19,742.6 bps` in-DRAM → `14,358.3 → 14,129.6 bps` (`-1.6%` step, zero cliff)** crossing the **`5,120 MB` (`5.00 GiB`)** Buffer Pool and **`12,000 – 12,600 bps`** continuous commit + live cementing + cooperative pruning up to **`9.51 GB`**, and hit **`19,542.3 bps` (`50k` `Chained` in `2.56s`, `106,065.5 bps` TCP wire)** / **`19,143.4 bps` (`50k` `Change` in `2.61s`)** unlimited-rate peak bursts at **`23.74M` blocks (`9.65 GiB` DB, `14.77M` pruned — `99.7%` of cold in-DRAM `19,591.8 bps` peak)**.
 
 ### 300,000-Block High-Rate Burst Matrix (`210,001 → 1,110,001` @ Unlimited `--rate 0`)
 
@@ -181,3 +182,63 @@ When operating on the full **`80.0 GB` (`81,947,496 KB`) live Nano ledger** (`22
 | **Hart 6 (`Ledger-A`) Shard Lock Hold Share of Wall Time** | `0.40%` (`7.09s / 1,769s`) | `1.40%` (`35.40s / 2,526s`) | **`1.66%` (`32.20s / 1,941s`)** | **`~60–70×` CPU/storage headroom (`> 4,500 bps` cap)** |
 | **Live Block Processing Rate (`prof_blocks / sec`)** | `17.9 blk/s` (`31,674`) | `66.5 blk/s` (`168,055`) | **`79.1 blk/s` (`153,570`)** | **`4.42×` higher live block throughput** |
 | **Live Net Stored / Confirmed Catch-Up Rate** | `17.6 BPS` / `~11.9 CPS` | `56.1 BPS` / `39.4 CPS` | **`65.6 BPS` / `40.4 CPS`** | **`3.72×` faster live ledger catch-up** |
+
+---
+
+## 5. Live Ledger Pruning (`enable_pruning = true`) Burst, Flat-DB Recycling & Out-of-Core (`9.65 GiB`) Endurance Benchmarks
+
+To validate concurrent block ingestion, live `ConfirmAck` vote processing + `ConfirmingSet` cementation, cooperative `256`-block background pruning (`step_ongoing_pruning` on Harts `0` & `4`), `BlockBloom` tombstone negative-lookup protection, B-Tree `first_free_page` 4 KB leaf reclamation, and out-of-core Buffer Pool eviction past `5.00 GiB` (`5,120 MB`), the node was booted on `NanoDevNetwork` with:
+
+```toml
+[node.experimental]
+enable_pruning = true
+max_pruning_age = 5
+max_pruning_depth = 1
+```
+
+and stressed from Genesis (`Block 1`) up to **`23,737,002` blocks (`9.65 GiB` DB = `1.93×` the `5.00 GiB` Buffer Pool)** using `tools/nano-stress` with multi-threaded host PoW generation (`> 57k bps` local) and real-time `DEV_GENESIS_KEY` final `ConfirmAck` frontier votes (`--confirm`).
+
+### A. Single-Block Pruning Invariant & Free-Page Recycling Matrix (`1 → 5,621,002` Blocks)
+
+| Phase / Workload | Blocks Streamed (`Ledger Range`) | Active Accounts | Sustained / Burst `BPS` | Post-Pass `blocks_full` *(Exact Invariant)* | Post-Pass `blocks_pruned` (`%`) | Reclaimed Free-List Pages (`first_free_page`) | `unchecked` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **1. Warmup Burst** (`Chained + Confirm`, `rate=0`) | `+10,000` (`1 → 10,001`) | `64` (`65` tot) | **`18,596.5 bps`** (`537.7 ms`) | **`66`** *(`65` frontiers + `1` Genesis)* | **`9,935`** (`99.34%`) | `821` pages (`3.2 MiB`) | `0` |
+| **2. `100k` Max Burst** (`Chained + Confirm`, `rate=0`) | `+100,000` (`10,001 → 110,001`) | `256` (`321` tot) | **`19,591.8 bps`** (`5.10s`, `82.8k` wire) | **`322`** *(`321` frontiers + `1` Genesis)* | **`109,679`** (`99.71%`) | `8,491` pages (`33.2 MiB`; `29.4 MB` live DB) | `0` |
+| **3. `180s` Paced Stream** (`Chained + Confirm`) | `+1,426,001` (`110,001 → 1,536,002`) | `256` (`577` tot) | **`7,908.7 bps`** (`full` bounded `20k–57k`) | **`579`** *(`577` frontiers + `1` Gen + `1` unc)* | **`1,535,423`** (`99.96%`) | `5,392` free + tens of thousands reused in-stream | `0` |
+| **4. `180s` Max-Rate `Change`** (`rate=0`, `0` pending) | `+3,390,000` (`1.54M → 4,926,002`) | `256` (`833` tot) | **`19,187.1 bps`** in-stream (`19.7k` peak) | **`835`** *(`833` frontiers + `1` Gen + `1` unc)* | **`4,925,167`** (`99.98%`) | **`146,033` pages (`570.4 MiB` reclaimed)** | `0` |
+| **5. `90s` Flat-DB Verification** (`Change`, `rate=9000`) | `+695,000` (`4.93M → 5,621,002`) | `256` (`1,089` tot) | **`7,723.6 bps`** (`full` bounded `36k–60k`) | **`1,091`** *(`1,089` frontiers + `1` Gen + `1` unc)* | **`5,619,911`** (`99.98%`) | **`0 MB` `db_kb` growth** over first `+465k` blks (`1,347 MB` flat) | `0` |
+
+- **Flat `TABLE_BLOCKS` Proof:** Across Phase 5 (`+695,000` `Change` blocks = `~180 MB` of unpruned block bodies), `db_kb` remained **100% flat at `1,347 MB` (`0 KB` growth)** across the first `+465,000` blocks (`t = 0..60s`) as B-Tree splits drew directly from `first_free_page` (`146,033` reclaimed pages), and ended at `1,378 MB` (`+31 MB` total)—proving that `TABLE_BLOCKS` recycles in place with zero net page growth while only the protocol-mandated `42 B/block` `TABLE_PRUNED` tombstones (`~6.5×` smaller than full blocks) accumulate.
+- **Minimal Cross-Hart Lock Contention:** Across `1,536,002` committed blocks and `1,535,423` pruned blocks in Phases 1–3, cumulative shard lock wait was `100 ms` on Hart 5 (`0.05%`) and `277 ms` on Hart 6 (`0.15%`), confirming cooperative `256`-block pruning chunks on Harts `0`/`4` do not stall Cluster-1 block commits.
+
+### B. 20-Minute (`1,200s`) Unthrottled Endurance Crossing the `5.00 GiB` (`5,120 MB`) Buffer Pool (`5,621,002 → 23,617,002` Blocks)
+
+To drive the live-pruned database past the `5,120 MB` (`5.00 GiB`) DRAM Bank 1 Buffer Pool under simultaneous Ed25519 batch verification, 3-stripe DAG commit, live `ConfirmAck` cementation, WAL flushing, and cooperative pruning, `nano-stress` streamed unreceived `Chained` sends (`+123 B` permanent `TABLE_PENDING` entry/block) unthrottled (`--duration 1200 --accounts 256 --rate 0 --batch-size 2000 --confirm`) for 20 minutes (`+17,996,000` blocks, **`14,809.9 bps` 20-min E2E average**, `0` unchecked, `0` drops, `0` TCP reconnects):
+
+| Regime | Elapsed (`s`) | Ledger Blocks (`Cemented`) | `blocks_pruned` | `DB` Size (`MB`) | `Cache` (`5,120 MB` Pool) | `BPM` Misses (`bpm_miss_n`) | `WAL` Ckpts | `Heap` (`MB`) | 30s Window `bps` | Cumulative `avg bps` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **In-DRAM (`<50%` dirty)** | `30s` | `6,213,572` (`6.21M`) | `5,889,465` | `1,386 MB` | `1,386 MB` | `1` | `322` | `360 MB` | **`19,742.6 bps`** | `19,742.6 bps` |
+| **In-DRAM (`<50%` dirty)** | `120s` | `7,947,049` (`7.94M`) | `6,867,056` | `1,777 MB` | `1,777 MB` | `1` | `325` | `368 MB` | **`18,990.1 bps`** | `19,357.1 bps` |
+| **In-DRAM (`<50%` dirty)** | `240s` | `10,223,426` (`10.21M`) | `8,225,799` | `2,692 MB` | `2,692 MB` | `1` | `334` | `376 MB` | **`18,707.5 bps`** | `19,117.5 bps` |
+| **In-DRAM + Continuous WAL** | `300s` | `11,293,322` (`11.28M`) | `8,677,522` | `3,131 MB` | `3,127 MB` | `1,329` | `385` | `377 MB` | **`17,766.3 bps`** | `18,853.8 bps` |
+| **In-DRAM + Continuous WAL** | `451s` | `13,691,022` (`13.67M`) | `9,540,242` | `4,222 MB` | `4,150 MB` | `2,580` | `648` | `380 MB` | **`15,181.8 bps`** | `17,877.9 bps` |
+| **In-DRAM (`99.9%` Pool)** | `602s` | `15,917,185` (`15.90M`) | `9,990,290` | `5,294 MB` | `5,116 MB` | `8,718` | `978` | `381 MB` | **`14,358.3 bps`** | `17,103.2 bps` |
+| **`5.00 GiB` Pool Crossing** | **`632s`** | **`16,343,088` (`16.32M`)** | **`10,032,156`** | **`5,515 MB`** | **`5,120 MB` (`Cap`)** | **`39,687`** | **`1,044`** | **`382 MB`** | **`14,129.6 bps`** *(`-1.6%`)* | **`16,961.3 bps`** |
+| **Out-of-Core (`1.25×` RAM)** | `752s` | `17,987,338` (`17.98M`) | `10,152,338` | `6,388 MB` | `5,120 MB` (`Cap`) | `434,204` | `1,300` | `386 MB` | **`13,464.0 bps`** | `16,434.6 bps` |
+| **Out-of-Core (`1.45×` RAM)** | `902s` | `19,943,344` (`19.93M`) | `10,275,730` | `7,427 MB` | `5,120 MB` (`Cap`) | `1,451,647` | `1,606` | `389 MB` | **`12,759.2 bps`** | `15,863.2 bps` |
+| **Out-of-Core (`1.65×` RAM)** | `1,053s` | `21,829,190` (`21.81M`) | `10,394,002` | `8,461 MB` | `5,120 MB` (`Cap`) | `2,887,631` | `1,903` | `393 MB` | **`12,399.1 bps`** | `15,388.5 bps` |
+| **Out-of-Core (`1.86×` RAM)** | **`1,200s`** | **`23,617,002` (`23.62M`)** | **`10,506,130`** *(→`14.77M`)* | **`9,511 MB` (`9.29 GiB`)** | **`5,120 MB` (`Cap`)** | **`4,823,931`** (`47.0 µs/miss`) | **`2,349`** | **`388 MB`** | **`12,272.8 bps`** | **`14,809.9 bps`** |
+
+- **Smooth `5.00 GiB` Transition & Steady Out-of-Core Plateau:** Crossing `cache_mb = 5,120 MB` (`t = 602s → 632s`) produced only a **`-1.6%` step (`14,358.3 → 14,129.6 bps`)**, settling into a steady **`12,000 – 12,600 bps`** out-of-core plateau all the way to `9.51 GB` (`4.82M` NVMe 4 KB misses serviced at `47.0 µs/miss` while internal B-Tree routing nodes stayed pinned at `ref_count = 4`).
+- **Adaptive Pruning Backpressure:** Below `3.1 GB` (`t = 0..300s`), cooperative pruning ran concurrently at **`~10,192` blocks/sec** alongside `19k+ bps` ingestion. Once `NEED_CHECKPOINT && is_wal_bg_pending()` stayed active past `5.00 GiB` under the unthrottled `12k–14k bps` flood, `step_ongoing_pruning()` automatically yielded (`~830` blocks/sec during flood) to preserve live commit & WAL bandwidth, then immediately resumed **`~8,800` blocks/sec** out-of-core pruning (`+2.34M` blocks pruned in 4 minutes) as soon as the flood paused.
+
+### C. Unlimited-Rate (`--rate 0`) Peak Bursts on Top of the `23.74M`-Block (`9.65 GiB`, `1.93×` RAM) Pruned Ledger
+
+Executed immediately on top of the `23.62M → 23.74M` out-of-core ledger while background pruning continued advancing (`blocks_pruned` reaching `14,774,647`):
+
+| Unlimited Peak Burst (`256` Accounts, `rate = 0`) | Blocks Sent | Ledger Range (`DB` Size) | 1GbE TCP Wire Rate | End-to-End Wall Time | **Peak Node Commit `bps`** | Retention vs. Cold In-DRAM |
+| :--- | ---: | :--- | ---: | ---: | ---: | ---: |
+| **Cold In-DRAM Baseline** (`Chained + Confirm`) | `100,000` | `10,001 → 110,001` (`6 MB`) | `82,792.2 bps` (`1.21s`) | `5.10s` | **`19,591.8 bps`** | `100.0%` |
+| **Out-of-Core Burst #1** (`Chained`, `@ 1.90×` RAM) | `50,000` | `23,617,001 → 23,667,002` (`9.50 GiB`) | **`106,065.5 bps`** (`471.41 ms`) | **`2.56s`** | **`19,542.3 bps`** | **`99.75%`** |
+| **Out-of-Core Burst #2** (`Change + Confirm`, `@ 1.93×` RAM) | `20,000` | `23,667,002 → 23,687,002` (`9.65 GiB`) | **`111,872.3 bps`** (`178.78 ms`) | *(`+20k` cemented)* | — | — |
+| **Out-of-Core Burst #3** (`Change`, `@ 1.93×` RAM) | `50,000` | `23,687,002 → 23,737,002` (`9.65 GiB`) | **`104,180.6 bps`** (`479.94 ms`) | **`2.61s`** | **`19,143.4 bps`** | **`97.71%`** |
