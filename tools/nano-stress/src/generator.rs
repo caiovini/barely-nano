@@ -79,6 +79,20 @@ impl BlockGenerator {
         self.current_balance = balance;
     }
 
+    /// Returns the current frontier hashes of the genesis chain and all open stress accounts.
+    pub fn active_frontiers(&self) -> Vec<BlockHash> {
+        let mut out = Vec::with_capacity(1 + self.accounts.len());
+        if !self.current_frontier.is_zero() {
+            out.push(self.current_frontier);
+        }
+        for acc in &self.accounts {
+            if acc.is_open && !acc.frontier.is_zero() {
+                out.push(acc.frontier);
+            }
+        }
+        out
+    }
+
     /// Configure generator to distribute stress traffic across multiple accounts.
     /// If num_accounts <= 1, traffic stays on the genesis account.
     pub fn init_accounts(&mut self, num_accounts: usize) {
@@ -216,74 +230,160 @@ impl BlockGenerator {
             }
 
             let num_accounts = self.accounts.len();
-            for _ in 0..remaining {
-                let acc_idx = self.round_robin_idx % num_accounts;
-                self.round_robin_idx += 1;
+            let all_open = self.accounts.iter().all(|a| a.is_open);
+            if all_open && remaining >= num_accounts && num_accounts >= 2 {
+                let start_rr = self.round_robin_idx;
+                self.round_robin_idx += remaining;
+                let base_offset = blocks.len();
+                blocks.resize_with(base_offset + remaining, || DEV_GENESIS_BLOCK.clone());
 
-                let acc = &mut self.accounts[acc_idx];
-                if !acc.is_open {
-                    let send_amount = Amount::raw(1000);
-                    self.current_balance = self.current_balance - send_amount;
-                    let dest = PrivateKey::from(rand::random::<u64>()).account();
-                    let root = Root::from(self.current_frontier);
-                    let work = Self::compute_work_internal(dev_threshold, &root);
+                let n_threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .clamp(1, num_accounts);
+                let chunk_accs = (num_accounts + n_threads - 1) / n_threads;
 
-                    let block: Block = StateBlockArgs {
-                        key: &self.genesis_key,
-                        previous: self.current_frontier,
-                        representative: self.genesis_key.public_key(),
-                        balance: self.current_balance,
-                        link: dest.into(),
-                        work,
+                let generated_per_acc: Vec<Vec<(usize, Block)>> = std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(n_threads);
+                    for (chunk_idx, acc_slice) in self.accounts.chunks_mut(chunk_accs).enumerate() {
+                        let base_acc_idx = chunk_idx * chunk_accs;
+                        handles.push(s.spawn(move || {
+                            let mut local_out = Vec::new();
+                            for (local_i, acc) in acc_slice.iter_mut().enumerate() {
+                                let acc_idx = base_acc_idx + local_i;
+                                // First step `k` in `0..remaining` where `(start_rr + k) % num_accounts == acc_idx`
+                                let rem_mod = start_rr % num_accounts;
+                                let first_k = if acc_idx >= rem_mod {
+                                    acc_idx - rem_mod
+                                } else {
+                                    num_accounts - rem_mod + acc_idx
+                                };
+                                let mut k = first_k;
+                                while k < remaining {
+                                    let block: Block = match strategy {
+                                        Strategy::Chained => {
+                                            let send_amount = Amount::raw(1000);
+                                            if acc.balance > send_amount {
+                                                acc.balance = acc.balance - send_amount;
+                                            }
+                                            let dest =
+                                                PrivateKey::from(rand::random::<u64>()).account();
+                                            let root = Root::from(acc.frontier);
+                                            let work =
+                                                Self::compute_work_internal(dev_threshold, &root);
+                                            StateBlockArgs {
+                                                key: &acc.key,
+                                                previous: acc.frontier,
+                                                representative: acc.representative,
+                                                balance: acc.balance,
+                                                link: dest.into(),
+                                                work,
+                                            }
+                                            .into()
+                                        }
+                                        Strategy::Change => {
+                                            let new_rep = PublicKey::from(rand::random::<u64>());
+                                            acc.representative = new_rep;
+                                            let root = Root::from(acc.frontier);
+                                            let work =
+                                                Self::compute_work_internal(dev_threshold, &root);
+                                            StateBlockArgs {
+                                                key: &acc.key,
+                                                previous: acc.frontier,
+                                                representative: new_rep,
+                                                balance: acc.balance,
+                                                link: Link::zero(),
+                                                work,
+                                            }
+                                            .into()
+                                        }
+                                    };
+                                    acc.frontier = block.hash();
+                                    local_out.push((k, block));
+                                    k += num_accounts;
+                                }
+                            }
+                            local_out
+                        }));
                     }
-                    .into();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
 
-                    self.current_frontier = block.hash();
-                    blocks.push(block);
-                    continue;
+                for list in generated_per_acc {
+                    for (k, blk) in list {
+                        blocks[base_offset + k] = blk;
+                    }
                 }
+            } else {
+                for _ in 0..remaining {
+                    let acc_idx = self.round_robin_idx % num_accounts;
+                    self.round_robin_idx += 1;
 
-                match strategy {
-                    Strategy::Chained => {
+                    let acc = &mut self.accounts[acc_idx];
+                    if !acc.is_open {
                         let send_amount = Amount::raw(1000);
-                        if acc.balance > send_amount {
-                            acc.balance = acc.balance - send_amount;
-                        }
+                        self.current_balance = self.current_balance - send_amount;
                         let dest = PrivateKey::from(rand::random::<u64>()).account();
-                        let root = Root::from(acc.frontier);
+                        let root = Root::from(self.current_frontier);
                         let work = Self::compute_work_internal(dev_threshold, &root);
 
                         let block: Block = StateBlockArgs {
-                            key: &acc.key,
-                            previous: acc.frontier,
-                            representative: acc.representative,
-                            balance: acc.balance,
+                            key: &self.genesis_key,
+                            previous: self.current_frontier,
+                            representative: self.genesis_key.public_key(),
+                            balance: self.current_balance,
                             link: dest.into(),
                             work,
                         }
                         .into();
 
-                        acc.frontier = block.hash();
+                        self.current_frontier = block.hash();
                         blocks.push(block);
+                        continue;
                     }
-                    Strategy::Change => {
-                        let new_rep = PublicKey::from(rand::random::<u64>());
-                        acc.representative = new_rep;
-                        let root = Root::from(acc.frontier);
-                        let work = Self::compute_work_internal(dev_threshold, &root);
 
-                        let block: Block = StateBlockArgs {
-                            key: &acc.key,
-                            previous: acc.frontier,
-                            representative: new_rep,
-                            balance: acc.balance,
-                            link: Link::zero(),
-                            work,
+                    match strategy {
+                        Strategy::Chained => {
+                            let send_amount = Amount::raw(1000);
+                            if acc.balance > send_amount {
+                                acc.balance = acc.balance - send_amount;
+                            }
+                            let dest = PrivateKey::from(rand::random::<u64>()).account();
+                            let root = Root::from(acc.frontier);
+                            let work = Self::compute_work_internal(dev_threshold, &root);
+
+                            let block: Block = StateBlockArgs {
+                                key: &acc.key,
+                                previous: acc.frontier,
+                                representative: acc.representative,
+                                balance: acc.balance,
+                                link: dest.into(),
+                                work,
+                            }
+                            .into();
+
+                            acc.frontier = block.hash();
+                            blocks.push(block);
                         }
-                        .into();
+                        Strategy::Change => {
+                            let new_rep = PublicKey::from(rand::random::<u64>());
+                            acc.representative = new_rep;
+                            let root = Root::from(acc.frontier);
+                            let work = Self::compute_work_internal(dev_threshold, &root);
 
-                        acc.frontier = block.hash();
-                        blocks.push(block);
+                            let block: Block = StateBlockArgs {
+                                key: &acc.key,
+                                previous: acc.frontier,
+                                representative: new_rep,
+                                balance: acc.balance,
+                                link: Link::zero(),
+                                work,
+                            }
+                            .into();
+
+                            acc.frontier = block.hash();
+                            blocks.push(block);
+                        }
                     }
                 }
             }
