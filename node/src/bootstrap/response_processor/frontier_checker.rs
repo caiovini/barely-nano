@@ -90,17 +90,21 @@ impl<'a> FrontierChecker<'a> {
 
         #[cfg(not(test))]
         if !frontier.hash.is_zero() {
-            // If the account record was lost from `TABLE_ACCOUNTS` during the snapshot copy
-            // (and its `TABLE_PENDING` entry was already consumed), either heal it directly
-            // from `TABLE_BLOCKS` if the peer's frontier block is already on disk, or mark it
-            // `Pending` so `Bootstrapper` pulls its chain starting from block #1.
+            // If the account record was lost from `TABLE_ACCOUNTS` during an offline snapshot copy
+            // and the peer's frontier block is already in `TABLE_BLOCKS`, heal it directly.
+            // On an unpruned snapshot, we can also mark it `Pending` to reconstruct `PendingInfo`
+            // from `TABLE_BLOCKS`. On a pruned ledger (`has_pruned()`), pruned send blocks carry no
+            // amount and brand-new accounts without a `TABLE_PENDING` entry must wait for their
+            // sender's `Outdated` chain to sync first (`UnknownAccount`, matching RSNano).
             if self
                 .any
                 .try_heal_missing_account(&frontier.account, frontier.hash)
             {
                 return FrontierCheckResult::UpToDate;
             }
-            return FrontierCheckResult::Pending;
+            if !self.any.has_pruned() {
+                return FrontierCheckResult::Pending;
+            }
         }
 
         FrontierCheckResult::UnknownAccount
