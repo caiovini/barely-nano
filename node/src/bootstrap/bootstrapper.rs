@@ -9,7 +9,7 @@ use rsnano_core::{
     utils::{ContainerInfo, ContainerInfoProvider},
     Account,
 };
-use rsnano_ledger::{Ledger, LedgerSet};
+use rsnano_ledger::{AnySet, Ledger};
 use rsnano_messages::{AscPullAck, BlocksAckPayload};
 use rsnano_network::{token_bucket::TokenBucket, ChannelId, DeadChannelCleanupStep, Network};
 use rsnano_nullable_clock::SteadyClock;
@@ -240,7 +240,7 @@ impl Bootstrapper {
 
         let fulfilled = blocked_dependencies
             .into_iter()
-            .filter(|(_, dependency)| self.ledger.any().block_exists(dependency))
+            .filter(|(_, dependency)| self.ledger.any().block_exists_or_pruned(dependency))
             .collect::<alloc::vec::Vec<_>>();
 
         if !fulfilled.is_empty() {
@@ -331,7 +331,9 @@ impl Bootstrapper {
                 let any = self.ledger.any();
                 let fulfilled: alloc::vec::Vec<_> = sampled_deps
                     .into_iter()
-                    .filter(|dep| rsnano_ledger::block_may_exist(dep) && any.block_exists(dep))
+                    .filter(|dep| {
+                        rsnano_ledger::block_may_exist(dep) && any.block_exists_or_pruned(dep)
+                    })
                     .collect();
                 drop(any);
 

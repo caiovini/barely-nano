@@ -63,6 +63,16 @@ impl BlockInspector {
                 Err(BlockError::GapEpochOpenPending) => {
                     result.block().account_field().unwrap_or_default()
                 }
+                Err(BlockError::Unreceivable)
+                    if result.source == BlockSource::Bootstrap
+                        && self.ledger.store.pruned.has_pruned() =>
+                {
+                    if let Some(acc) = result.account {
+                        acc
+                    } else {
+                        self.get_account(&any, result.block(), result.saved_block())
+                    }
+                }
                 _ => Account::zero(),
             };
             accounts.push(account);
@@ -104,6 +114,7 @@ impl BlockInspector {
             Ok(()) => {
                 let saved_block = result.saved_block().unwrap();
                 let account = saved_block.account();
+                state.candidate_accounts.clear_account_failures(&account);
                 // If we've inserted any block in to an account, unmark it as blocked
                 if state.candidate_accounts.unblock(account, None) {
                     self.stats
@@ -278,6 +289,19 @@ impl BlockInspector {
                 if state.candidate_accounts.priority_erase(account) {
                     self.stats
                         .inc(StatType::BootstrapAccountSets, DetailType::PriorityErase);
+                }
+            }
+            Err(BlockError::Unreceivable) => {
+                if result.source == BlockSource::Bootstrap
+                    && !account.is_zero()
+                    && self.ledger.store.pruned.has_pruned()
+                {
+                    if state.candidate_accounts.record_unreceivable(account)
+                        && state.candidate_accounts.priority_erase(account)
+                    {
+                        self.stats
+                            .inc(StatType::BootstrapAccountSets, DetailType::PriorityErase);
+                    }
                 }
             }
             _ => {

@@ -39,6 +39,10 @@ pub(super) struct BlockingContainer {
     dep_cursors: BTreeMap<Account, u64>,
     dependency_stats: BTreeMap<BlockHash, (u8, Timestamp)>,
     resolved_dependencies: BTreeMap<BlockHash, Account>,
+    dead_dep_accounts: BTreeSet<Account>,
+    dead_dependencies: BTreeSet<BlockHash>,
+    dep_erase_counts: BTreeMap<Account, u8>,
+    unreceivable_counts: BTreeMap<Account, u8>,
 }
 
 impl BlockingContainer {
@@ -70,7 +74,7 @@ impl BlockingContainer {
     #[allow(unused_mut)]
     pub fn insert(&mut self, mut entry: BlockingEntry) -> bool {
         let account = entry.account;
-        if self.by_account.contains_key(&account) {
+        if self.by_account.contains_key(&account) || self.is_dead_dependency(&entry.dependency) {
             return false;
         }
         #[cfg(not(test))]
@@ -78,6 +82,10 @@ impl BlockingContainer {
             if let Some(&known_acc) = self.resolved_dependencies.get(&entry.dependency) {
                 entry.dependency_account = known_acc;
             }
+        }
+        if self.is_dead_account(&entry.dependency_account) {
+            self.mark_dead_dependency(&entry.dependency);
+            return false;
         }
         let dependency = entry.dependency;
         let dependency_account = entry.dependency_account;
@@ -373,6 +381,10 @@ impl BlockingContainer {
         dependency: &BlockHash,
         new_dependency_account: Account,
     ) -> usize {
+        if !new_dependency_account.is_zero() && self.is_dead_account(&new_dependency_account) {
+            self.mark_dead_dependency(dependency);
+            return 0;
+        }
         self.dependency_stats.remove(dependency);
         if !new_dependency_account.is_zero() {
             if self.resolved_dependencies.len() >= 16384 {
@@ -435,6 +447,114 @@ impl BlockingContainer {
         }
     }
 
+    pub fn is_dead_account(&self, account: &Account) -> bool {
+        !account.is_zero() && self.dead_dep_accounts.contains(account)
+    }
+
+    pub fn is_dead_dependency(&self, hash: &BlockHash) -> bool {
+        !hash.is_zero() && self.dead_dependencies.contains(hash)
+    }
+
+    pub fn record_dep_erase(&mut self, account: &Account) {
+        if account.is_zero() || !self.by_dependency_account.contains_key(account) {
+            return;
+        }
+        if self.dep_erase_counts.len() >= 16384 && !self.dep_erase_counts.contains_key(account) {
+            self.dep_erase_counts.clear();
+        }
+        let entry = self.dep_erase_counts.entry(*account).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub fn dep_erase_count(&self, account: &Account) -> u8 {
+        self.dep_erase_counts.get(account).copied().unwrap_or(0)
+    }
+
+    pub fn clear_account_failures(&mut self, account: &Account) {
+        if account.is_zero() {
+            return;
+        }
+        self.dep_erase_counts.remove(account);
+        self.unreceivable_counts.remove(account);
+        self.dead_dep_accounts.remove(account);
+    }
+
+    pub fn mark_dead_dependency(&mut self, hash: &BlockHash) -> usize {
+        if hash.is_zero() {
+            return 0;
+        }
+        if self.dead_dependencies.len() >= 16384 && !self.dead_dependencies.contains(hash) {
+            self.dead_dependencies.clear();
+        }
+        self.dead_dependencies.insert(*hash);
+        self.dependency_stats.remove(hash);
+        self.resolved_dependencies.remove(hash);
+
+        let accounts: Vec<Account> = self
+            .by_dependency
+            .get(hash)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        let mut removed = 0;
+        for acc in accounts {
+            if self.remove(&acc).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn mark_dead_dependency_account(&mut self, dep_account: &Account) -> usize {
+        if dep_account.is_zero() {
+            return 0;
+        }
+        if self.dead_dep_accounts.len() >= 16384 && !self.dead_dep_accounts.contains(dep_account) {
+            self.dead_dep_accounts.clear();
+        }
+        self.dead_dep_accounts.insert(*dep_account);
+        self.dep_erase_counts.remove(dep_account);
+
+        let entries: Vec<(Account, BlockHash)> = self
+            .by_dependency_account
+            .get(dep_account)
+            .map(|s| s.iter().map(|(_, acc, dep)| (*acc, *dep)).collect())
+            .unwrap_or_default();
+        let mut removed = 0;
+        for (acc, dep) in entries {
+            if !dep.is_zero() {
+                if self.dead_dependencies.len() >= 16384 && !self.dead_dependencies.contains(&dep) {
+                    self.dead_dependencies.clear();
+                }
+                self.dead_dependencies.insert(dep);
+                self.dependency_stats.remove(&dep);
+                self.resolved_dependencies.remove(&dep);
+            }
+            if self.remove(&acc).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    pub fn record_unreceivable(&mut self, account: &Account) -> bool {
+        if account.is_zero() {
+            return false;
+        }
+        if self.unreceivable_counts.len() >= 16384
+            && !self.unreceivable_counts.contains_key(account)
+        {
+            self.unreceivable_counts.clear();
+        }
+        let count = self.unreceivable_counts.entry(*account).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= 2 {
+            self.mark_dead_dependency_account(account);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn clear(&mut self) {
         self.next_seq = 0;
         self.by_account.clear();
@@ -444,6 +564,10 @@ impl BlockingContainer {
         self.dep_cursors.clear();
         self.dependency_stats.clear();
         self.resolved_dependencies.clear();
+        self.dead_dep_accounts.clear();
+        self.dead_dependencies.clear();
+        self.dep_erase_counts.clear();
+        self.unreceivable_counts.clear();
     }
 }
 
