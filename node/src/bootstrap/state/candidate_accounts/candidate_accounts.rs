@@ -430,6 +430,8 @@ impl CandidateAccounts {
     /// Should be called periodically to remove old entries from the blocking set
     pub fn decay_blocking(&mut self, now: Timestamp) -> usize {
         let cutoff = now - self.config.blocking_decay;
+        self.blocking
+            .expire_dead_markers(now, self.config.blocking_decay);
         self.blocking.remove_older_than(cutoff)
     }
 
@@ -1330,11 +1332,40 @@ mod tests {
         assert!(!candidates.priority_set_initial(&dep_acc));
         assert!(!candidates.priority_set_safe(&dep_acc));
 
-        // Re-hitting GapSource on dead_dep drops waiter from priorities without re-blocking
-        assert!(candidates.priority_set_initial(&waiter));
+        // The waiter is transitively dead too (it cannot progress past the dead receive), so it
+        // is neither re-prioritized nor re-blocked until the markers expire.
+        assert!(!candidates.priority_set_initial(&waiter));
         assert!(!candidates.block(waiter, dep_hash, now));
         assert!(!candidates.prioritized(&waiter));
         assert_eq!(candidates.blocked_len(), 0);
+    }
+
+    #[test]
+    fn dead_dependency_eviction_is_transitive_and_expires() {
+        let mut candidates = CandidateAccounts::default();
+        let root = Account::from(30);
+        let middle = Account::from(20);
+        let leaf = Account::from(10);
+        let now = Timestamp::new_test_instance() + Duration::from_secs(3600);
+
+        // middle waits on a send in root; leaf waits on a send in middle.
+        candidates.priority_set_initial(&middle);
+        assert!(candidates.block(middle, BlockHash::from(200), now));
+        candidates.dependency_update(&BlockHash::from(200), root);
+        candidates.priority_set_initial(&leaf);
+        assert!(candidates.block(leaf, BlockHash::from(300), now));
+        candidates.dependency_update(&BlockHash::from(300), middle);
+        assert_eq!(candidates.blocked_len(), 2);
+
+        assert_eq!(candidates.mark_dead_dependency_account(&root), 2);
+        assert_eq!(candidates.blocked_len(), 0);
+        assert_eq!(candidates.sync_dependencies(), 0);
+        assert!(!candidates.priority_set_initial(&middle));
+
+        // Markers expire after one blocking-decay period.
+        candidates.decay_blocking(now);
+        candidates.decay_blocking(now + Duration::from_secs(60 * 11));
+        assert!(candidates.priority_set_initial(&middle));
     }
 
     #[test]

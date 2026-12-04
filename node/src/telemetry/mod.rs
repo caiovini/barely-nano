@@ -18,6 +18,26 @@ use rsnano_stats::{DetailType, Direction, StatType, Stats};
 
 use crate::{config::NetworkParams, transport::MessageSender};
 
+/// Median `block_count` reported by signature-verified, genesis-matching peer telemetries.
+/// `0` until at least `MIN_MEDIAN_PEERS` peers have reported, so a single peer cannot
+/// flip the node into catch-up mode.
+static MEDIAN_PEER_BLOCKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+const MIN_MEDIAN_PEERS: usize = 5;
+/// Lag (in blocks) behind the peer median above which the node is considered catching up.
+pub const CATCH_UP_THRESHOLD_BLOCKS: u64 = 10_000;
+
+/// Median peer `block_count` (`0` when not enough peers reported yet).
+pub fn median_peer_block_count() -> u64 {
+    MEDIAN_PEER_BLOCKS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `true` while the local ledger is more than `CATCH_UP_THRESHOLD_BLOCKS` behind the peer median.
+/// Only used for local scheduling decisions (pruning / responder throttling), never for consensus.
+pub fn is_catching_up(local_block_count: u64) -> bool {
+    let median = median_peer_block_count();
+    median != 0 && median.saturating_sub(local_block_count) > CATCH_UP_THRESHOLD_BLOCKS
+}
+
 pub struct Telemetry {
     telemetry_factory: TelemetryFactory,
     config: TelementryConfig,
@@ -76,11 +96,12 @@ impl Telemetry {
         self.telemetry_processed_callbacks.lock().push(f);
     }
 
-    pub fn process(&self, telemetry: &TelemetryAck, channel: &Channel) {
+    /// Returns `true` when the telemetry was valid and recorded.
+    pub fn process(&self, telemetry: &TelemetryAck, channel: &Channel) -> bool {
         let Some(data) = &telemetry.0 else {
             self.stats
                 .inc_dir(StatType::Telemetry, DetailType::EmptyPayload, Direction::In);
-            return;
+            return false;
         };
 
         if data.genesis_block != self.genesis_hash {
@@ -89,7 +110,7 @@ impl Telemetry {
                 DetailType::GenesisMismatch,
                 Direction::In,
             );
-            return;
+            return false;
         }
 
         if let Some(node_id) = channel.node_id() {
@@ -99,7 +120,7 @@ impl Telemetry {
                     DetailType::NodeIdMismatch,
                     Direction::In,
                 );
-                return;
+                return false;
             }
         }
 
@@ -109,7 +130,7 @@ impl Telemetry {
                 DetailType::InvalidSignature,
                 Direction::In,
             );
-            return;
+            return false;
         }
 
         let peer_addr = channel.peering_addr().unwrap_or_else(|| channel.peer_addr());
@@ -117,7 +138,7 @@ impl Telemetry {
         {
             let mut guard = self.mutex.lock();
             if guard.stopped {
-                return;
+                return false;
             }
             guard.telemetries.insert(
                 Entry {
@@ -129,6 +150,7 @@ impl Telemetry {
                 Self::MAX_SIZE,
             );
             guard.telemetries.calibrate_wall_clock();
+            guard.telemetries.update_median_block_count();
         }
 
         self.stats
@@ -138,6 +160,7 @@ impl Telemetry {
         for callback in callbacks.iter() {
             (callback)(data, &peer_addr);
         }
+        true
     }
 
     pub fn trigger_if_due(&self) {
@@ -315,6 +338,28 @@ impl OrderedTelemetries {
             self.by_endpoint.remove(&entry.endpoint);
             self.sequenced.retain(|i| *i != channel_id);
         }
+    }
+
+    /// Publishes the median peer `block_count` (fixed 64-entry stack sample, no heap allocation).
+    fn update_median_block_count(&self) {
+        let mut counts = [0u64; 64];
+        let mut n = 0usize;
+        for entry in self.by_channel_id.values() {
+            if entry.data.block_count != 0 {
+                counts[n] = entry.data.block_count;
+                n += 1;
+                if n == counts.len() {
+                    break;
+                }
+            }
+        }
+        let median = if n >= MIN_MEDIAN_PEERS {
+            counts[..n].sort_unstable();
+            counts[n / 2]
+        } else {
+            0
+        };
+        MEDIAN_PEER_BLOCKS.store(median, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// Calibrates `WALL_CLOCK_OFFSET_MS` using the median `(peer_unix_ms - local_steady_ms)`

@@ -273,7 +273,17 @@ impl RealtimeMessageHandler {
             Message::TelemetryReq => {
                 // Ignore telemetry requests as telemetry is being periodically broadcasted since V25+
             }
-            Message::TelemetryAck(ack) => self.telemetry.process(&ack, channel),
+            Message::TelemetryAck(ack) => {
+                if self.telemetry.process(&ack, channel) {
+                    if let Some(data) = &ack.0 {
+                        self.bootstrapper.observe_peer_telemetry(
+                            channel.channel_id(),
+                            data.maker,
+                            data.block_count,
+                        );
+                    }
+                }
+            }
             Message::AscPullReq(req) => {
                 self.bootstrap_server.enqueue(req, channel.clone());
             }

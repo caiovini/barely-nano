@@ -190,6 +190,25 @@ impl Bootstrapper {
         self.prioritize_account(genesis_account);
     }
 
+    /// Feeds routing hints from a signature-verified peer telemetry into bootstrap peer scoring.
+    /// Pruned peers (`TelemetryMaker::NfPrunedNode`) and peers lagging >100k blocks behind our
+    /// ledger are ranked after archival peers for block / dependency queries.
+    pub fn observe_peer_telemetry(&self, channel_id: ChannelId, maker: u8, peer_block_count: u64) {
+        const NF_PRUNED_NODE: u8 = 1;
+        let lagging = peer_block_count.saturating_add(100_000) < self.ledger.block_count() as u64;
+        let deprioritized = maker == NF_PRUNED_NODE || lagging;
+        self.state
+            .lock()
+            .scoring
+            .observe_telemetry(channel_id, deprioritized);
+    }
+
+    /// `true` while the local ledger lags the verified peer-telemetry median by more than
+    /// `CATCH_UP_THRESHOLD_BLOCKS`. Local scheduling hint only.
+    pub fn is_catching_up(&self) -> bool {
+        crate::telemetry::is_catching_up(self.ledger.block_count() as u64)
+    }
+
     pub fn prioritize_account(&self, account: &Account) {
         let inserted = self
             .state

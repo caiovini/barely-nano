@@ -75,6 +75,14 @@ impl AecTickerPlugin for BootstrapStaleElections {
             return;
         }
 
+        // While catching up, stale elections are almost always backlog whose blocks are already
+        // on disk and merely awaiting votes; re-pulling their heads only returns `NothingNew`
+        // and competes with bootstrap for NVMe reads. Elections are never force-confirmed.
+        #[cfg(not(test))]
+        if self.bootstrapper.is_catching_up() {
+            return;
+        }
+
         let now = self.clock.now();
         let threshold = self.stale_threshold;
         #[cfg(not(test))]

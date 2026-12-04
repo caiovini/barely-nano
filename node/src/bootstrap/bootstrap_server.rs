@@ -76,6 +76,7 @@ impl BootstrapServer {
             queue: Mutex::new(FairQueue::new(move |_| max_queue, |_| 1)),
             message_sender: Mutex::new(message_sender),
             limiter: Mutex::new(TokenBucket::with_burst_ratio(config.limiter, 3.0)),
+            catchup_frontier_limiter: Mutex::new(TokenBucket::new(4)),
             clock,
         });
 
@@ -151,6 +152,23 @@ impl BootstrapServer {
         }
 
         let req_type = DetailType::from(&message.req_type);
+        // While catching up, serve outbound frontier scans (1,000-account table walks) at a
+        // reduced rate so they do not starve local catch-up on the single-queue NVMe controller.
+        // Dropping a request is protocol-compliant (identical to queue overfill).
+        if !cfg!(test)
+            && matches!(message.req_type, AscPullReqType::Frontiers(_))
+            && crate::telemetry::is_catching_up(self.server_impl.ledger.block_count() as u64)
+            && !self
+                .server_impl
+                .catchup_frontier_limiter
+                .lock()
+                .try_consume(1, self.server_impl.clock.now())
+        {
+            self.stats
+                .inc(StatType::BootstrapServer, DetailType::Overfill);
+            self.stats.inc(StatType::BootstrapServerOverfill, req_type);
+            return false;
+        }
         let added = {
             let mut guard = self.server_impl.queue.lock();
             guard.push(channel.channel_id(), (message, channel.clone()))
@@ -196,6 +214,7 @@ pub(crate) struct BootstrapResponderImpl {
     batch_size: usize,
     message_sender: Mutex<MessageSender>,
     limiter: Mutex<TokenBucket>,
+    catchup_frontier_limiter: Mutex<TokenBucket>,
     clock: Arc<SteadyClock>,
 }
 
