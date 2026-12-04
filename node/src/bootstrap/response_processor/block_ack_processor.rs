@@ -182,10 +182,49 @@ impl BlockAckProcessor {
         #[cfg(not(test))]
         if !start_exists {
             let first_prev = blocks.front().unwrap().previous();
-            if !first_prev.is_zero()
-                && !self.ledger.store.block.exists(&first_prev)
-                && !self.ledger.store.pruned.exists(&first_prev)
-            {
+            if !first_prev.is_zero() && !self.ledger.store.block.exists(&first_prev) {
+                if self.ledger.store.pruned.exists(&first_prev) {
+                    let mut unfillable_deps = alloc::vec::Vec::new();
+                    for b in blocks.iter() {
+                        let h = b.hash();
+                        if self.ledger.store.block.exists(&h) {
+                            break;
+                        }
+                        if !self.ledger.store.pruned.exists(&h) {
+                            unfillable_deps.push(h);
+                        }
+                    }
+                    let forward_start = if !account.is_zero() {
+                        self.ledger.find_forward_gap_start(&account, false)
+                    } else {
+                        rsnano_core::BlockHash::zero()
+                    };
+                    let mut guard = self.state.lock();
+                    if !query.hash.is_zero() {
+                        guard.candidate_accounts.mark_dead_dependency(&query.hash);
+                    }
+                    for h in unfillable_deps {
+                        if guard.candidate_accounts.has_dependency(&h) {
+                            guard.candidate_accounts.mark_dead_dependency(&h);
+                        }
+                    }
+                    if !account.is_zero() {
+                        if !forward_start.is_zero() {
+                            guard
+                                .candidate_accounts
+                                .set_forward_gap_target(account, forward_start);
+                            guard.candidate_accounts.reset_last_request(&account);
+                            guard.candidate_accounts.priority_set_safe(&account);
+                        } else {
+                            guard.candidate_accounts.clear_gap_target(&account);
+                            guard
+                                .candidate_accounts
+                                .mark_dead_dependency_account(&account);
+                            guard.candidate_accounts.priority_erase(&account);
+                        }
+                    }
+                    return;
+                }
                 if !account.is_zero() {
                     let has_existing_after = blocks
                         .iter()
@@ -261,7 +300,9 @@ impl BlockAckProcessor {
             let mut last_missing_hash = rsnano_core::BlockHash::zero();
             let mut prev_existing_hash = query.hash;
             let mut prev_in_pruned = start_in_pruned;
+            let mut need_unpruned_anchor = start_in_pruned;
             let mut existing_deps = alloc::vec::Vec::new();
+            let mut unfillable_deps = alloc::vec::Vec::new();
             let mut prev_balance = popped_start_balance;
             while let Some(b) = blocks.pop_front() {
                 let h = b.hash();
@@ -276,10 +317,14 @@ impl BlockAckProcessor {
                     }
                     prev_existing_hash = h;
                     prev_in_pruned = in_pruned;
+                    need_unpruned_anchor = in_pruned;
                     if in_blocks && !last_missing_hash.is_zero() && splice_successor.is_none() {
                         splice_successor = Some((last_missing_hash, h));
                     }
                     existing_deps.push(h);
+                    prev_balance = b_bal;
+                } else if need_unpruned_anchor {
+                    unfillable_deps.push(h);
                     prev_balance = b_bal;
                 } else if self.block_missing_source(&b, prev_balance) {
                     if filtered.is_empty() {
@@ -296,7 +341,7 @@ impl BlockAckProcessor {
                     filtered.push_back(b);
                 }
             }
-            if !existing_deps.is_empty() {
+            if !existing_deps.is_empty() || !unfillable_deps.is_empty() {
                 let mut guard = self.state.lock();
                 for h in existing_deps {
                     if guard.candidate_accounts.has_dependency(&h) {
@@ -310,8 +355,13 @@ impl BlockAckProcessor {
                         }
                     }
                 }
+                for h in &unfillable_deps {
+                    if guard.candidate_accounts.has_dependency(h) {
+                        guard.candidate_accounts.mark_dead_dependency(h);
+                    }
+                }
             }
-            if !account.is_zero() && !prev_existing_hash.is_zero() {
+            if !account.is_zero() && !prev_existing_hash.is_zero() && !prev_in_pruned {
                 if self.ledger.store.account.get(&account).is_none() {
                     let _ = self.ledger.heal_account_from_block(
                         &account,
@@ -324,6 +374,34 @@ impl BlockAckProcessor {
             forward_cursor = last_missing_hash;
             blocks = filtered;
             if blocks.is_empty() {
+                if need_unpruned_anchor && !account.is_zero() {
+                    let forward_start = self.ledger.find_forward_gap_start(&account, false);
+                    if !forward_start.is_zero() && forward_start != query.hash {
+                        let mut guard = self.state.lock();
+                        guard
+                            .candidate_accounts
+                            .set_forward_gap_target(account, forward_start);
+                        guard.candidate_accounts.reset_last_request(&account);
+                        if guard
+                            .candidate_accounts
+                            .count_by_dependency_account(&account)
+                            > 0
+                        {
+                            guard.candidate_accounts.priority_set_safe(&account);
+                        }
+                        return;
+                    } else if forward_start.is_zero()
+                        && (!is_full_batch || !unfillable_deps.is_empty())
+                    {
+                        let mut guard = self.state.lock();
+                        guard.candidate_accounts.clear_gap_target(&account);
+                        guard
+                            .candidate_accounts
+                            .mark_dead_dependency_account(&account);
+                        guard.candidate_accounts.priority_erase(&account);
+                        return;
+                    }
+                }
                 if is_full_batch
                     && !account.is_zero()
                     && !prev_existing_hash.is_zero()
@@ -429,6 +507,12 @@ impl BlockAckProcessor {
                                 }
                                 Err(rsnano_ledger::BlockError::GapSource)
                                 | Err(rsnano_ledger::BlockError::GapEpochOpenPending) => {}
+                                Err(rsnano_ledger::BlockError::Unreceivable) => {
+                                    let mut guard = state.lock();
+                                    guard.candidate_accounts.clear_gap_target(&account);
+                                    guard.candidate_accounts.priority_down(&account);
+                                    guard.candidate_accounts.reset_last_request(&account);
+                                }
                                 Err(_) => {
                                     let mut guard = state.lock();
                                     guard.candidate_accounts.priority_down(&account);

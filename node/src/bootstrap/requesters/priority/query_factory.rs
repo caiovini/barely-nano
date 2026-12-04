@@ -113,7 +113,7 @@ impl QueryFactory {
 
     #[cfg(not(test))]
     pub(crate) fn block_exists(&self, hash: &BlockHash) -> bool {
-        self.ledger.store.block.exists(hash)
+        self.ledger.store.block.exists(hash) || self.ledger.store.pruned.exists(hash)
     }
 
     #[cfg(not(test))]

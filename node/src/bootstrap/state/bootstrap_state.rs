@@ -111,7 +111,7 @@ impl BootstrapState {
         self.counters.outdated_accounts_found += outdated.accounts.len();
 
         #[cfg(not(test))]
-        let prio = super::Priority::new(0.5);
+        let prio = super::Priority::new(1.0);
         #[cfg(test)]
         let prio = CandidateAccounts::PRIORITY_CUTOFF;
 

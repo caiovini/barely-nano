@@ -1,6 +1,6 @@
 use core::cmp::min;
 use core::time::Duration;
-use rsnano_ledger::{Ledger, LedgerSet};
+use rsnano_ledger::{AnySet, Ledger};
 use super::{
     blocking_container::{BlockingContainer, BlockingEntry},
     priority::Priority,
@@ -156,9 +156,18 @@ impl CandidateAccounts {
             ChangePriorityResult::Updated => PriorityDownResult::Deprioritized,
             ChangePriorityResult::Deleted => {
                 self.gap_targets.remove(account);
+                self.blocking.record_dep_erase(account);
                 PriorityDownResult::Erased
             }
             ChangePriorityResult::NotFound => PriorityDownResult::AccountNotFound,
+        }
+    }
+
+    fn dep_sync_priority(&self, account: &Account) -> Priority {
+        match self.blocking.dep_erase_count(account) {
+            0 => Self::PRIORITY_INITIAL,
+            1 => Priority::new(0.5),
+            _ => Priority::new(0.25),
         }
     }
 
@@ -169,10 +178,10 @@ impl CandidateAccounts {
     /// Inserts an account with `PullType::Safe`, or promotes an already-prioritized account to
     /// `PullType::Safe` so that stale elections / dependency providers are polled first.
     pub fn priority_set_safe(&mut self, account: &Account) -> bool {
-        if account.is_zero() || self.blocked(account) {
+        if account.is_zero() || self.blocked(account) || self.blocking.is_dead_account(account) {
             return false;
         }
-        let dep_prio = Priority::new(4.0);
+        let dep_prio = self.dep_sync_priority(account);
         if self.priorities.contains(account) {
             self.priorities.modify(account, |entry| {
                 entry.pull_type = PullType::Safe;
@@ -210,7 +219,7 @@ impl CandidateAccounts {
         blocking: &BlockingContainer,
         priorities: &mut PriorityContainer,
     ) -> bool {
-        if account.is_zero() {
+        if account.is_zero() || blocking.is_dead_account(account) {
             return false;
         }
 
@@ -234,6 +243,10 @@ impl CandidateAccounts {
         debug_assert!(!account.is_zero());
         self.gap_targets.remove(&account);
         let removed = self.priorities.remove(&account);
+        if self.blocking.is_dead_dependency(&dependency) {
+            self.blocking.remove(&account);
+            return false;
+        }
         #[cfg(not(test))]
         if self
             .blocking
@@ -248,12 +261,14 @@ impl CandidateAccounts {
         let should_insert = removed.is_some();
 
         if should_insert {
-            self.blocking.insert(BlockingEntry {
+            if !self.blocking.insert(BlockingEntry {
                 account,
                 dependency,
                 dependency_account: Account::zero(),
                 added: now,
-            });
+            }) {
+                return false;
+            }
             #[cfg(not(test))]
             if let Some(entry) = self.blocking.get(&account) {
                 let dep_acc = entry.dependency_account;
@@ -272,6 +287,23 @@ impl CandidateAccounts {
         } else {
             false
         }
+    }
+
+    pub fn clear_account_failures(&mut self, account: &Account) {
+        self.blocking.clear_account_failures(account);
+    }
+
+    pub fn record_unreceivable(&mut self, account: &Account) -> bool {
+        self.blocking.record_unreceivable(account)
+    }
+
+    pub fn mark_dead_dependency_account(&mut self, account: &Account) -> usize {
+        self.gap_targets.remove(account);
+        self.blocking.mark_dead_dependency_account(account)
+    }
+
+    pub fn mark_dead_dependency(&mut self, hash: &BlockHash) -> usize {
+        self.blocking.mark_dead_dependency(hash)
     }
 
     pub fn unblock(&mut self, account: Account, hash: Option<BlockHash>) -> bool {
@@ -383,7 +415,7 @@ impl CandidateAccounts {
         let entries: alloc::vec::Vec<(Account, BlockHash)> = self
             .blocking
             .iter_by_insertion_order()
-            .filter(|e| any.block_exists(&e.dependency))
+            .filter(|e| any.block_exists_or_pruned(&e.dependency))
             .map(|e| (e.account, e.dependency))
             .collect();
 
@@ -520,14 +552,16 @@ impl CandidateAccounts {
         let mut next_cursor = Account::from(1);
 
         // Sample bounded batch of unique known dependency accounts (> account 0)
-        for dep_account in self.blocking.iter_dep_accounts(start) {
+        let dep_accounts: alloc::vec::Vec<Account> =
+            self.blocking.iter_dep_accounts(start).copied().collect();
+        for dep_account in &dep_accounts {
             if self.priorities.len() >= self.config.priorities_max {
                 next_cursor = *dep_account;
                 break;
             }
             scanned += 1;
             #[cfg(not(test))]
-            let (pull_type, dep_prio) = (PullType::Safe, Priority::new(4.0));
+            let (pull_type, dep_prio) = (PullType::Safe, self.dep_sync_priority(dep_account));
             #[cfg(test)]
             let (pull_type, dep_prio) = (
                 self.pull_type_decider.decide_pull_type(),
@@ -550,9 +584,10 @@ impl CandidateAccounts {
                     if let Some(cycle_acc) = cycle_acc {
                         cycle_accounts.push(cycle_acc);
                     } else if let Some(target_acc) = resolved {
+                        let target_prio = self.dep_sync_priority(&target_acc);
                         if Self::priority_set_impl(
                             &target_acc,
-                            dep_prio,
+                            target_prio,
                             pull_type,
                             &self.blocking,
                             &mut self.priorities,
@@ -1263,5 +1298,77 @@ mod tests {
             ]
             .into()
         )
+    }
+
+    #[test]
+    fn unreceivable_dependency_account_is_evicted_and_not_resynced() {
+        let mut candidates = CandidateAccounts::default();
+        let waiter = Account::from(10);
+        let dep_acc = Account::from(20);
+        let dep_hash = BlockHash::from(200);
+        let now = Timestamp::new_test_instance();
+
+        candidates.priority_set_initial(&waiter);
+        assert!(candidates.block(waiter, dep_hash, now));
+        assert_eq!(candidates.dependency_update(&dep_hash, dep_acc), 1);
+        assert_eq!(candidates.sync_dependencies(), 1);
+        assert!(candidates.prioritized(&dep_acc));
+
+        // 1st strike allows one retry
+        assert!(!candidates.record_unreceivable(&dep_acc));
+        assert_eq!(candidates.blocked_len(), 1);
+
+        // 2nd strike marks dep_acc and dep_hash dead, removing waiter from blocking
+        assert!(candidates.record_unreceivable(&dep_acc));
+        assert!(candidates.priority_erase(&dep_acc));
+        assert_eq!(candidates.blocked_len(), 0);
+        assert!(!candidates.prioritized(&dep_acc));
+        assert!(!candidates.prioritized(&waiter));
+
+        // sync_dependencies and priority_set must not re-insert dead dep_acc
+        assert_eq!(candidates.sync_dependencies(), 0);
+        assert!(!candidates.priority_set_initial(&dep_acc));
+        assert!(!candidates.priority_set_safe(&dep_acc));
+
+        // Re-hitting GapSource on dead_dep drops waiter from priorities without re-blocking
+        assert!(candidates.priority_set_initial(&waiter));
+        assert!(!candidates.block(waiter, dep_hash, now));
+        assert!(!candidates.prioritized(&waiter));
+        assert_eq!(candidates.blocked_len(), 0);
+    }
+
+    #[test]
+    fn dep_sync_priority_backs_off_after_erasure_and_resets_on_progress() {
+        let mut candidates = CandidateAccounts::default();
+        let waiter = Account::from(11);
+        let dep_acc = Account::from(22);
+        let dep_hash = BlockHash::from(220);
+        let now = Timestamp::new_test_instance();
+
+        candidates.priority_set_initial(&waiter);
+        candidates.block(waiter, dep_hash, now);
+        candidates.dependency_update(&dep_hash, dep_acc);
+
+        assert!(candidates.priority_set_safe(&dep_acc));
+        assert_eq!(candidates.priority(&dep_acc), CandidateAccounts::PRIORITY_INITIAL);
+
+        // Exhaust priority until erased -> records 1st dep erase
+        while candidates.priority_down(&dep_acc) != PriorityDownResult::Erased {}
+        assert!(!candidates.prioritized(&dep_acc));
+
+        // Next safe insertion backs off to 0.5 (below Outdated 1.0)
+        assert!(candidates.priority_set_safe(&dep_acc));
+        assert_eq!(candidates.priority(&dep_acc), Priority::new(0.5));
+
+        // Exhaust again -> 2nd dep erase backs off to 0.25
+        while candidates.priority_down(&dep_acc) != PriorityDownResult::Erased {}
+        assert!(candidates.priority_set_safe(&dep_acc));
+        assert_eq!(candidates.priority(&dep_acc), Priority::new(0.25));
+
+        // Progress resets backoff to PRIORITY_INITIAL
+        candidates.priority_erase(&dep_acc);
+        candidates.clear_account_failures(&dep_acc);
+        assert!(candidates.priority_set_safe(&dep_acc));
+        assert_eq!(candidates.priority(&dep_acc), CandidateAccounts::PRIORITY_INITIAL);
     }
 }

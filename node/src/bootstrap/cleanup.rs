@@ -67,9 +67,6 @@ impl BootstrapCleanup {
 
     fn reinsert_known_dependencies(&mut self, state: &mut BootstrapState) {
         let now = self.clock.now();
-        #[cfg(not(test))]
-        let interval = Duration::from_secs(1);
-        #[cfg(test)]
         let interval = Duration::from_secs(5);
         if self.last_dependency_sync.elapsed(now) < interval {
             return;
