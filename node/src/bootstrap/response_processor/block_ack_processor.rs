@@ -136,9 +136,17 @@ impl BlockAckProcessor {
         let mut blocks = response.into_blocks();
 
         #[cfg(test)]
-        let start_exists = true;
+        let (start_exists, start_in_pruned) = (true, false);
         #[cfg(not(test))]
-        let start_exists = query.hash.is_zero() || self.ledger.store.block.exists(&query.hash);
+        let (start_exists, start_in_pruned) = if query.hash.is_zero() {
+            (true, false)
+        } else if self.ledger.store.block.exists(&query.hash) {
+            (true, false)
+        } else if self.ledger.store.pruned.exists(&query.hash) {
+            (true, true)
+        } else {
+            (false, false)
+        };
 
         // Avoid re-processing the block we already have
         assert!(blocks.len() >= 1);
@@ -173,7 +181,10 @@ impl BlockAckProcessor {
         #[cfg(not(test))]
         if !start_exists {
             let first_prev = blocks.front().unwrap().previous();
-            if !first_prev.is_zero() && !self.ledger.store.block.exists(&first_prev) {
+            if !first_prev.is_zero()
+                && !self.ledger.store.block.exists(&first_prev)
+                && !self.ledger.store.pruned.exists(&first_prev)
+            {
                 if !account.is_zero() {
                     let has_existing_after = blocks
                         .iter()
@@ -248,19 +259,23 @@ impl BlockAckProcessor {
             let mut filtered = alloc::collections::VecDeque::with_capacity(blocks.len());
             let mut last_missing_hash = rsnano_core::BlockHash::zero();
             let mut prev_existing_hash = query.hash;
+            let mut prev_in_pruned = start_in_pruned;
             let mut existing_deps = alloc::vec::Vec::new();
             let mut prev_balance = popped_start_balance;
             while let Some(b) = blocks.pop_front() {
                 let h = b.hash();
                 let b_bal = b.balance_field();
-                if self.ledger.store.block.exists(&h) {
-                    if !prev_existing_hash.is_zero() {
+                let in_blocks = self.ledger.store.block.exists(&h);
+                let in_pruned = !in_blocks && self.ledger.store.pruned.exists(&h);
+                if in_blocks || in_pruned {
+                    if in_blocks && !prev_in_pruned && !prev_existing_hash.is_zero() {
                         if self.ledger.store.successors.get(&prev_existing_hash) != Some(h) {
                             self.ledger.store.successors.put(&prev_existing_hash, &h);
                         }
                     }
                     prev_existing_hash = h;
-                    if !last_missing_hash.is_zero() && splice_successor.is_none() {
+                    prev_in_pruned = in_pruned;
+                    if in_blocks && !last_missing_hash.is_zero() && splice_successor.is_none() {
                         splice_successor = Some((last_missing_hash, h));
                     }
                     existing_deps.push(h);
@@ -274,6 +289,7 @@ impl BlockAckProcessor {
                     break;
                 } else {
                     prev_existing_hash = rsnano_core::BlockHash::zero();
+                    prev_in_pruned = false;
                     last_missing_hash = h;
                     prev_balance = b_bal;
                     filtered.push_back(b);
@@ -312,9 +328,11 @@ impl BlockAckProcessor {
                     && !prev_existing_hash.is_zero()
                     && prev_existing_hash != query.hash
                 {
-                    let advanced = self
-                        .ledger
-                        .advance_existing_chain(prev_existing_hash, 16384);
+                    let advanced = if self.ledger.store.pruned.exists(&prev_existing_hash) {
+                        self.ledger.find_forward_gap_start(&account, false)
+                    } else {
+                        self.ledger.advance_existing_chain(prev_existing_hash, 16384)
+                    };
                     let next_target = if !advanced.is_zero() {
                         advanced
                     } else {
