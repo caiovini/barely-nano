@@ -61,6 +61,7 @@ impl BootstrapCleanup {
             state.scoring.punish(query.channel_id, 20);
             #[cfg(test)]
             state.scoring.punish(query.channel_id, 1); // Punish for timeout
+            state.scoring.record_timeout(query.channel_id);
             state.scoring.request_finished(query.channel_id); // Decrement running queries
         }
     }

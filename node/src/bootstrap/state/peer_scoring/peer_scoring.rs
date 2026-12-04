@@ -33,14 +33,30 @@ impl PeerScoring {
         });
     }
 
-    pub fn received_message(&mut self, channel_id: ChannelId) {
+    pub fn received_message(&mut self, channel_id: ChannelId, rtt_ms: u32) {
         self.scoring.modify(channel_id, |i| {
             if i.running_queries > 0 {
                 i.running_queries -= 1;
                 i.response_count_total += 1;
             }
+            i.record_rtt(rtt_ms);
             i.score = core::cmp::min(PeerScore::INITIAL_SCORE, i.score.saturating_add(5));
         });
+    }
+
+    /// Slows down the latency estimate of a peer whose query timed out.
+    pub fn record_timeout(&mut self, channel_id: ChannelId) {
+        self.scoring.modify(channel_id, |i| i.record_timeout());
+    }
+
+    /// Records routing hints from a signature-verified telemetry message.
+    pub fn observe_telemetry(&mut self, channel_id: ChannelId, deprioritized: bool) {
+        let found = self.scoring.modify(channel_id, |i| i.deprioritized = deprioritized);
+        if !found {
+            let mut entry = PeerScore::new_idle(channel_id);
+            entry.deprioritized = deprioritized;
+            self.scoring.insert(entry);
+        }
     }
 
     #[allow(dead_code)]
@@ -57,13 +73,16 @@ impl PeerScoring {
         let mut rng = rsnano_nullable_random::NullableRng::rng();
         candidates.shuffle(&mut rng);
 
-        candidates.sort_by_key(|&id| {
-            let score = self
-                .scoring
-                .get(id)
-                .map(|s| s.score)
-                .unwrap_or(PeerScore::INITIAL_SCORE);
-            core::cmp::Reverse(score)
+        // Rank peers so bootstrap queries go to responsive, archival peers first:
+        // 1. punished peers (score 0) last, 2. pruned / lagging peers next-to-last,
+        // 3. lowest estimated latency, penalised by in-flight load to spread requests.
+        candidates.sort_by_key(|&id| match self.scoring.get(id) {
+            Some(s) => (
+                s.score == 0,
+                s.deprioritized,
+                s.ewma_rtt_ms as usize + s.running_queries * 15,
+            ),
+            None => (false, false, PeerScore::INITIAL_RTT_MS as usize),
         });
 
         let limit = self.channel_limit;
@@ -131,5 +150,40 @@ impl PeerScoring {
 
     pub fn container_info(&self) -> ContainerInfo {
         [("scores", self.len(), 0)].into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefers_low_latency_archival_peers_and_backs_off_after_timeouts() {
+        let mut scoring = PeerScoring::new();
+        let fast = ChannelId::from(1);
+        let slow = ChannelId::from(2);
+        let pruned = ChannelId::from(3);
+        scoring.observe_telemetry(fast, false);
+        scoring.observe_telemetry(slow, false);
+        scoring.observe_telemetry(pruned, true);
+        for _ in 0..16 {
+            scoring.received_message(fast, 20);
+            scoring.received_message(slow, 2_000);
+        }
+
+        assert_eq!(scoring.channel(alloc::vec![slow, pruned, fast]), Some(fast));
+
+        // Repeated timeouts push the fast peer's estimate above the slow peer's.
+        scoring.record_timeout(fast);
+        scoring.record_timeout(fast);
+        assert_eq!(scoring.channel(alloc::vec![slow, pruned, fast]), Some(slow));
+    }
+
+    #[test]
+    fn pruned_peer_still_used_when_it_is_the_only_candidate() {
+        let mut scoring = PeerScoring::new();
+        let pruned = ChannelId::from(7);
+        scoring.observe_telemetry(pruned, true);
+        assert_eq!(scoring.channel(alloc::vec![pruned]), Some(pruned));
     }
 }
