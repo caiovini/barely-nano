@@ -210,12 +210,21 @@ impl<'a> BlockCementer<'a> {
                 let (block, _) = stack.pop_back().unwrap();
                 visited.insert(hash);
                 if !Self::is_block_confirmed_cached(self.store, &mut conf_heights, &block) {
-                    let conf_height = ConfirmationHeightInfo::new(block.height(), hash);
                     let account = block.account();
+                    let delta = if self.store.pruned.has_pruned() {
+                        let prev_height = conf_heights
+                            .get(&account)
+                            .and_then(|c| c.as_ref().map(|i| i.height))
+                            .unwrap_or(0);
+                        block.height().saturating_sub(prev_height)
+                    } else {
+                        1
+                    };
+                    let conf_height = ConfirmationHeightInfo::new(block.height(), hash);
 
                     conf_heights.insert(account, Some(conf_height.clone()));
                     dirty_heights.insert(account, conf_height);
-                    chunk_confirmed_count += 1;
+                    chunk_confirmed_count += delta;
 
                     self.stats.add_dir(
                         StatType::ConfirmationHeight,

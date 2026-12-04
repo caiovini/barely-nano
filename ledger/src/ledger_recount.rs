@@ -88,7 +88,7 @@ pub struct LedgerRecount {
     /// Set by `GET /api/recount_start`; forces the next pass to run in read-only mode.
     pub read_only_requested: bool,
     pub repair_queue: Vec<(Account, u64, BlockHash)>,
-    pub missing_conf_queue: Vec<(Account, u64, BlockHash, BlockHash)>,
+    pub missing_conf_queue: Vec<(Account, u64, BlockHash, u64, BlockHash)>,
     pub conf_over_queue: Vec<(Account, u64, BlockHash, u64, BlockHash)>,
     pub bootstrap_accounts: Vec<Account>,
     pub repaired_accounts: u64,
@@ -285,7 +285,7 @@ impl LedgerRecount {
                         if h > bc {
                             self.conf_over_queue.push((acc, bc, head, h, fr));
                         } else if h < bc && bc > 0 {
-                            self.missing_conf_queue.push((acc, bc, head, fr));
+                            self.missing_conf_queue.push((acc, bc, head, h, fr));
                         }
                     }
                     i += 1;
@@ -294,7 +294,8 @@ impl LedgerRecount {
                 (Some((acc, bc, head, _)), Some((cacc, _, _))) if acc < cacc => {
                     self.record_account(acc, bc, None);
                     if self.repair && bc > 0 {
-                        self.missing_conf_queue.push((acc, bc, head, BlockHash::zero()));
+                        self.missing_conf_queue
+                            .push((acc, bc, head, 0, BlockHash::zero()));
                     }
                     i += 1;
                 }
@@ -308,7 +309,8 @@ impl LedgerRecount {
                 (Some((acc, bc, head, _)), None) => {
                     self.record_account(acc, bc, None);
                     if self.repair && bc > 0 {
-                        self.missing_conf_queue.push((acc, bc, head, BlockHash::zero()));
+                        self.missing_conf_queue
+                            .push((acc, bc, head, 0, BlockHash::zero()));
                     }
                     i += 1;
                 }

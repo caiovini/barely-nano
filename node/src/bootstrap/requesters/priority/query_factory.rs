@@ -76,7 +76,7 @@ impl QueryFactory {
         account: &Account,
         heal: bool,
     ) -> (BlockHash, BlockHash) {
-        if heal {
+        let (head, mut confirmed_frontier) = if heal {
             self.ledger.get_healed_account_frontiers(account)
         } else {
             let head = self
@@ -93,8 +93,22 @@ impl QueryFactory {
                 .get(account)
                 .map(|c| c.frontier)
                 .unwrap_or_default();
-            (head, confirmed_frontier)
+            if !head.is_zero()
+                && confirmed_frontier.is_zero()
+                && self.ledger.store.pruned.has_pruned()
+            {
+                self.ledger.get_healed_account_frontiers(account)
+            } else {
+                (head, confirmed_frontier)
+            }
+        };
+        if !head.is_zero()
+            && confirmed_frontier.is_zero()
+            && self.ledger.store.pruned.has_pruned()
+        {
+            confirmed_frontier = self.ledger.find_forward_gap_start(account, true);
         }
+        (head, confirmed_frontier)
     }
 
     #[cfg(not(test))]
