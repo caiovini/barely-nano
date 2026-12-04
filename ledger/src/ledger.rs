@@ -3774,14 +3774,75 @@ impl Ledger {
         Some(healed)
     }
 
+    /// If the ledger has pruned blocks and `head` sits on or above a pruned ancestor chain
+    /// (`curr.previous()` in `TABLE_PRUNED`), returns the oldest unpruned block `(height, hash)`
+    /// whose immediate predecessor is in `TABLE_PRUNED`.
+    ///
+    /// Protocol safety: `LedgerPruning` only prunes blocks strictly below
+    /// `TABLE_CONFIRMATION_HEIGHT.frontier` (`depth == 0` is `frontier`, `depth >= 1` is
+    /// `<= frontier.previous()`), so `curr` is guaranteed to have been quorum-cemented.
+    pub fn find_pruned_cemented_anchor(
+        &self,
+        head: BlockHash,
+        min_height: u64,
+        max_steps: usize,
+    ) -> Option<(u64, BlockHash)> {
+        if !self.store.pruned.has_pruned() || head.is_zero() {
+            return None;
+        }
+        let mut curr_hash = head;
+        for _ in 0..max_steps {
+            let curr = self.store.block.get(&curr_hash)?;
+            if curr.height() <= min_height {
+                return None;
+            }
+            let prev = curr.previous();
+            if prev.is_zero() {
+                return None;
+            }
+            if self.store.pruned.exists(&prev) {
+                return Some((curr.height(), curr_hash));
+            }
+            curr_hash = prev;
+        }
+        None
+    }
+
     /// Returns `(head, confirmed_frontier)` for `account`, self-healing cross-shard
     /// `TABLE_ACCOUNTS` / `TABLE_CONFIRMATION_HEIGHT` vs `TABLE_BLOCKS` desynchronization
     /// if the recorded frontier block is missing from `TABLE_BLOCKS` or behind stored successors.
     pub fn get_healed_account_frontiers(&self, account: &Account) -> (BlockHash, BlockHash) {
         let account_info = self.store.account.get(account);
         let mut head = account_info.as_ref().map(|i| i.head).unwrap_or_default();
-        let conf_info = self.store.confirmation_height.get(account);
+        let mut conf_info = self.store.confirmation_height.get(account);
         let mut confirmed_frontier = conf_info.as_ref().map(|c| c.frontier).unwrap_or_default();
+
+        if self.store.pruned.has_pruned()
+            && !head.is_zero()
+            && (confirmed_frontier.is_zero() || !self.store.block.exists(&confirmed_frontier))
+        {
+            let old_conf_height = conf_info.as_ref().map(|c| c.height).unwrap_or(0);
+            if let Some((anchor_h, anchor_hash)) =
+                self.find_pruned_cemented_anchor(head, old_conf_height, 512)
+            {
+                let new_conf = rsnano_core::ConfirmationHeightInfo::new(anchor_h, anchor_hash);
+                self.store.confirmation_height.put(account, &new_conf);
+                if anchor_h > old_conf_height {
+                    let max_conf = self.store.cache.block_count.load(Ordering::Relaxed);
+                    let add = anchor_h - old_conf_height;
+                    let _ = self.store.cache.confirmed_count.fetch_update(
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                        |c| Some(c.saturating_add(add).min(max_conf.max(c))),
+                    );
+                }
+                confirmed_frontier = anchor_hash;
+                #[cfg(not(test))]
+                {
+                    conf_info = Some(new_conf);
+                }
+            }
+        }
 
         #[cfg(not(test))]
         {
@@ -3805,18 +3866,6 @@ impl Ledger {
             let mut conf_missing = false;
             if !confirmed_frontier.is_zero() && !self.store.block.exists(&confirmed_frontier) {
                 confirmed_frontier = BlockHash::zero();
-                conf_missing = true;
-            } else if conf_info.is_none()
-                && account_info
-                    .as_ref()
-                    .map(|i| {
-                        let m = i.modified.as_u64();
-                        m >= 1_000_000_000 && m < 1_760_000_000
-                    })
-                    .unwrap_or(false)
-            {
-                // Pre-snapshot account (Unix epoch timestamp from the copied LMDB) whose
-                // `TABLE_CONFIRMATION_HEIGHT` row was lost during the LMDB copy.
                 conf_missing = true;
             }
 
@@ -4068,11 +4117,42 @@ impl Ledger {
         }
         if rc.repair && !rc.missing_conf_queue.is_empty() {
             let mut mqueue = core::mem::take(&mut rc.missing_conf_queue);
-            for &(account, block_count, head, frontier) in mqueue.iter() {
+            for &(account, block_count, head, old_conf_height, frontier) in mqueue.iter() {
                 if !head.is_zero() && self.store.block.exists(&head) {
-                    // Healthy unconfirmed account (`conf_height < block_count` with valid `head`
-                    // on disk). Never force-cement without votes; `unconfirmed_account_seed`
-                    // already queued it for `BacklogScan` + `AEC` quorum confirmation.
+                    // If pruning is active and `head` sits on or above a pruned ancestor chain
+                    // (`curr.previous()` in `TABLE_PRUNED`), restore `TABLE_CONFIRMATION_HEIGHT`
+                    // to the proven quorum-cemented boundary `curr`. Live unpruned blocks above
+                    // `curr` (or on unpruned accounts) are left untouched for `AEC` quorum.
+                    if self.store.pruned.has_pruned() {
+                        let cur_h = self
+                            .store
+                            .confirmation_height
+                            .get(&account)
+                            .map(|c| c.height)
+                            .unwrap_or(0);
+                        if cur_h < block_count {
+                            if let Some((anchor_h, anchor_hash)) =
+                                self.find_pruned_cemented_anchor(head, cur_h, 4096)
+                            {
+                                self.store.confirmation_height.put(
+                                    &account,
+                                    &rsnano_core::ConfirmationHeightInfo::new(
+                                        anchor_h,
+                                        anchor_hash,
+                                    ),
+                                );
+                                rc.repaired_missing_conf_accounts += 1;
+                                rc.repaired_missing_conf_blocks +=
+                                    anchor_h.saturating_sub(old_conf_height.max(cur_h));
+                                if anchor_h < block_count {
+                                    rsnano_ledger_store::unconfirmed_account_seed(
+                                        &account,
+                                        block_count,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 // Structural corruption: `AccountInfo.head` is zero or missing from `TABLE_BLOCKS`.
@@ -4233,11 +4313,16 @@ impl Ledger {
             }
         }
         if !exclude_head && !head.is_zero() {
-            return self.advance_existing_chain(head, 4096);
+            let walked = self.advance_existing_chain(head, 4096);
+            if !walked.is_zero() || !self.store.pruned.has_pruned() {
+                return walked;
+            }
         }
         if !confirmed_frontier.is_zero() && (!exclude_head || confirmed_frontier != head) {
             let walked = self.advance_existing_chain(confirmed_frontier, 4096);
-            if !exclude_head || (walked != head && self.is_chain_break(&walked)) {
+            if !walked.is_zero()
+                && (!exclude_head || (walked != head && self.is_chain_break(&walked)))
+            {
                 return walked;
             }
         }
@@ -4246,12 +4331,45 @@ impl Ledger {
             .account
             .get(account)
             .map(|i| i.open_block)
-            .filter(|h| !h.is_zero() && self.store.block.exists(h))
             .unwrap_or_default();
-        if !open_block.is_zero() {
+        if !open_block.is_zero() && self.store.block.exists(&open_block) {
             let walked = self.advance_existing_chain(open_block, 16384);
             if !exclude_head || (walked != head && self.is_chain_break(&walked)) {
                 return walked;
+            }
+        } else if self.store.pruned.has_pruned()
+            && !head.is_zero()
+            && self.store.block.exists(&head)
+        {
+            // `open_block` is absent from `TABLE_BLOCKS` on a pruned ledger. Walk back from `head`
+            // to the oldest unpruned block on disk so bootstrap never falls back to `BlockHash::zero()`
+            // (which would pull already-pruned blocks starting from height 1).
+            let mut oldest = head;
+            let mut hit_pruned = !open_block.is_zero() && self.store.pruned.exists(&open_block);
+            for _ in 0..4096 {
+                let Some(curr) = self.store.block.get(&oldest) else {
+                    break;
+                };
+                let prev = curr.previous();
+                if prev.is_zero() {
+                    break;
+                }
+                if !self.store.block.exists(&prev) {
+                    if self.store.pruned.exists(&prev) {
+                        hit_pruned = true;
+                    }
+                    break;
+                }
+                oldest = prev;
+            }
+            let walked = self.advance_existing_chain(oldest, 16384);
+            if !walked.is_zero() {
+                if !exclude_head || (walked != head && self.is_chain_break(&walked)) {
+                    return walked;
+                }
+                if hit_pruned {
+                    return head;
+                }
             }
         }
         BlockHash::zero()
@@ -4660,6 +4778,139 @@ mod slotted_btree_tests {
         // new_null seeds account_count=1; the scan saw 2 accounts (`other`, `co_acc`) and repair added 1 (`account`).
         assert_eq!(ledger.account_count(), 3);
 
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            *kernel_common::storage::SHARDS[i].lock() = None;
+        }
+    }
+
+    #[test]
+    fn pruned_chain_recount_repair_and_forward_gap_start() {
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 128);
+            *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+        let ledger = crate::Ledger::new_null();
+
+        let mk_saved = |key: &rsnano_core::PrivateKey, prev: BlockHash, height: u64| -> SavedBlock {
+            let blk: rsnano_core::Block = rsnano_core::StateBlockArgs {
+                key,
+                previous: prev,
+                representative: key.public_key(),
+                balance: rsnano_core::Amount::raw(1000),
+                link: rsnano_core::Link::zero(),
+                work: 0.into(),
+            }
+            .into();
+            let mut sb = rsnano_core::BlockSideband::new_test_instance();
+            sb.account = key.account();
+            sb.height = height;
+            SavedBlock::new(blk, sb)
+        };
+
+        // 1. Account A: height 100, blocks 1..=99 pruned (`open_a` & `prev_99` in `TABLE_PRUNED`),
+        //    `TABLE_CONFIRMATION_HEIGHT` row missing (`conf_height = 0`).
+        //    `find_forward_gap_start(&acc_a, true)` must heal `confirmation_height` to `(100, b100)`
+        //    and return `b100.hash()` (never `BlockHash::zero()`).
+        let key_a = rsnano_core::PrivateKey::from(101);
+        let acc_a = key_a.account();
+        let open_a = BlockHash::from(1001);
+        let prev_99 = BlockHash::from(1099);
+        ledger.store.pruned.put(&open_a);
+        ledger.store.pruned.put(&prev_99);
+        let b100 = mk_saved(&key_a, prev_99, 100);
+        ledger.store.block.put(&b100);
+        ledger.store.account.put(
+            &acc_a,
+            &rsnano_core::AccountInfo {
+                head: b100.hash(),
+                open_block: open_a,
+                block_count: 100,
+                ..Default::default()
+            },
+        );
+        ledger
+            .store
+            .cache
+            .block_count
+            .store(152, core::sync::atomic::Ordering::SeqCst);
+        ledger
+            .store
+            .cache
+            .confirmed_count
+            .store(0, core::sync::atomic::Ordering::SeqCst);
+
+        let gap_start_a = ledger.find_forward_gap_start(&acc_a, true);
+        assert_eq!(gap_start_a, b100.hash());
+        assert_eq!(
+            ledger.store.confirmation_height.get(&acc_a),
+            Some(rsnano_core::ConfirmationHeightInfo::new(100, b100.hash()))
+        );
+        assert_eq!(ledger.confirmed_count(), 100);
+
+        // 2. Account B: blocks 1..=49 pruned (`prev_49` in `TABLE_PRUNED`), `b50` was the cemented
+        //    frontier when pruned, `b51` is a live unconfirmed block on top of `b50`, and
+        //    `TABLE_CONFIRMATION_HEIGHT` is missing (`conf_height = 0`).
+        //    `recount_step` must restore `confirmation_height` to `(50, b50)` ONLY, leaving `b51`
+        //    unconfirmed for quorum consensus!
+        let key_b = rsnano_core::PrivateKey::from(202);
+        let acc_b = key_b.account();
+        let open_b = BlockHash::from(2001);
+        let prev_49 = BlockHash::from(2049);
+        ledger.store.pruned.put(&open_b);
+        ledger.store.pruned.put(&prev_49);
+        let b50 = mk_saved(&key_b, prev_49, 50);
+        let b51 = mk_saved(&key_b, b50.hash(), 51);
+        ledger.store.block.put(&b50);
+        ledger.store.block.put(&b51);
+        ledger.store.successors.put(&b50.hash(), &b51.hash());
+        ledger.store.account.put(
+            &acc_b,
+            &rsnano_core::AccountInfo {
+                head: b51.hash(),
+                open_block: open_b,
+                block_count: 51,
+                ..Default::default()
+            },
+        );
+
+        // 3. Account C: brand-new unpruned account (`height = 1`, `previous = 0`, `conf_info = None`):
+        //    must remain unconfirmed (`None`).
+        let key_c = rsnano_core::PrivateKey::from(303);
+        let acc_c = key_c.account();
+        let c1 = mk_saved(&key_c, BlockHash::zero(), 1);
+        ledger.store.block.put(&c1);
+        ledger.store.account.put(
+            &acc_c,
+            &rsnano_core::AccountInfo {
+                head: c1.hash(),
+                open_block: c1.hash(),
+                block_count: 1,
+                ..Default::default()
+            },
+        );
+
+        let mut rc = crate::LedgerRecount::new();
+        rc.start_repair(&ledger.store, 0);
+        while ledger.recount_step(&mut rc, 16, 0) {}
+
+        assert_eq!(
+            ledger.store.confirmation_height.get(&acc_b),
+            Some(rsnano_core::ConfirmationHeightInfo::new(50, b50.hash()))
+        );
+        assert!(ledger.store.confirmation_height.get(&acc_c).is_none());
+        assert_eq!(rc.repaired_missing_conf_accounts, 1);
+        assert_eq!(rc.repaired_missing_conf_blocks, 50);
+        assert_eq!(ledger.block_count(), 152);
+        assert_eq!(ledger.confirmed_count(), 150);
+
+        // 4. Confirming `b51` via `ledger.confirm` advances `confirmed_count` by +1 -> 151.
+        let cemented = ledger.confirm(b51.hash());
+        assert_eq!(cemented.len(), 1);
+        assert_eq!(ledger.confirmed_count(), 151);
+
+        ledger.store.pruned.set_has_pruned(false);
         for i in 0..kernel_common::storage::SHARD_COUNT {
             *kernel_common::storage::SHARDS[i].lock() = None;
         }
