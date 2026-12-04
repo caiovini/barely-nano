@@ -273,6 +273,13 @@ impl LedgerPruning {
         {
             return Some(Duration::from_millis(50));
         }
+        // While the ledger is catching up (> `CATCH_UP_THRESHOLD_BLOCKS` behind the peer median),
+        // leave NVMe bandwidth to bootstrap and block processing. Pruning resumes automatically
+        // once synced; the current pass keeps its cursor.
+        if !cfg!(test) && crate::telemetry::is_catching_up(self.ledger.block_count() as u64) {
+            self.stats.inc(StatType::Pruning, DetailType::Cooldown);
+            return Some(Duration::from_secs(30));
+        }
 
         let mut st = self.ongoing_state.lock();
         if !st.active {

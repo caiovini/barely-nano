@@ -1,4 +1,4 @@
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use rsnano_core::{Account, BlockHash};
 use rsnano_nullable_clock::Timestamp;
@@ -43,6 +43,7 @@ pub(super) struct BlockingContainer {
     dead_dependencies: BTreeSet<BlockHash>,
     dep_erase_counts: BTreeMap<Account, u8>,
     unreceivable_counts: BTreeMap<Account, u8>,
+    dead_markers_since: Option<Timestamp>,
 }
 
 impl BlockingContainer {
@@ -504,36 +505,76 @@ impl BlockingContainer {
         removed
     }
 
+    /// Marks `dep_account` as permanently unable to progress and evicts every account that
+    /// (transitively) waits on it. A waiter `B` blocked on a receive from a dead account `R`
+    /// cannot insert any later block either (`GapSource` only fires once all of `B`'s earlier
+    /// blocks exist), so accounts `A` blocked on a send from `B` are equally unresolvable.
+    /// The walk is bounded to `MAX_DEAD_CASCADE` accounts; dead markers expire periodically
+    /// via `expire_dead_markers`.
     pub fn mark_dead_dependency_account(&mut self, dep_account: &Account) -> usize {
+        const MAX_DEAD_CASCADE: usize = 4096;
         if dep_account.is_zero() {
             return 0;
         }
-        if self.dead_dep_accounts.len() >= 16384 && !self.dead_dep_accounts.contains(dep_account) {
-            self.dead_dep_accounts.clear();
-        }
-        self.dead_dep_accounts.insert(*dep_account);
-        self.dep_erase_counts.remove(dep_account);
-
-        let entries: Vec<(Account, BlockHash)> = self
-            .by_dependency_account
-            .get(dep_account)
-            .map(|s| s.iter().map(|(_, acc, dep)| (*acc, *dep)).collect())
-            .unwrap_or_default();
+        let mut queue: VecDeque<Account> = VecDeque::new();
+        let mut visited: BTreeSet<Account> = BTreeSet::new();
+        queue.push_back(*dep_account);
         let mut removed = 0;
-        for (acc, dep) in entries {
-            if !dep.is_zero() {
-                if self.dead_dependencies.len() >= 16384 && !self.dead_dependencies.contains(&dep) {
-                    self.dead_dependencies.clear();
-                }
-                self.dead_dependencies.insert(dep);
-                self.dependency_stats.remove(&dep);
-                self.resolved_dependencies.remove(&dep);
+        while let Some(dead) = queue.pop_front() {
+            if dead.is_zero() || !visited.insert(dead) {
+                continue;
             }
-            if self.remove(&acc).is_some() {
-                removed += 1;
+            if visited.len() > MAX_DEAD_CASCADE {
+                break;
+            }
+            if self.dead_dep_accounts.len() >= 16384 && !self.dead_dep_accounts.contains(&dead) {
+                self.dead_dep_accounts.clear();
+            }
+            self.dead_dep_accounts.insert(dead);
+            self.dep_erase_counts.remove(&dead);
+
+            let entries: Vec<(Account, BlockHash)> = self
+                .by_dependency_account
+                .get(&dead)
+                .map(|s| s.iter().map(|(_, acc, dep)| (*acc, *dep)).collect())
+                .unwrap_or_default();
+            for (acc, dep) in entries {
+                if !dep.is_zero() {
+                    if self.dead_dependencies.len() >= 16384
+                        && !self.dead_dependencies.contains(&dep)
+                    {
+                        self.dead_dependencies.clear();
+                    }
+                    self.dead_dependencies.insert(dep);
+                    self.dependency_stats.remove(&dep);
+                    self.resolved_dependencies.remove(&dep);
+                }
+                if self.remove(&acc).is_some() {
+                    removed += 1;
+                }
+                queue.push_back(acc);
             }
         }
         removed
+    }
+
+    /// Clears all dead-account / dead-dependency markers once per `period`, so a false positive
+    /// (e.g. a peer that served a bad fork twice) can never permanently exclude an account.
+    pub fn expire_dead_markers(&mut self, now: Timestamp, period: Duration) -> bool {
+        match self.dead_markers_since {
+            None => {
+                self.dead_markers_since = Some(now);
+                false
+            }
+            Some(since) if since + period <= now => {
+                self.dead_dep_accounts.clear();
+                self.dead_dependencies.clear();
+                self.unreceivable_counts.clear();
+                self.dead_markers_since = Some(now);
+                true
+            }
+            Some(_) => false,
+        }
     }
 
     pub fn record_unreceivable(&mut self, account: &Account) -> bool {
@@ -568,6 +609,7 @@ impl BlockingContainer {
         self.dead_dependencies.clear();
         self.dep_erase_counts.clear();
         self.unreceivable_counts.clear();
+        self.dead_markers_since = None;
     }
 }
 

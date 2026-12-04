@@ -81,7 +81,7 @@ impl BootstrapPromise<AscPullQuerySpec> for FrontierRequester {
                     // `blocked_len` alone stalls bootstrap (observed: prio=5, blk=41k, 0 bps).
                     #[cfg(not(test))]
                     let should_pause_for_dependencies =
-                        boot_state.candidate_accounts.priority_len() >= 1024;
+                        boot_state.candidate_accounts.priority_len() >= 512;
                     #[cfg(test)]
                     let should_pause_for_dependencies = false;
 

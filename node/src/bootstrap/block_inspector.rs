@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use spin::Mutex;
 
 use rsnano_core::{Account, Block, BlockType, SavedBlock};
-use rsnano_ledger::{AnySet, BlockError, Ledger};
+use rsnano_ledger::{AnySet, BlockError, Ledger, LedgerSet};
 use rsnano_nullable_clock::SteadyClock;
 use rsnano_stats::{DetailType, StatType, Stats};
 
@@ -58,6 +58,18 @@ impl BlockInspector {
                         acc
                     } else {
                         self.get_account(&any, result.block(), result.saved_block())
+                    }
+                }
+                // Live receive whose source is missing: only track it when the block extends an
+                // account we already hold (`previous` is in our ledger). The block's signature was
+                // already verified before the source check, so this cannot be abused to fill the
+                // blocking set with unknown accounts.
+                Err(BlockError::GapSource) if result.source == BlockSource::Live && !cfg!(test) => {
+                    let previous = result.block().previous();
+                    if !previous.is_zero() && any.block_exists(&previous) {
+                        any.block_account(&previous).unwrap_or_default()
+                    } else {
+                        Account::zero()
                     }
                 }
                 Err(BlockError::GapEpochOpenPending) => {
@@ -216,11 +228,17 @@ impl BlockInspector {
                 }
             }
             Err(BlockError::GapSource) => {
-                // Prevent malicious live traffic from filling up the blocked set
-                if matches!(
-                    result.source,
-                    BlockSource::Bootstrap | BlockSource::Unchecked
-                ) {
+                // Prevent malicious live traffic from filling up the blocked set: live blocks are
+                // only considered when `inspect` resolved a known account (existing `previous`).
+                let live_known = result.source == BlockSource::Live
+                    && !account.is_zero()
+                    && !state.candidate_accounts.blocked_half_full();
+                if live_known
+                    || matches!(
+                        result.source,
+                        BlockSource::Bootstrap | BlockSource::Unchecked
+                    )
+                {
                     let source = result.block().source_or_link();
 
                     if !account.is_zero() && !source.is_zero() {

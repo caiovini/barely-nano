@@ -282,7 +282,12 @@ impl BlockAckProcessor {
                             break;
                         }
                         if self.block_missing_source(b, prev_balance) {
+                            // Keep the receive whose source is missing: the block processor
+                            // parks it in `unchecked` (keyed by its source) and reports
+                            // `GapSource`, blocking the account without another round-trip.
                             stopped_at_missing_source = true;
+                            last_missing_hash = h;
+                            keep_len += 1;
                             break;
                         }
                         last_missing_hash = h;
@@ -327,11 +332,13 @@ impl BlockAckProcessor {
                     unfillable_deps.push(h);
                     prev_balance = b_bal;
                 } else if self.block_missing_source(&b, prev_balance) {
-                    if filtered.is_empty() {
-                        filtered.push_back(b);
-                    } else {
+                    // Keep the receive whose source is missing (see above): it is validated and
+                    // parked in `unchecked`, and the account is blocked in the same pass.
+                    if !filtered.is_empty() {
                         stopped_at_missing_source = true;
                     }
+                    last_missing_hash = h;
+                    filtered.push_back(b);
                     break;
                 } else {
                     prev_existing_hash = rsnano_core::BlockHash::zero();

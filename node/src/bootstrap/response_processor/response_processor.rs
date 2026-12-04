@@ -73,7 +73,7 @@ impl ResponseProcessor {
         channel_id: ChannelId,
         now: Timestamp,
     ) -> Result<ProcessInfo, ProcessError> {
-        let query = self.take_running_query_and_score(&response, channel_id)?;
+        let query = self.take_running_query_and_score(&response, channel_id, now)?;
         self.process_response(&query, response, channel_id)?;
         Ok(ProcessInfo::new(&query, now))
     }
@@ -82,6 +82,7 @@ impl ResponseProcessor {
         &self,
         response: &AscPullAck,
         channel_id: ChannelId,
+        now: Timestamp,
     ) -> Result<RunningQuery, ProcessError> {
         let mut guard = self.state.lock();
 
@@ -99,7 +100,8 @@ impl ResponseProcessor {
             return Err(ProcessError::InvalidResponseType);
         }
 
-        guard.scoring.received_message(query.channel_id);
+        let rtt_ms = query.sent.elapsed(now).as_millis().min(u32::MAX as u128) as u32;
+        guard.scoring.received_message(query.channel_id, rtt_ms);
         Ok(query)
     }
 
