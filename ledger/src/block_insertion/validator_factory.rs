@@ -212,7 +212,7 @@ impl<'a> BlockValidatorFactory<'a> {
             } else if self.block.previous().is_zero() && !has_in_batch_account {
                 if let Some(info) = &old_account_info {
                     if !self.any.block_exists(&info.head)
-                        && !self.any.block_exists(&info.open_block)
+                        && !self.any.block_exists_or_pruned(&info.open_block)
                     {
                         old_account_info = None;
                     } else if self.any.block_exists(&info.head) {
@@ -220,7 +220,9 @@ impl<'a> BlockValidatorFactory<'a> {
                         let mut broken_chain = false;
                         for _ in 0..256 {
                             let Some(curr) = self.any.get_block(&curr_hash) else {
-                                broken_chain = true;
+                                if !self.any.block_exists_or_pruned(&curr_hash) {
+                                    broken_chain = true;
+                                }
                                 break;
                             };
                             if curr.previous().is_zero() {

@@ -83,6 +83,11 @@ impl<'a> OwningAnySet<'a> {
         }
     }
 
+    #[inline(always)]
+    pub fn has_pruned(&self) -> bool {
+        self.store.pruned.has_pruned()
+    }
+
     pub fn collect_frontiers(&self, start: Account, count: usize) -> Vec<rsnano_core::Frontier> {
         let mut result = Vec::with_capacity(count);
         if count == 0 {

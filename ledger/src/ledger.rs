@@ -4263,7 +4263,10 @@ impl Ledger {
                     // (`curr.previous()` in `TABLE_PRUNED`), restore `TABLE_CONFIRMATION_HEIGHT`
                     // to the proven quorum-cemented boundary `curr`. Live unpruned blocks above
                     // `curr` (or on unpruned accounts) are left untouched for `AEC` quorum.
-                    if self.store.pruned.has_pruned() {
+                    if self.store.pruned.has_pruned()
+                        && block_count > 1
+                        && (frontier.is_zero() || !self.store.block.exists(&frontier))
+                    {
                         let cur_h = self
                             .store
                             .confirmation_height

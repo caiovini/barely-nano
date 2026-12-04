@@ -52,6 +52,7 @@ impl BlockAckProcessor {
             && response.blocks().len() == 1
             && !query.hash.is_zero()
             && !self.ledger.store.block.exists(&query.hash)
+            && !self.ledger.store.pruned.exists(&query.hash)
         {
             result = VerifyResult::Ok;
         }
@@ -525,7 +526,9 @@ impl BlockAckProcessor {
                 }
             }
         };
-        !source.is_zero() && !self.ledger.store.block.exists(&source)
+        !source.is_zero()
+            && !self.ledger.store.block.exists(&source)
+            && !self.ledger.store.pruned.exists(&source)
     }
 }
 

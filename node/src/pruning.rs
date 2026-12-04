@@ -256,8 +256,17 @@ impl LedgerPruning {
         if self.stopped.load(Ordering::SeqCst) {
             return None;
         }
-        // Yield immediately when the Buffer Pool or background WAL writer needs frame relief so
-        // live block processing, WebSocket broadcasts, and WAL flushes never stall.
+        // Yield immediately when the Buffer Pool or background WAL writer needs frame relief, or
+        // while initial `LEDGER_RECOUNT` is running on Hart 4, so bootstrap, live block processing,
+        // WebSocket broadcasts, and WAL flushes never contend with background pruning.
+        if !cfg!(test)
+            && rsnano_ledger::LEDGER_RECOUNT
+                .try_lock()
+                .map(|rc| rc.is_running())
+                .unwrap_or(true)
+        {
+            return Some(Duration::from_secs(5));
+        }
         if kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire)
             || (kernel_common::storage::bpm::NEED_CHECKPOINT.load(Ordering::Relaxed)
                 && kernel_common::storage::wal::is_wal_bg_pending())
