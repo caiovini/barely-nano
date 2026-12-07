@@ -168,11 +168,10 @@ impl Executor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        // Hart 0 (Cluster 0, sharing 512 KB L2 with Hart 1 NIC/smoltcp and Harts 2/3 Crypto),
-        // Hart 4 (Cluster 1 Consensus), and Hart 7 (Cluster 1 Monitor/WAL) drive `Executor::run_once`.
-        // Spawning across [0, 4] keeps TCP socket reads warm in Cluster 0 L2 while allowing
-        // [0, 4, 7] to work-steal seamlessly even while Hart 7 performs synchronous NVMe WAL DMA.
-        const SPAWN_HARTS: [u8; 2] = [0, 4];
+        // Cluster 0 Harts 0, 2, 3 (sharing 512 KB L2 with Hart 1 NIC/smoltcp) and Cluster 1
+        // Hart 4 drive `Executor::run_once`. Distributing across [0, 2, 3, 4] prevents 300+
+        // TcpChannel Read/Write tasks from starving WebsocketListener and Bootstrap requesters.
+        const SPAWN_HARTS: [u8; 4] = [0, 2, 3, 4];
         let idx = (self.next_spawn_hart.fetch_add(1, Ordering::Relaxed) as usize) % SPAWN_HARTS.len();
         let hart_id = SPAWN_HARTS[idx];
         
@@ -251,8 +250,8 @@ impl Executor {
             return Some(task);
         }
 
-        // 3. Work Stealing: Try other active executor worker queues ([0, 4, 7])
-        const WORKER_HARTS: [usize; 3] = [0, 4, 7];
+        // 3. Work Stealing: Try other active executor worker queues ([0, 2, 3, 4, 7])
+        const WORKER_HARTS: [usize; 5] = [0, 2, 3, 4, 7];
         for &victim_id in &WORKER_HARTS {
             if victim_id == hart_id {
                 continue;

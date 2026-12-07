@@ -198,11 +198,19 @@ impl ElectionSchedulers {
     }
 
     pub fn activate_successors<'a>(&self, confirmed: impl IntoIterator<Item = &'a SavedBlock>) {
-        // Activate successors of confirmed blocks (deduplicating accounts across the batch)
+        // Activate successors of confirmed blocks (deduplicating accounts across the batch).
+        // Cap immediate destination-account activations per batch in production so cementing a
+        // deep distribution chain (e.g. 50,000 faucet sends) cannot stall an async executor hart
+        // on tens of thousands of cold NVMe B-Tree lookups; `BacklogScan` activates any remaining
+        // unconfirmed destination accounts at a bounded pace.
+        const MAX_DEST_ACTIVATIONS_PER_BATCH: usize = 256;
         self.priority.invalidate_dep_cache();
         let any = self.ledger.any();
         let tracked = self.activate_successors_listener.is_tracked();
+        let on_hart0 = kernel_common::uart::current_hart_id() == 0;
         let mut seen = alloc::collections::BTreeSet::new();
+        let mut dest_activations = 0usize;
+        let mut total_activations = 0usize;
         for block in confirmed {
             if tracked {
                 self.activate_successors_listener.emit(block.clone());
@@ -210,10 +218,27 @@ impl ElectionSchedulers {
             let account = block.account();
             if seen.insert(account) {
                 self.activate_account(&any, &account);
+                total_activations += 1;
+                if on_hart0 && (total_activations & 63) == 0 {
+                    let now = kernel_common::clint::mtime();
+                    kernel_common::watchdog::heartbeat_hart0(now);
+                    kernel_common::watchdog::kick();
+                }
             }
             if let Some(destination) = block.destination() {
-                if block.is_send() && !destination.is_zero() && seen.insert(destination) {
+                if block.is_send()
+                    && !destination.is_zero()
+                    && (cfg!(test) || dest_activations < MAX_DEST_ACTIVATIONS_PER_BATCH)
+                    && seen.insert(destination)
+                {
                     self.activate_account(&any, &destination);
+                    dest_activations += 1;
+                    total_activations += 1;
+                    if on_hart0 && (total_activations & 63) == 0 {
+                        let now = kernel_common::clint::mtime();
+                        kernel_common::watchdog::heartbeat_hart0(now);
+                        kernel_common::watchdog::kick();
+                    }
                 }
             }
         }

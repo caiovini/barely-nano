@@ -187,13 +187,15 @@ impl NodeEventHandler for NodeEventProcessor {
                 }
             }
             NodeEvent::BlockConfirmed(block, election) => {
-                let amount = self
-                    .ledger
-                    .any()
-                    .block_amount_for(block)
-                    .unwrap_or_default();
+                if self.server.any_subscriber(Topic::Confirmation) {
+                    let amount = self
+                        .ledger
+                        .any()
+                        .block_amount_for(block)
+                        .unwrap_or_default();
 
-                self.server.broadcast_confirmation(block, &amount, election);
+                    self.server.broadcast_confirmation(block, &amount, election);
+                }
             }
             NodeEvent::VoteProcessed(vote, vote_code) => {
                 if self.server.any_subscriber(Topic::Vote) {

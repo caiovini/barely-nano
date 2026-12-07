@@ -10,14 +10,11 @@ use rsnano_stats::{Stats, StatsCollection, StatsSource};
 
 use super::{
     channel_waiter::ChannelWaiter, dependency_requester::DependencyRequester,
-    frontier_requester::FrontierRequester, priority::PriorityRequester,
-    query_sender::QuerySender, send_queries_promise::SendQueriesPromise,
+    frontier_requester::FrontierRequester, priority::PriorityRequester, query_sender::QuerySender,
 };
 use crate::{
     block_processing::BlockProcessorQueue,
-    bootstrap::{
-        state::BootstrapState, AscPullQuerySpec, BootstrapConfig, BootstrapPromise, PollResult,
-    },
+    bootstrap::{state::BootstrapState, BootstrapConfig, PollResult},
     transport::MessageSender,
 };
 
@@ -71,7 +68,7 @@ impl Requesters {
             ChannelWaiter::new(self.network.clone(), limiter.clone(), max_requests);
 
         if self.config.enable_frontier_scan {
-            self.spawn_query(
+            self.spawn_frontiers(
                 "Bootstrap front",
                 FrontierRequester::new(
                     self.stats.clone(),
@@ -97,7 +94,7 @@ impl Requesters {
         }
 
         if self.config.enable_dependency_walker {
-            self.spawn_query(
+            self.spawn_dependencies(
                 "Bootstrap walker",
                 DependencyRequester::new(self.stats.clone(), channel_waiter),
             );
@@ -133,8 +130,7 @@ impl Requesters {
 
                         match result {
                             PollResult::Finished(spec) => {
-                                let mut state = state_arc.lock();
-                                query_sender.send(spec, &mut state);
+                                query_sender.send_unlocked(spec, &state_arc);
                                 sent_any = true;
                             }
                             PollResult::Wait => break,
@@ -155,10 +151,7 @@ impl Requesters {
         );
     }
 
-    fn spawn_query<T>(&self, name: &'static str, query_factory: T)
-    where
-        T: BootstrapPromise<AscPullQuerySpec> + Send + 'static,
-    {
+    fn spawn_frontiers(&self, name: &'static str, mut requester: FrontierRequester) {
         tracing::info!("Spawning bootstrap requester: {}", name);
         let message_sender = self.message_sender.clone();
         let clock = self.clock.clone();
@@ -169,7 +162,6 @@ impl Requesters {
             async move {
                 let mut query_sender = QuerySender::new(message_sender, clock.clone(), stats);
                 query_sender.set_request_timeout(request_timeout);
-                let mut promise = SendQueriesPromise::new(query_factory, query_sender);
 
                 loop {
                     if state_arc.lock().stopped {
@@ -179,13 +171,54 @@ impl Requesters {
                     let mut sent_any = false;
                     for _ in 0..8 {
                         let now = clock.now();
-                        let result = {
-                            let mut state = state_arc.lock();
-                            promise.poll(&mut state, now)
-                        };
+                        match requester.poll_step(&state_arc, now) {
+                            PollResult::Finished(spec) => {
+                                query_sender.send_unlocked(spec, &state_arc);
+                                sent_any = true;
+                            }
+                            PollResult::Wait => break,
+                            PollResult::Progress => {
+                                sent_any = true;
+                            }
+                        }
+                    }
 
-                        match result {
-                            PollResult::Finished(_) => {}
+                    if sent_any {
+                        kernel_common::async_rt::yield_now().await;
+                    } else {
+                        kernel_common::async_rt::sleep(core::time::Duration::from_millis(2)).await;
+                    }
+                }
+            },
+            Some(name),
+        );
+    }
+
+    fn spawn_dependencies(&self, name: &'static str, mut requester: DependencyRequester) {
+        tracing::info!("Spawning bootstrap requester: {}", name);
+        let message_sender = self.message_sender.clone();
+        let clock = self.clock.clone();
+        let stats = self.stats.clone();
+        let state_arc = self.state.clone();
+        let request_timeout = self.config.request_timeout;
+        kernel_common::async_rt::spawn_named(
+            async move {
+                let mut query_sender = QuerySender::new(message_sender, clock.clone(), stats);
+                query_sender.set_request_timeout(request_timeout);
+
+                loop {
+                    if state_arc.lock().stopped {
+                        break;
+                    }
+
+                    let mut sent_any = false;
+                    for _ in 0..8 {
+                        let now = clock.now();
+                        match requester.poll_step(&state_arc, now) {
+                            PollResult::Finished(spec) => {
+                                query_sender.send_unlocked(spec, &state_arc);
+                                sent_any = true;
+                            }
                             PollResult::Wait => break,
                             PollResult::Progress => {
                                 sent_any = true;

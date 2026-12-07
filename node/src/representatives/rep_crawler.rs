@@ -135,7 +135,7 @@ impl RepCrawler {
 
                 self.stats.sample(
                     Sample::RepResponseTime,
-                    self.steady_clock.now().elapsed(query.time).as_millis() as i64,
+                    query.time.elapsed(self.steady_clock.now()).as_millis() as i64,
                     (0, query_timeout.as_millis() as i64),
                 );
 

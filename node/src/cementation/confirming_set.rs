@@ -78,8 +78,8 @@ impl ConfirmingSet {
                     config: config.clone(),
                     near_full: false,
                     cool_down: false,
-                    near_full_limit: config.max_blocks * 100 / 75,
-                    recovered_limit: config.max_blocks * 100 / 50,
+                    near_full_limit: config.max_blocks * 75 / 100,
+                    recovered_limit: config.max_blocks * 50 / 100,
                     election_cache: ConfirmedElectionsCache::default(),
                 }),
                 stopped: AtomicBool::new(false),
@@ -111,8 +111,8 @@ impl ConfirmingSet {
                     config: config.clone(),
                     near_full: false,
                     cool_down: false,
-                    near_full_limit: config.max_blocks * 100 / 75,
-                    recovered_limit: config.max_blocks * 100 / 50,
+                    near_full_limit: config.max_blocks * 75 / 100,
+                    recovered_limit: config.max_blocks * 50 / 100,
                     election_cache: ConfirmedElectionsCache::default(),
                 }),
                 stopped: AtomicBool::new(false),
@@ -339,7 +339,16 @@ impl ConfirmingSetThread {
 
     fn run_once(&self) {
         let mut guard = self.mutex.lock();
-        if self.stopped.load(Ordering::SeqCst) || guard.set.is_empty() || guard.cool_down {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if guard.near_full && guard.set.len() + guard.current.len() < guard.recovered_limit {
+            guard.near_full = false;
+            drop(guard);
+            self.notify(LedgerEvent::ConfirmingSetRecovered);
+            guard = self.mutex.lock();
+        }
+        if guard.set.is_empty() || guard.cool_down {
             return;
         }
 
@@ -391,7 +400,14 @@ impl ConfirmingSetThread {
 
     fn notify(&self, event: LedgerEvent) {
         if let Some(sender) = self.event_publisher.lock().as_ref() {
-            let _ = sender.send(event);
+            if matches!(
+                event,
+                LedgerEvent::ConfirmingSetNearFull | LedgerEvent::ConfirmingSetRecovered
+            ) {
+                sender.send_guaranteed(event);
+            } else {
+                let _ = sender.send(event);
+            }
         }
     }
 }

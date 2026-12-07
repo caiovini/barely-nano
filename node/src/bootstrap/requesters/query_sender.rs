@@ -55,13 +55,19 @@ impl QuerySender {
         self.request_timeout = timeout;
     }
 
+    #[inline]
+    fn next_query_id() -> u64 {
+        static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
     pub fn send(&mut self, spec: AscPullQuerySpec, state: &mut BootstrapState) -> Option<u64> {
         if self.send_listener.is_tracked() {
             self.send_listener.emit(spec.clone());
         }
 
-        static NEXT_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let id = Self::next_query_id();
         let now = self.clock.now();
         let query_type = spec.query_type();
         let mut query = RunningQuery::from_spec(id, &spec, now, self.request_timeout);
@@ -76,11 +82,9 @@ impl QuerySender {
                 .try_send(&spec.channel, &message, TrafficType::BootstrapRequests);
 
         if sent {
-
             self.stats.inc(StatType::Bootstrap, DetailType::Request);
             self.stats
                 .inc(StatType::BootstrapRequest, query_type.into());
-
 
             // After the request has been sent, the peer has a limited time to respond
             query.response_cutoff = now + self.request_timeout;
@@ -97,6 +101,60 @@ impl QuerySender {
             self.stats
                 .inc(StatType::Bootstrap, DetailType::RequestFailed);
             state.scoring.request_finished(spec.channel.channel_id());
+            None
+        }
+    }
+
+    /// Sends `spec` without holding `BootstrapState` across `message_sender.try_send` (`NET.lock()`).
+    pub fn send_unlocked(
+        &mut self,
+        spec: AscPullQuerySpec,
+        state_arc: &spin::Mutex<BootstrapState>,
+    ) -> Option<u64> {
+        if self.send_listener.is_tracked() {
+            self.send_listener.emit(spec.clone());
+        }
+
+        let id = Self::next_query_id();
+        let now = self.clock.now();
+        let query_type = spec.query_type();
+        let mut query = RunningQuery::from_spec(id, &spec, now, self.request_timeout);
+        query.response_cutoff = now + self.request_timeout;
+
+        let message = Message::AscPullReq(AscPullReq {
+            id,
+            req_type: spec.req_type,
+        });
+
+        {
+            let mut state = state_arc.lock();
+            state.running_queries.insert(query);
+            if spec.cooldown_account {
+                state
+                    .candidate_accounts
+                    .set_last_request(&spec.account, now);
+            }
+        }
+
+        let sent =
+            self.message_sender
+                .try_send(&spec.channel, &message, TrafficType::BootstrapRequests);
+
+        if sent {
+            self.stats.inc(StatType::Bootstrap, DetailType::Request);
+            self.stats
+                .inc(StatType::BootstrapRequest, query_type.into());
+            Some(id)
+        } else {
+            self.stats
+                .inc(StatType::Bootstrap, DetailType::RequestFailed);
+            let mut state = state_arc.lock();
+            if state.running_queries.remove(id).is_some() {
+                state.scoring.request_finished(spec.channel.channel_id());
+            }
+            if spec.cooldown_account && !spec.account.is_zero() {
+                state.candidate_accounts.reset_last_request(&spec.account);
+            }
             None
         }
     }

@@ -68,6 +68,7 @@ impl TcpListener {
                     }
                     _ => {
                         socket.register_recv_waker(cx.waker());
+                        socket.register_send_waker(cx.waker());
                         Poll::Pending
                     }
                 }

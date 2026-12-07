@@ -451,7 +451,27 @@ impl ActiveElectionsContainer {
 
     fn notify(&self, event: AecEvent) {
         if let Some(sender) = &self.observer {
-            let _ = sender.send(event);
+            if matches!(
+                event,
+                AecEvent::ElectionConfirmed(_) | AecEvent::ElectionEnded(_) | AecEvent::Recovered
+            ) {
+                sender.send_guaranteed(event);
+            } else {
+                // During deep-chain cementation (up to 131k dependent blocks), prevent
+                // `InactiveConfirmationHeight` notifications from filling the AEC channel past
+                // half its soft limit, which would otherwise trigger `AecEventQueueFull` cooldown
+                // (`vote_processor.cool_down()`) and drop `VoteProcessed` / `RepCrawler` events.
+                if let AecEvent::BlockConfirmed(_, ref election) = event {
+                    let soft = sender.soft_limit();
+                    if election.confirmation_type == ConfirmationType::InactiveConfirmationHeight
+                        && soft > 0
+                        && sender.len() >= soft / 2
+                    {
+                        return;
+                    }
+                }
+                let _ = sender.send(event);
+            }
         }
     }
 }

@@ -80,10 +80,16 @@ impl FrontierAckProcessor {
         let ledger = self.ledger.clone();
         let stats = self.stats.clone();
         let state = self.state.clone();
+        let workers = self.workers.clone();
+        let max_pending = self.max_pending;
         self.workers.post(Box::new(move || {
             let any = ledger.any();
             let mut worker = FrontierWorker::new(&any, &stats, &state);
             worker.process(frontiers);
+            // `queued_tasks` decrements right after this closure returns; clear `frontier_ack_processor_busy`
+            // as soon as remaining queued frontier batches drop below `max_pending` so FrontierScan never latches.
+            let remaining = workers.num_queued_tasks().saturating_sub(1);
+            state.lock().frontier_ack_processor_busy = remaining >= max_pending;
         }));
     }
 
@@ -207,6 +213,22 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn busy_flag_clears_when_frontier_worker_completes() {
+        let mut fixture = create_fixture();
+        fixture.processor.max_pending = 1;
+        // Pre-latch `frontier_ack_processor_busy` as if `queued_tasks` had reached `max_pending`.
+        fixture.state.lock().frontier_ack_processor_busy = true;
+
+        let query = running_query();
+        let frontiers = alloc::vec![Frontier::new(1.into(), 2.into())];
+        assert!(fixture.processor.process(&query, frontiers));
+
+        // When no async executor is active (or once the worker callback completes and drains below
+        // `max_pending`), `frontier_ack_processor_busy` must unlatch back to `false`.
+        assert!(!fixture.state.lock().frontier_ack_processor_busy);
     }
 
     fn create_fixture() -> Fixture {

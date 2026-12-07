@@ -102,8 +102,10 @@ impl MessageFlooder {
         }
 
         let buffer = self.message_serializer.serialize(message);
-        let network = self.network.read();
-        let channels = Self::random_fanout(&network, traffic_type, scale);
+        let channels = {
+            let network = self.network.read();
+            Self::random_fanout(&network, traffic_type, scale)
+        };
         let mut sent = 0;
 
         for channel in channels {

@@ -20,10 +20,31 @@ use rsnano_node::Node;
 use rsnano_rpc_handler::RpcCommandHandler;
 use rsnano_rpc_server::bare_metal::BareMetalRpcServer;
 
+const SLAB_CLASSES: usize = 7;
+const MAX_SLAB_SIZE: usize = 64 << (SLAB_CLASSES - 1); // 4096 B
+// Bound per-class cached slabs to <= 23 MB total (64,512 nodes max across all 7 classes)
+// so small freed objects never hoard 170+ MB (~1M nodes) in LIFO lists.
+const SLAB_MAX_CACHED: [usize; SLAB_CLASSES] = [16_384, 16_384, 16_384, 8_192, 4_096, 2_048, 1_024];
+const SLAB_TRIM_BATCH: usize = 64;
+const SLAB_DRAIN_CHUNK: usize = 256;
+
 #[repr(align(64))]
 struct SlabSlot(spin::Mutex<(usize, usize)>);
 
-static SLAB_FREE: [SlabSlot; 16] = [const { SlabSlot(spin::Mutex::new((0, 0))) }; 16];
+static SLAB_FREE: [SlabSlot; SLAB_CLASSES] = [const { SlabSlot(spin::Mutex::new((0, 0))) }; SLAB_CLASSES];
+
+#[inline]
+fn sort_addrs_asc(addrs: &mut [usize]) {
+    for i in 1..addrs.len() {
+        let key = addrs[i];
+        let mut j = i;
+        while j > 0 && addrs[j - 1] > key {
+            addrs[j] = addrs[j - 1];
+            j -= 1;
+        }
+        addrs[j] = key;
+    }
+}
 
 struct InterruptSafeAllocator(LockedHeap);
 
@@ -31,23 +52,25 @@ impl InterruptSafeAllocator {
     #[inline]
     fn slab_class(layout: core::alloc::Layout) -> Option<usize> {
         let size = layout.size();
-        if size == 0 || size > (64 << 15) || layout.align() > 64 {
-            return None;
-        }
-        // Exclude boot-time 4160-byte BufferPool Frame allocations so they are not rounded up to 8 KB.
-        if size == core::mem::size_of::<kernel_common::storage::bpm::Frame>() && layout.align() == 64 {
+        // Only cache high-frequency small objects (64 B ..= 4096 B) in per-class slabs.
+        // Medium/large allocations (> 4 KB, such as hashbrown tables, Vec doublings, and TCP
+        // socket buffers) go directly to LockedHeap at exact byte size to avoid 2x power-of-two
+        // rounding waste and coalesce immediately on free.
+        if size == 0 || size > MAX_SLAB_SIZE || layout.align() > 64 {
             return None;
         }
         let sz = size.max(64).next_power_of_two();
         Some((sz.trailing_zeros() as usize) - 6)
     }
 
-    /// Bytes of freed memory currently parked in the slab free lists (counted as "used" by
-    /// `LockedHeap` but reusable only for the same size class until `drain_slabs` runs).
+    /// Approximate bytes of freed memory currently parked in the slab free lists.
+    /// Uses `try_lock` so telemetry and OOM reporting never block on slab locks.
     fn slab_cached_bytes() -> usize {
         let mut total = 0usize;
         for c in 0..SLAB_FREE.len() {
-            total += SLAB_FREE[c].0.lock().1 * (64usize << c);
+            if let Some(slot) = SLAB_FREE[c].0.try_lock() {
+                total += slot.1 * (64usize << c);
+            }
         }
         total
     }
@@ -82,20 +105,39 @@ impl InterruptSafeAllocator {
     }
 
     unsafe fn drain_slabs(&self) {
-        let mut heap = self.0.lock();
-        // Drain all cached slabs (0..SLAB_FREE.len()) back to LockedHeap on allocation failure
-        // so adjacent small blocks can coalesce into large contiguous spans.
-        for c in 0..SLAB_FREE.len() {
+        // Drain cached slabs from largest (4 KB) to smallest (64 B) in bounded, address-sorted
+        // chunks without holding `self.0` across the entire sweep. Sorting each chunk ascending
+        // before returning to `linked_list_allocator` coalesces neighbors and prevents O(N * H)
+        // multi-minute HoleList pointer-chasing stalls under the global heap lock.
+        let mut chunk = [0usize; SLAB_DRAIN_CHUNK];
+        for c in (0..SLAB_FREE.len()).rev() {
             let slab_layout = core::alloc::Layout::from_size_align_unchecked(64 << c, 64);
-            let mut slot = SLAB_FREE[c].0.lock();
-            let mut cur = slot.0;
-            slot.0 = 0;
-            slot.1 = 0;
-            drop(slot);
-            while cur != 0 {
-                let next = *(cur as *const usize);
-                heap.deallocate(core::ptr::NonNull::new_unchecked(cur as *mut u8), slab_layout);
-                cur = next;
+            loop {
+                let mut count = 0usize;
+                {
+                    let mut slot = SLAB_FREE[c].0.lock();
+                    let mut cur = slot.0;
+                    while cur != 0 && count < SLAB_DRAIN_CHUNK {
+                        chunk[count] = cur;
+                        cur = *(cur as *const usize);
+                        count += 1;
+                    }
+                    slot.0 = cur;
+                    slot.1 = slot.1.saturating_sub(count);
+                }
+                if count == 0 {
+                    break;
+                }
+                sort_addrs_asc(&mut chunk[..count]);
+                {
+                    let mut heap = self.0.lock();
+                    for &addr in &chunk[..count] {
+                        heap.deallocate(
+                            core::ptr::NonNull::new_unchecked(addr as *mut u8),
+                            slab_layout,
+                        );
+                    }
+                }
             }
         }
     }
@@ -142,10 +184,37 @@ impl InterruptSafeAllocator {
         use core::alloc::GlobalAlloc as _;
         let _intr = kernel_common::uart::InterruptGuard::new();
         if let Some(c) = Self::slab_class(layout) {
-            let mut slot = SLAB_FREE[c].0.lock();
-            *(ptr as *mut usize) = slot.0;
-            slot.0 = ptr as usize;
-            slot.1 += 1;
+            let mut trim = [0usize; SLAB_TRIM_BATCH];
+            let count: usize;
+            {
+                let mut slot = SLAB_FREE[c].0.lock();
+                if slot.1 < SLAB_MAX_CACHED[c] {
+                    *(ptr as *mut usize) = slot.0;
+                    slot.0 = ptr as usize;
+                    slot.1 += 1;
+                    return;
+                }
+                trim[0] = ptr as usize;
+                let mut n = 1usize;
+                let mut cur = slot.0;
+                while cur != 0 && n < SLAB_TRIM_BATCH {
+                    trim[n] = cur;
+                    cur = *(cur as *const usize);
+                    n += 1;
+                }
+                slot.0 = cur;
+                slot.1 = slot.1.saturating_sub(n - 1);
+                count = n;
+            }
+            sort_addrs_asc(&mut trim[..count]);
+            let slab_layout = core::alloc::Layout::from_size_align_unchecked(64 << c, 64);
+            let mut heap = self.0.lock();
+            for &addr in &trim[..count] {
+                heap.deallocate(
+                    core::ptr::NonNull::new_unchecked(addr as *mut u8),
+                    slab_layout,
+                );
+            }
             return;
         }
         self.0.dealloc(ptr, layout)
@@ -776,6 +845,12 @@ fn boot_hart_main(hart_id: usize) {
                     db.wipe();
                 }
             }
+            if let Some(storage) = kernel_common::storage::GLOBAL_STORAGE.lock().clone() {
+                let zero = kernel_common::storage::AlignedBlock::new();
+                let _ = storage
+                    .lock()
+                    .write_raw_lba(kernel_common::storage::BLOOM_HEADER_LBA, &zero.bytes);
+            }
             kernel_common::storage::flush_all_shards();
             tracing::info!("[storage] All B-Tree shards wiped and flushed to NVMe.");
         }
@@ -1203,17 +1278,22 @@ fn run_consensus_and_elections_loop(
             worked = true;
         }
         if mtime - last_scheduler_tick > millis(100) {
-            if node_arc.active.read().len() < 4096
-                && node_arc.election_schedulers.priority.len() < 512
-                && node_arc.ledger.has_unconfirmed_backlog_work()
-            {
-                if let Some(mut guard) = node_arc.backlog_scan.try_lock() {
-                    guard.run_once();
+            let catching_up = node_arc.bootstrapper.is_catching_up();
+            let aec_limit = if catching_up { 512 } else { 4096 };
+            let scan_due = !catching_up || (mtime - last_scheduler_tick > millis(500));
+            if scan_due {
+                if node_arc.active.read().len() < aec_limit
+                    && node_arc.election_schedulers.priority.len() < 512
+                    && node_arc.ledger.has_unconfirmed_backlog_work()
+                {
+                    if let Some(mut guard) = node_arc.backlog_scan.try_lock() {
+                        guard.run_once();
+                    }
                 }
+                node_arc.election_schedulers.run_once();
+                last_scheduler_tick = mtime;
+                worked = true;
             }
-            node_arc.election_schedulers.run_once();
-            last_scheduler_tick = mtime;
-            worked = true;
         }
 
         // 3. Drive request aggregator & vote generators
@@ -1225,7 +1305,7 @@ fn run_consensus_and_elections_loop(
                 worked = true;
             }
         }
-        for _ in 0..4 {
+        for _ in 0..16 {
             if rsnano_ledger::has_ledger_c_job() {
                 break;
             }
@@ -1304,6 +1384,12 @@ fn run_vote_processor_loop(
         for _ in 0..4 {
             if node_arc.vote_processor.run_once() {
                 worked = true;
+                let now_h0 = kernel_common::clint::mtime();
+                if now_h0 - last_watchdog > seconds(1) {
+                    kernel_common::watchdog::heartbeat_hart0(now_h0);
+                    kernel_common::watchdog::kick();
+                    last_watchdog = now_h0;
+                }
             } else {
                 break;
             }
@@ -1311,9 +1397,15 @@ fn run_vote_processor_loop(
         if node_arc.config.enable_vote_rebroadcast && node_arc.vote_rebroadcaster.run_once() {
             worked = true;
         }
-        for _ in 0..4 {
+        for _ in 0..16 {
             if exec.run_once(hart_id) {
                 worked = true;
+                let now_h0 = kernel_common::clint::mtime();
+                if now_h0 - last_watchdog > seconds(1) {
+                    kernel_common::watchdog::heartbeat_hart0(now_h0);
+                    kernel_common::watchdog::kick();
+                    last_watchdog = now_h0;
+                }
             } else {
                 break;
             }
@@ -1419,15 +1511,25 @@ fn run_crypto_worker_1_loop(
             }
         }
 
-        // 5. Cooperative PoW acceleration & off-Hart-6 deferred batch drops when idle
+        // 5. Drive shared async I/O & bootstrap tasks in Cluster 0 L2 when no sync crypto waits
+        for _ in 0..8 {
+            if node_arc.signature_checker.has_sync_tasks() {
+                break;
+            }
+            if exec.run_once(hart_id) {
+                worked = true;
+            } else {
+                break;
+            }
+        }
+
+        // 6. Cooperative PoW acceleration & off-Hart-6 deferred batch drops when idle
         if !worked && rsnano_node::work_has_active_job() && rsnano_node::work_try_help_chunk() {
             worked = true;
         }
         if !worked && rsnano_node::block_processing::try_drop_deferred_batch() {
             worked = true;
         }
-
-        let _ = (&exec, hart_id);
 
         adaptive_pause_backoff(worked, &mut idle_spins);
         iterations += 1;
@@ -1519,15 +1621,25 @@ fn run_crypto_worker_2_loop(
             }
         }
 
-        // 5. Cooperative PoW acceleration & off-Hart-6 deferred batch drops when idle
+        // 5. Drive shared async I/O & bootstrap tasks in Cluster 0 L2 when no sync crypto waits
+        for _ in 0..8 {
+            if node_arc.signature_checker.has_sync_tasks() {
+                break;
+            }
+            if exec.run_once(hart_id) {
+                worked = true;
+            } else {
+                break;
+            }
+        }
+
+        // 6. Cooperative PoW acceleration & off-Hart-6 deferred batch drops when idle
         if !worked && rsnano_node::work_has_active_job() && rsnano_node::work_try_help_chunk() {
             worked = true;
         }
         if !worked && rsnano_node::block_processing::try_drop_deferred_batch() {
             worked = true;
         }
-
-        let _ = (&exec, hart_id);
 
         adaptive_pause_backoff(worked, &mut idle_spins);
         iterations += 1;
@@ -1882,6 +1994,17 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
     let miss_n_hart = hart_arr(&kernel_common::storage::bpm::MISS_N_HART, false);
     let miss_ms_hart = hart_arr(&kernel_common::storage::bpm::MISS_TICKS_HART, true);
     let shard_hold_ms_hart = hart_arr(&kernel_common::storage::LOCK_HOLD, true);
+    let mp = &rsnano_node::transport::MSG_PROF;
+    let mp_n = |i: usize| mp[i].load(Ordering::Relaxed);
+    let mp_ms = |i: usize| (mp[7 + i].load(Ordering::Relaxed) * 1000 / CLINT_FREQ) as u64;
+    let msgprof_n = alloc::format!(
+        "[{},{},{},{},{},{},{}]",
+        mp_n(0), mp_n(1), mp_n(2), mp_n(3), mp_n(4), mp_n(5), mp_n(6)
+    );
+    let msgprof_ms = alloc::format!(
+        "[{},{},{},{},{},{},{}]",
+        mp_ms(0), mp_ms(1), mp_ms(2), mp_ms(3), mp_ms(4), mp_ms(5), mp_ms(6)
+    );
     let recount_json = match rsnano_ledger::LEDGER_RECOUNT.try_lock() {
         Some(rc) => {
             let end = if rc.done { rc.end_tick } else { kernel_common::clint::mtime() };
@@ -1973,7 +2096,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
 
     let net_cfg = kernel_common::net::get_net_config();
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"msgprof_n\":{},\"msgprof_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
@@ -2017,6 +2140,8 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         h1_ms(1),
         h1_ms(2),
         h1_ms(3),
+        msgprof_n,
+        msgprof_ms,
         io_n(0),
         io_n(1),
         io_ms(2),
@@ -2158,10 +2283,43 @@ fn handle_dashboard_stress_batch(
     )
 }
 
-fn handle_dashboard_server(ctx: &mut kernel_common::net::NetworkContext, node: Arc<Node>) {
+enum PendingDashboardReq {
+    Metrics {
+        sock_idx: usize,
+    },
+    StressBatch {
+        sock_idx: usize,
+        first_line: alloc::string::String,
+        body: alloc::vec::Vec<u8>,
+    },
+    Rpc {
+        sock_idx: usize,
+        req_str: alloc::string::String,
+    },
+}
+
+fn send_dashboard_response(
+    ctx: &mut kernel_common::net::NetworkContext,
+    sock_idx: usize,
+    resp: &[u8],
+) {
+    use smoltcp::socket::tcp::{Socket as SmolTcpSocket, State as SmolTcpState};
+    let socket = ctx
+        .sockets
+        .get_mut::<SmolTcpSocket>(ctx.dashboard_handles[sock_idx]);
+    if socket.state() == SmolTcpState::Established {
+        let _ = socket.send_slice(resp);
+        socket.close();
+    }
+    DASH_ACTIVE_SINCE[sock_idx].store(kernel_common::clint::mtime(), Ordering::Relaxed);
+}
+
+fn handle_dashboard_server(
+    ctx: &mut kernel_common::net::NetworkContext,
+) -> Option<PendingDashboardReq> {
     let net_cfg = kernel_common::net::get_net_config();
     if !net_cfg.dashboard_enable {
-        return;
+        return None;
     }
     use smoltcp::socket::tcp::{Socket as SmolTcpSocket, State as SmolTcpState};
     let now = kernel_common::clint::mtime();
@@ -2348,23 +2506,28 @@ fn handle_dashboard_server(ctx: &mut kernel_common::net::NetworkContext, node: A
                     );
                     let _ = socket.send_slice(resp.as_bytes());
                 } else if first_line.starts_with("GET /api/metrics") {
-                    let resp = format_dashboard_metrics_json(&node);
-                    let _ = socket.send_slice(resp.as_bytes());
+                    DASH_RX_LEN[sock_idx].store(0, Ordering::Relaxed);
+                    DASH_ACTIVE_SINCE[sock_idx].store(now, Ordering::Relaxed);
+                    return Some(PendingDashboardReq::Metrics { sock_idx });
                 } else if first_line.starts_with("POST /api/stress_batch") {
-                    let resp = handle_dashboard_stress_batch(&node, first_line, body_bytes);
-                    let _ = socket.send_slice(resp.as_bytes());
+                    let first_line_owned = alloc::string::String::from(first_line);
+                    let body_owned = body_bytes.to_vec();
+                    DASH_RX_LEN[sock_idx].store(0, Ordering::Relaxed);
+                    DASH_ACTIVE_SINCE[sock_idx].store(now, Ordering::Relaxed);
+                    return Some(PendingDashboardReq::StressBatch {
+                        sock_idx,
+                        first_line: first_line_owned,
+                        body: body_owned,
+                    });
                 } else if first_line.starts_with("POST /api/rpc") || first_line.starts_with("POST / ") {
-                    let req_str = core::str::from_utf8(req_slice).unwrap_or("");
-                    // Dashboard wallets are generated and signed 100% in the host web browser;
-                    // disable node-side wallet/control RPCs on port 7080 (only public queries + `process` allowed).
-                    let handler = RpcCommandHandler::new(node.clone(), false);
-                    let server = BareMetalRpcServer::new(handler);
-                    if let Some(resp_str) = server.handle_request(req_str) {
-                        let _ = socket.send_slice(resp_str.as_bytes());
-                    } else {
-                        let _ =
-                            socket.send_slice(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
-                    }
+                    let req_owned =
+                        alloc::string::String::from(core::str::from_utf8(req_slice).unwrap_or(""));
+                    DASH_RX_LEN[sock_idx].store(0, Ordering::Relaxed);
+                    DASH_ACTIVE_SINCE[sock_idx].store(now, Ordering::Relaxed);
+                    return Some(PendingDashboardReq::Rpc {
+                        sock_idx,
+                        req_str: req_owned,
+                    });
                 } else {
                     let _ = socket.send_slice(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
                 }
@@ -2376,6 +2539,7 @@ fn handle_dashboard_server(ctx: &mut kernel_common::net::NetworkContext, node: A
             _ => {}
         }
     }
+    None
 }
 
 struct BareMetalDnsResolver;
@@ -2578,9 +2742,12 @@ fn run_storage_flush_and_monitor_loop(
             let cache_mb = (cached_pages * 4) / 1024;
             cached_db_kb = db_kb;
 
-            let (used, free_heap) = {
-                let h = ALLOCATOR.0.lock();
-                (h.used(), h.free())
+            let (used, free_heap) = match ALLOCATOR.0.try_lock() {
+                Some(h) => (h.used(), h.free()),
+                None => (
+                    MON_HEAP_USED_MB.load(Ordering::Relaxed) * 1024 * 1024,
+                    MON_HEAP_FREE_MB.load(Ordering::Relaxed) * 1024 * 1024,
+                ),
             };
             let slab_mb = InterruptSafeAllocator::slab_cached_bytes() / 1024 / 1024;
             let stored_count = node_mon.ledger.block_count();
@@ -2789,16 +2956,16 @@ fn panic(info: &PanicInfo) -> ! {
         core::arch::asm!("mv {0}, tp", out(reg) hart_id);
     }
     loop {
-        uart::print(b"[PANIC] hart=");
-        uart::print_usize(hart_id);
-        uart::print(b" system panicked");
+        uart::print_no_lock(b"\n[PANIC] hart=");
+        uart::print_usize_no_lock(hart_id);
+        uart::print_no_lock(b" system panicked");
         if let Some(loc) = info.location() {
-            uart::print(b" at ");
-            uart::print(loc.file().as_bytes());
-            uart::print(b":");
-            uart::print_usize(loc.line() as usize);
+            uart::print_no_lock(b" at ");
+            uart::print_no_lock(loc.file().as_bytes());
+            uart::print_no_lock(b":");
+            uart::print_usize_no_lock(loc.line() as usize);
         }
-        uart::print(b"\n");
+        uart::print_no_lock(b"\n");
         use core::fmt::Write;
         let _ = write!(kernel_common::uart::UartWriter, "Message: {}\n", info.message());
         let t0 = kernel_common::clint::mtime();
@@ -2965,16 +3132,22 @@ fn run_ledger_a_loop(
         }
         let burst_active = bpq_busy
             || (last_bpq_busy > 0 && now_after.saturating_sub(last_bpq_busy) < millis(500));
-        let checkpoint_interval = if burst_active { seconds(30) } else { seconds(10) };
+        let checkpoint_interval = if burst_active { seconds(5) } else { seconds(3) };
         if kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire) {
             let _ = kernel_common::storage::wal::checkpoint_urgent();
             last_checkpoint = kernel_common::clint::mtime();
             worked = true;
-        } else if now_after - last_checkpoint > checkpoint_interval
-            || kernel_common::storage::bpm::NEED_CHECKPOINT.load(Ordering::Relaxed)
-            || (!burst_active && kernel_common::storage::wal::has_more_dirty())
+        } else if kernel_common::storage::bpm::NEED_CHECKPOINT.load(Ordering::Relaxed)
+            || kernel_common::storage::wal::has_more_dirty()
+            || now_after - last_checkpoint > checkpoint_interval
         {
-            if kernel_common::storage::wal::checkpoint_nonblocking() {
+            if !kernel_common::storage::bpm::NEED_CHECKPOINT.load(Ordering::Relaxed)
+                && !kernel_common::storage::wal::has_more_dirty()
+                && !kernel_common::storage::wal::has_any_dirty()
+            {
+                // Nothing dirty in any shard: advance timer without touching NVMe or locks.
+                last_checkpoint = now_after;
+            } else if kernel_common::storage::wal::checkpoint_nonblocking() {
                 last_checkpoint = kernel_common::clint::mtime();
                 worked = true;
             }
@@ -3405,6 +3578,7 @@ fn run_maintenance_and_network_loop(
         let mut retry_net = false;
         let mut net_active = false;
         let mut pending_rpc = None;
+        let mut pending_dash = None;
         let hp0 = kernel_common::clint::mtime();
         {
             let _intr = kernel_common::uart::InterruptGuard::new();
@@ -3413,7 +3587,7 @@ fn run_maintenance_and_network_loop(
             if let Some(ref mut ctx_val) = *ctx {
                 net_active = ctx_val.poll(mtime);
                 pending_rpc = poll_rpc_request(ctx_val);
-                handle_dashboard_server(ctx_val, node_arc.clone());
+                pending_dash = handle_dashboard_server(ctx_val);
 
                 if mtime - last_ping > seconds(5) {
                     let gw = kernel_common::net::get_net_config().gateway;
@@ -3427,6 +3601,40 @@ fn run_maintenance_and_network_loop(
                     retry_net = true;
                     last_ping = mtime;
                 }
+            }
+            drop(ctx);
+            kernel_common::net::HART1_WANTS_NET.store(false, Ordering::Release);
+        }
+
+        if let Some(dash_req) = pending_dash {
+            let (sock_idx, resp_str) = match dash_req {
+                PendingDashboardReq::Metrics { sock_idx } => {
+                    (sock_idx, format_dashboard_metrics_json(&node_arc))
+                }
+                PendingDashboardReq::StressBatch {
+                    sock_idx,
+                    first_line,
+                    body,
+                } => (
+                    sock_idx,
+                    handle_dashboard_stress_batch(&node_arc, &first_line, &body),
+                ),
+                PendingDashboardReq::Rpc { sock_idx, req_str } => {
+                    let handler = RpcCommandHandler::new(node_arc.clone(), false);
+                    let server = BareMetalRpcServer::new(handler);
+                    let resp = server.handle_request(&req_str).unwrap_or_else(|| {
+                        alloc::string::String::from(
+                            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
+                        )
+                    });
+                    (sock_idx, resp)
+                }
+            };
+            let _intr = kernel_common::uart::InterruptGuard::new();
+            kernel_common::net::HART1_WANTS_NET.store(true, Ordering::Release);
+            let mut ctx = kernel_common::net::NET.lock();
+            if let Some(ref mut ctx_val) = *ctx {
+                send_dashboard_response(ctx_val, sock_idx, resp_str.as_bytes());
             }
             drop(ctx);
             kernel_common::net::HART1_WANTS_NET.store(false, Ordering::Release);
@@ -3485,27 +3693,27 @@ fn run_maintenance_and_network_loop(
 
         iterations += 1;
 
-        // Release NET.lock() for a brief window so worker harts can acquire NET.lock()
-        // for 64 KB TCP socket reads/writes without starving. While Gigabit Ethernet frames are
-        // actively buffered (`net_active`), keep Hart 1 dedicated to NIC RX/TX polling with a short
-        // ~15 us window; whenever the NIC RX ring is drained (`!net_active`), help verify one
-        // 4-signature Ed25519 batch so Hart 1 contributes ~8k sigs/sec during 20k-30k bps streams.
+        // Release NET.lock() so worker harts can acquire NET.lock() for 64 KB TCP socket
+        // reads/writes and WebSocket handshakes without starving. Never run `MessageProcessor`
+        // on Hart 1 (Harts 2 & 3 drive `run_batch`), because multi-millisecond message batches on
+        // Hart 1 stall Ethernet RX/TX and TCP ACKs. When worker tasks are actively waiting on
+        // `lock_net_worker()`, yield up to ~200 us until they drain their socket calls.
         let _ = &mut last_net_active;
-        if !net_active && !node_arc.signature_checker.is_empty_relaxed() {
+        if kernel_common::net::NET_WORKERS_WAITING.load(Ordering::Acquire) > 0 {
+            let yield_cap = CLINT_FREQ / 5_000;
+            let pause_start = kernel_common::clint::mtime();
+            while kernel_common::net::NET_WORKERS_WAITING.load(Ordering::Relaxed) > 0
+                && kernel_common::clint::mtime().wrapping_sub(pause_start) < yield_cap
+            {
+                core::hint::spin_loop();
+            }
+        } else if !net_active && !node_arc.signature_checker.is_empty_relaxed() {
             let hs = kernel_common::clint::mtime();
             let _ = node_arc.signature_checker.help_verify();
             HART1_PROF[2].fetch_add(kernel_common::clint::mtime() - hs, Ordering::Relaxed);
-        } else if !net_active
-            && !node_arc.inbound_message_queue.is_empty_relaxed()
-            && (node_arc.block_processor.approx_queue_len() < 3072
-                || node_arc.signature_checker.bg_len() < 512)
-        {
-            let hp1 = kernel_common::clint::mtime();
-            let _ = rsnano_node::transport::MessageProcessor::run_batch(&node_arc.message_processor);
-            HART1_PROF[1].fetch_add(kernel_common::clint::mtime() - hp1, Ordering::Relaxed);
         } else {
             let pause_ticks = if net_active {
-                CLINT_FREQ / 64_000
+                CLINT_FREQ / 20_000
             } else {
                 CLINT_FREQ / 5_000
             };

@@ -24,7 +24,7 @@ impl Default for CandidateAccountsConfig {
     fn default() -> Self {
         let cooldown = Duration::from_secs(3);
         #[cfg(not(test))]
-        let blocking_max = 256 * 1024;
+        let blocking_max = 128 * 1024;
         #[cfg(test)]
         let blocking_max = 64 * 1024;
         #[cfg(not(test))]

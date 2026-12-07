@@ -44,12 +44,68 @@ impl ChannelWaiter {
         self.stats.clone()
     }
 
+    #[allow(dead_code)]
     fn candidate_channels(network: &Network) -> Vec<ChannelId> {
         network
             .available_channels()
             .into_iter()
             .map(|c| c.channel_id())
             .collect()
+    }
+
+    /// Polls for an available bootstrap channel while reading `Network::available_channels()`
+    /// outside `BootstrapState`, preventing nested `BootstrapState -> Network -> WriteQueue`
+    /// spinlock contention with `MessageProcessor`.
+    pub(crate) fn poll_unlocked(
+        &mut self,
+        state_mutex: &Mutex<BootstrapState>,
+        now: Timestamp,
+    ) -> PollResult<Arc<Channel>> {
+        loop {
+            match self.state {
+                ChannelWaitState::Initial => {
+                    self.state = ChannelWaitState::WaitRunningQueries;
+                }
+                ChannelWaitState::WaitRunningQueries => {
+                    let has_room = state_mutex.lock().running_queries.len() < self.max_requests;
+                    if has_room {
+                        self.state = ChannelWaitState::WaitLimiter;
+                    } else {
+                        self.stats.queries_overfill.fetch_add(1, Ordering::Relaxed);
+                        return PollResult::Wait;
+                    }
+                }
+                ChannelWaitState::WaitLimiter => {
+                    if self.limiter.lock().try_consume(1, now) {
+                        self.state = ChannelWaitState::WaitChannel;
+                    } else {
+                        self.stats.rate_limit.fetch_add(1, Ordering::Relaxed);
+                        return PollResult::Wait;
+                    }
+                }
+                ChannelWaitState::WaitChannel => {
+                    let candidates: Vec<Arc<Channel>> = self.network.read().available_channels();
+                    if candidates.is_empty() {
+                        self.stats.no_candidate.fetch_add(1, Ordering::Relaxed);
+                        return PollResult::Wait;
+                    }
+                    let channel_ids: Vec<ChannelId> =
+                        candidates.iter().map(|c| c.channel_id()).collect();
+                    let chosen_id = state_mutex.lock().scoring.channel(channel_ids);
+                    if let Some(channel_id) = chosen_id {
+                        if let Some(ch) =
+                            candidates.into_iter().find(|c| c.channel_id() == channel_id)
+                        {
+                            self.state = ChannelWaitState::Initial;
+                            return PollResult::Finished(ch);
+                        }
+                        state_mutex.lock().scoring.request_finished(channel_id);
+                    }
+                    self.stats.no_candidate.fetch_add(1, Ordering::Relaxed);
+                    return PollResult::Wait;
+                }
+            }
+        }
     }
 }
 
