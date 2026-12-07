@@ -305,7 +305,8 @@ impl StatsSource for PriorityRequesterStats {
 #[cfg(test)]
 mod tests {
     use alloc::sync::Arc;
-    use spin::{Mutex, RwLock};
+    use rsnano_core::utils::FairRwLock as RwLock;
+    use spin::Mutex;
 
     use rsnano_core::Account;
     use rsnano_ledger::Ledger;

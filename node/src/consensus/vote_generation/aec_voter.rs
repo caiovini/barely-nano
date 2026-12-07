@@ -10,7 +10,7 @@ use rsnano_core::{
     BlockHash, Networks, Root,
 };
 use rsnano_nullable_clock::SteadyClock;
-use spin::{ RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
 // // // // // // // use std::{    time::Duration    }; // TODO: fix this
 
 /// Creates votes for blocks within the AEC

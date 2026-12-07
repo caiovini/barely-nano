@@ -7,7 +7,8 @@ use rsnano_network::{
 };
 use rsnano_output_tracker::{OutputListenerMt, OutputTrackerMt};
 use alloc::string::String;
-use spin::{ Mutex, RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 use core::net::SocketAddr;
 
 /// Connects to a peer if we don't have a connection

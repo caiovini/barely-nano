@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::{ Mutex, RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 use core::ops::{ Deref, DerefMut };
 
 use rsnano_messages::{Message, MessageSerializer};

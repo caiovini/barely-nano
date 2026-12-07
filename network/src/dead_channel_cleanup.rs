@@ -4,7 +4,7 @@ use core::time::Duration;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
-use spin::RwLock;
+use rsnano_core::utils::FairRwLock as RwLock;
 
 pub trait DeadChannelCleanupStep: Send {
     fn clean_up_dead_channels(&self, dead_channel_ids: &[ChannelId]);

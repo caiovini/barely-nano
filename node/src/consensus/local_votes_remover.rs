@@ -1,7 +1,7 @@
 use super::{ActiveElectionsContainer, LocalVoteHistory};
 use rsnano_core::{BlockHash, QualifiedRoot};
 use alloc::sync::Arc;
-use spin::{ RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
 
 pub(crate) struct LocalVotesRemover {
     pub(crate) vote_history: Arc<LocalVoteHistory>,

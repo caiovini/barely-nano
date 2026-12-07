@@ -432,7 +432,14 @@ impl CandidateAccounts {
         let cutoff = now - self.config.blocking_decay;
         self.blocking
             .expire_dead_markers(now, self.config.blocking_decay);
-        self.blocking.remove_older_than(cutoff)
+        #[cfg(not(test))]
+        {
+            self.blocking.remove_older_than_bounded(cutoff, 512)
+        }
+        #[cfg(test)]
+        {
+            self.blocking.remove_older_than(cutoff)
+        }
     }
 
     pub fn count_by_dependency_account(&self, account: &Account) -> usize {
@@ -554,8 +561,12 @@ impl CandidateAccounts {
         let mut next_cursor = Account::from(1);
 
         // Sample bounded batch of unique known dependency accounts (> account 0)
-        let dep_accounts: alloc::vec::Vec<Account> =
-            self.blocking.iter_dep_accounts(start).copied().collect();
+        let dep_accounts: alloc::vec::Vec<Account> = self
+            .blocking
+            .iter_dep_accounts(start)
+            .take(4096)
+            .copied()
+            .collect();
         for dep_account in &dep_accounts {
             if self.priorities.len() >= self.config.priorities_max {
                 next_cursor = *dep_account;

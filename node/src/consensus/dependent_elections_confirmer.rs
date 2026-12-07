@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use alloc::sync::Arc;
-use spin::{ RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
 
 use super::{election::ConfirmedElection, ActiveElectionsContainer};
 use crate::cementation::ConfirmingSet;

@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 use hashbrown::HashMap;
-use spin::RwLock;
+use rsnano_core::utils::FairRwLock as RwLock;
 
 use rsnano_core::{Amount, PublicKey};
 use rsnano_ledger_store::BtreeRepWeightStore;

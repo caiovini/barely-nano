@@ -1,6 +1,7 @@
 use core::any::Any;
 use alloc::sync::Arc;
-use spin::{ Mutex, RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 // // // // // // // use std::{    any::Any    }; // TODO: fix this
 
 use super::{

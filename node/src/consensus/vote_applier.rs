@@ -1,7 +1,8 @@
 use hashbrown::HashMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::{ Mutex, RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 // // // // // // // use std::{    collections::HashMap    }; // TODO: fix this
 
 use rsnano_nullable_clock::SteadyClock;
@@ -153,6 +154,9 @@ impl VoteApplier {
                     Vec::new()
                 };
             {
+                if on_hart0 {
+                    kernel_common::watchdog::set_hart0_stage(3);
+                }
                 let active = self.active_elections.read();
                 for (i, v) in chunk.iter().enumerate() {
                     if !eligible[i] {
@@ -198,6 +202,9 @@ impl VoteApplier {
                 while start < chunk.len() {
                     let end = (start + WRITE_SLICE).min(chunk.len());
                     if is_active[start..end].iter().any(|&a| a) {
+                        if on_hart0 {
+                            kernel_common::watchdog::set_hart0_stage(4);
+                        }
                         let mut active = self.active_elections.write();
                         for i in start..end {
                             if is_active[i] {
@@ -223,6 +230,9 @@ impl VoteApplier {
             }
 
             if has_observers {
+                if on_hart0 {
+                    kernel_common::watchdog::set_hart0_stage(5);
+                }
                 let empty = HashMap::new();
                 for (i, v) in chunk.iter().enumerate() {
                     match &batch_results[i] {
@@ -230,6 +240,9 @@ impl VoteApplier {
                         None => self.notify_vote_processed(v, weights[i], &empty),
                     }
                 }
+            }
+            if on_hart0 {
+                kernel_common::watchdog::set_hart0_stage(2);
             }
         }
     }

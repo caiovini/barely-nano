@@ -3,7 +3,7 @@ use alloc::sync::Arc;
 use rsnano_core::utils::{Peer, NULL_ENDPOINT};
 use rsnano_messages::{Keepalive, Message};
 use rsnano_network::Network;
-use spin::RwLock;
+use rsnano_core::utils::FairRwLock as RwLock;
 
 #[derive(Clone)]
 pub struct KeepaliveMessageFactory {

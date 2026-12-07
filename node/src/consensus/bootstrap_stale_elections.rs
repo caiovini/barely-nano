@@ -9,7 +9,7 @@ use hashbrown::HashMap;
 use rsnano_core::Account;
 use rsnano_nullable_clock::{SteadyClock, Timestamp};
 use rsnano_stats::{StatsCollection, StatsSource};
-use spin::RwLock;
+use rsnano_core::utils::FairRwLock as RwLock;
 // // // // // // // use std::{    any::Any, time::Duration    }; // TODO: fix this
 
 /// If an election isn't confirmed within "stale_threshold", then try to bootstrap

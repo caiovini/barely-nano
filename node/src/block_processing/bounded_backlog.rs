@@ -1,7 +1,8 @@
 use alloc::sync::Arc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use spin::{ Mutex, RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 use core::cmp::min;
 
 use tracing::warn;

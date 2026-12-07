@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use spin::RwLock;
+use rsnano_core::utils::FairRwLock as RwLock;
 use core::time::Duration;
 use alloc::vec::Vec;
 

@@ -1,6 +1,7 @@
 use crate::utils::Condvar;
 use alloc::{sync::Arc, vec::Vec};
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use rsnano_ledger::Ledger;
 use rsnano_network::token_bucket::TokenBucket;

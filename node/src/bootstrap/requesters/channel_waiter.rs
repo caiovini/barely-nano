@@ -5,7 +5,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use rsnano_network::{Channel, ChannelId, Network, token_bucket::TokenBucket};
 use rsnano_nullable_clock::Timestamp;
 use rsnano_stats::StatsCollection;
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 /// Waits until a channel becomes available
 #[derive(Clone)]

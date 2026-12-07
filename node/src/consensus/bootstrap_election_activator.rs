@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
-use spin::{ Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use rsnano_core::BlockHash;
 use rsnano_stats::{DetailType, StatType, Stats};

@@ -5,7 +5,8 @@ pub use telemetry_factory::TelemetryFactory;
 
 use core::{mem::size_of, net::SocketAddrV6, time::Duration};
 use hashbrown::HashMap;
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use rsnano_core::{
     utils::{ContainerInfo, ContainerInfoProvider},

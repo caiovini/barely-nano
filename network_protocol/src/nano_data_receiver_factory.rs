@@ -1,5 +1,6 @@
 use alloc::sync::{Arc, Weak};
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use rsnano_core::{BlockHash, PrivateKey, ProtocolInfo};
 use rsnano_messages::{Message, MessageDeserializer, NetworkFilter};

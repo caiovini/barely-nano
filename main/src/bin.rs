@@ -13,66 +13,19 @@ use core::pin::Pin;
 use core::str::FromStr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use kernel_common::{trap, uart};
-use linked_list_allocator::LockedHeap;
+use kernel_common::{buddy_alloc::BuddySlabAllocator, trap, uart};
 use rsnano_core::utils::Tickable;
 use rsnano_node::Node;
 use rsnano_rpc_handler::RpcCommandHandler;
 use rsnano_rpc_server::bare_metal::BareMetalRpcServer;
 
-const SLAB_CLASSES: usize = 7;
-const MAX_SLAB_SIZE: usize = 64 << (SLAB_CLASSES - 1); // 4096 B
-// Bound per-class cached slabs to <= 23 MB total (64,512 nodes max across all 7 classes)
-// so small freed objects never hoard 170+ MB (~1M nodes) in LIFO lists.
-const SLAB_MAX_CACHED: [usize; SLAB_CLASSES] = [16_384, 16_384, 16_384, 8_192, 4_096, 2_048, 1_024];
-const SLAB_TRIM_BATCH: usize = 64;
-const SLAB_DRAIN_CHUNK: usize = 256;
-
-#[repr(align(64))]
-struct SlabSlot(spin::Mutex<(usize, usize)>);
-
-static SLAB_FREE: [SlabSlot; SLAB_CLASSES] = [const { SlabSlot(spin::Mutex::new((0, 0))) }; SLAB_CLASSES];
-
-#[inline]
-fn sort_addrs_asc(addrs: &mut [usize]) {
-    for i in 1..addrs.len() {
-        let key = addrs[i];
-        let mut j = i;
-        while j > 0 && addrs[j - 1] > key {
-            addrs[j] = addrs[j - 1];
-            j -= 1;
-        }
-        addrs[j] = key;
-    }
-}
-
-struct InterruptSafeAllocator(LockedHeap);
+struct InterruptSafeAllocator(BuddySlabAllocator);
 
 impl InterruptSafeAllocator {
-    #[inline]
-    fn slab_class(layout: core::alloc::Layout) -> Option<usize> {
-        let size = layout.size();
-        // Only cache high-frequency small objects (64 B ..= 4096 B) in per-class slabs.
-        // Medium/large allocations (> 4 KB, such as hashbrown tables, Vec doublings, and TCP
-        // socket buffers) go directly to LockedHeap at exact byte size to avoid 2x power-of-two
-        // rounding waste and coalesce immediately on free.
-        if size == 0 || size > MAX_SLAB_SIZE || layout.align() > 64 {
-            return None;
-        }
-        let sz = size.max(64).next_power_of_two();
-        Some((sz.trailing_zeros() as usize) - 6)
-    }
-
     /// Approximate bytes of freed memory currently parked in the slab free lists.
     /// Uses `try_lock` so telemetry and OOM reporting never block on slab locks.
     fn slab_cached_bytes() -> usize {
-        let mut total = 0usize;
-        for c in 0..SLAB_FREE.len() {
-            if let Some(slot) = SLAB_FREE[c].0.try_lock() {
-                total += slot.1 * (64usize << c);
-            }
-        }
-        total
+        ALLOCATOR.0.slab_cached_bytes()
     }
 
     /// Prints allocator state after a final allocation failure (slabs already drained), so the
@@ -82,10 +35,7 @@ impl InterruptSafeAllocator {
         let hart_id: usize;
         // SAFETY: reads the `tp` register, which holds the hart id on this platform.
         unsafe { core::arch::asm!("mv {0}, tp", out(reg) hart_id) };
-        let (used, free, size) = match self.0.try_lock() {
-            Some(h) => (h.used(), h.free(), h.size()),
-            None => (0, 0, 0),
-        };
+        let (used, free, size) = self.0.try_stats().unwrap_or((0, 0, 0));
         let _g = kernel_common::uart::UART_LOCK.try_lock();
         kernel_common::uart::print_no_lock(b"[OOM] hart=");
         kernel_common::uart::print_usize_no_lock(hart_id);
@@ -104,120 +54,23 @@ impl InterruptSafeAllocator {
         kernel_common::uart::print_no_lock(b"\n");
     }
 
-    unsafe fn drain_slabs(&self) {
-        // Drain cached slabs from largest (4 KB) to smallest (64 B) in bounded, address-sorted
-        // chunks without holding `self.0` across the entire sweep. Sorting each chunk ascending
-        // before returning to `linked_list_allocator` coalesces neighbors and prevents O(N * H)
-        // multi-minute HoleList pointer-chasing stalls under the global heap lock.
-        let mut chunk = [0usize; SLAB_DRAIN_CHUNK];
-        for c in (0..SLAB_FREE.len()).rev() {
-            let slab_layout = core::alloc::Layout::from_size_align_unchecked(64 << c, 64);
-            loop {
-                let mut count = 0usize;
-                {
-                    let mut slot = SLAB_FREE[c].0.lock();
-                    let mut cur = slot.0;
-                    while cur != 0 && count < SLAB_DRAIN_CHUNK {
-                        chunk[count] = cur;
-                        cur = *(cur as *const usize);
-                        count += 1;
-                    }
-                    slot.0 = cur;
-                    slot.1 = slot.1.saturating_sub(count);
-                }
-                if count == 0 {
-                    break;
-                }
-                sort_addrs_asc(&mut chunk[..count]);
-                {
-                    let mut heap = self.0.lock();
-                    for &addr in &chunk[..count] {
-                        heap.deallocate(
-                            core::ptr::NonNull::new_unchecked(addr as *mut u8),
-                            slab_layout,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl InterruptSafeAllocator {
     unsafe fn alloc_raw(&self, layout: core::alloc::Layout) -> *mut u8 {
-        use core::alloc::GlobalAlloc as _;
         let _intr = kernel_common::uart::InterruptGuard::new();
-        if let Some(c) = Self::slab_class(layout) {
-            {
-                let mut slot = SLAB_FREE[c].0.lock();
-                if slot.0 != 0 {
-                    let ptr = slot.0 as *mut usize;
-                    slot.0 = *ptr;
-                    slot.1 -= 1;
-                    return ptr as *mut u8;
-                }
-            }
-            let slab_layout = core::alloc::Layout::from_size_align_unchecked(64 << c, 64);
-            let p = self.0.alloc(slab_layout);
-            if !p.is_null() {
-                return p;
-            }
-            self.drain_slabs();
-            let p = self.0.alloc(slab_layout);
-            if p.is_null() {
-                self.report_oom(layout);
-            }
-            return p;
-        }
         let p = self.0.alloc(layout);
         if !p.is_null() {
             return p;
         }
-        self.drain_slabs();
+        self.0.drain_empty_slabs();
         let p = self.0.alloc(layout);
         if p.is_null() {
             self.report_oom(layout);
         }
         p
     }
+
     unsafe fn dealloc_raw(&self, ptr: *mut u8, layout: core::alloc::Layout) {
-        use core::alloc::GlobalAlloc as _;
         let _intr = kernel_common::uart::InterruptGuard::new();
-        if let Some(c) = Self::slab_class(layout) {
-            let mut trim = [0usize; SLAB_TRIM_BATCH];
-            let count: usize;
-            {
-                let mut slot = SLAB_FREE[c].0.lock();
-                if slot.1 < SLAB_MAX_CACHED[c] {
-                    *(ptr as *mut usize) = slot.0;
-                    slot.0 = ptr as usize;
-                    slot.1 += 1;
-                    return;
-                }
-                trim[0] = ptr as usize;
-                let mut n = 1usize;
-                let mut cur = slot.0;
-                while cur != 0 && n < SLAB_TRIM_BATCH {
-                    trim[n] = cur;
-                    cur = *(cur as *const usize);
-                    n += 1;
-                }
-                slot.0 = cur;
-                slot.1 = slot.1.saturating_sub(n - 1);
-                count = n;
-            }
-            sort_addrs_asc(&mut trim[..count]);
-            let slab_layout = core::alloc::Layout::from_size_align_unchecked(64 << c, 64);
-            let mut heap = self.0.lock();
-            for &addr in &trim[..count] {
-                heap.deallocate(
-                    core::ptr::NonNull::new_unchecked(addr as *mut u8),
-                    slab_layout,
-                );
-            }
-            return;
-        }
-        self.0.dealloc(ptr, layout)
+        self.0.dealloc(ptr, layout);
     }
 }
 
@@ -232,7 +85,7 @@ unsafe impl core::alloc::GlobalAlloc for InterruptSafeAllocator {
 }
 
 #[global_allocator]
-static ALLOCATOR: InterruptSafeAllocator = InterruptSafeAllocator(LockedHeap::empty());
+static ALLOCATOR: InterruptSafeAllocator = InterruptSafeAllocator(BuddySlabAllocator::empty());
 
 global_asm!(include_str!("entry.S"));
 
@@ -663,7 +516,7 @@ fn boot_hart_main(hart_id: usize) {
 
     if HEAP_MAGIC.load(Ordering::SeqCst) != MAGIC_VAL {
         unsafe {
-            ALLOCATOR.0.lock().init(heap_start as *mut u8, heap_len);
+            ALLOCATOR.0.init(heap_start as *mut u8, heap_len);
         }
         HEAP_MAGIC.store(MAGIC_VAL, Ordering::SeqCst);
     }
@@ -981,12 +834,9 @@ fn boot_hart_main(hart_id: usize) {
         clean_cache_range(start_addr, bss_start_addr.saturating_sub(start_addr));
 
         {
-            let heap = ALLOCATOR.0.lock();
-            let heap_start = heap.bottom() as usize;
-            let heap_used = heap.used();
-            drop(heap);
-            if heap_used > 0 {
-                clean_cache_range(heap_start, heap_used);
+            let (heap_start, heap_total) = ALLOCATOR.0.managed_range();
+            if heap_total > 0 {
+                clean_cache_range(heap_start, heap_total);
             }
         }
 
@@ -1378,9 +1228,11 @@ fn run_vote_processor_loop(
         }
 
         let mut worked = false;
+        kernel_common::watchdog::set_hart0_stage(1);
         if node_arc.vote_cache_processor.run_once() {
             worked = true;
         }
+        kernel_common::watchdog::set_hart0_stage(2);
         for _ in 0..4 {
             if node_arc.vote_processor.run_once() {
                 worked = true;
@@ -1394,9 +1246,11 @@ fn run_vote_processor_loop(
                 break;
             }
         }
+        kernel_common::watchdog::set_hart0_stage(6);
         if node_arc.config.enable_vote_rebroadcast && node_arc.vote_rebroadcaster.run_once() {
             worked = true;
         }
+        kernel_common::watchdog::set_hart0_stage(7);
         for _ in 0..16 {
             if exec.run_once(hart_id) {
                 worked = true;
@@ -1410,6 +1264,7 @@ fn run_vote_processor_loop(
                 break;
             }
         }
+        kernel_common::watchdog::set_hart0_stage(8);
         if !node_arc.vote_processor.has_unverified_work()
             && !node_arc.signature_checker.is_empty_relaxed()
         {
@@ -1417,9 +1272,11 @@ fn run_vote_processor_loop(
                 worked = true;
             }
         }
+        kernel_common::watchdog::set_hart0_stage(9);
         if !worked && rsnano_node::block_processing::try_drop_deferred_batch() {
             worked = true;
         }
+        kernel_common::watchdog::set_hart0_stage(0);
         adaptive_pause_backoff(worked, &mut idle_spins);
         iterations += 1;
     }
@@ -2095,13 +1952,19 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
     };
 
     let net_cfg = kernel_common::net::get_net_config();
+    let mut h0_task_buf = [0u8; 24];
+    let h0_task = kernel_common::watchdog::hart0_task_name(&mut h0_task_buf);
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"msgprof_n\":{},\"msgprof_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"h0_age_ms\":{},\"h6_age_ms\":{},\"h0_stage\":{},\"h0_task\":\"{}\",\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"msgprof_n\":{},\"msgprof_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
         uptime_sec,
         rsnano_core::utils::UnixTimestamp::now().as_u64(),
+        kernel_common::watchdog::hart0_age_ms(),
+        kernel_common::watchdog::hart6_age_ms(),
+        kernel_common::watchdog::hart0_stage(),
+        h0_task,
         blocks_stored,
         blocks_full,
         blocks_pruned,
@@ -2619,10 +2482,7 @@ fn run_storage_flush_and_monitor_loop(
     MON_CACHE_MB.store(cached_init_mb, Ordering::Relaxed);
     BOOT_MTIME.store(kernel_common::clint::mtime(), Ordering::Relaxed);
     {
-        let (used, free) = {
-            let h = ALLOCATOR.0.lock();
-            (h.used(), h.free())
-        };
+        let (used, free, _) = ALLOCATOR.0.stats();
         MON_HEAP_USED_MB.store(used / 1024 / 1024, Ordering::Relaxed);
         MON_HEAP_FREE_MB.store(free / 1024 / 1024, Ordering::Relaxed);
         MON_SLAB_MB.store(InterruptSafeAllocator::slab_cached_bytes() / 1024 / 1024, Ordering::Relaxed);
@@ -2742,8 +2602,8 @@ fn run_storage_flush_and_monitor_loop(
             let cache_mb = (cached_pages * 4) / 1024;
             cached_db_kb = db_kb;
 
-            let (used, free_heap) = match ALLOCATOR.0.try_lock() {
-                Some(h) => (h.used(), h.free()),
+            let (used, free_heap) = match ALLOCATOR.0.try_stats() {
+                Some((u, f, _)) => (u, f),
                 None => (
                     MON_HEAP_USED_MB.load(Ordering::Relaxed) * 1024 * 1024,
                     MON_HEAP_FREE_MB.load(Ordering::Relaxed) * 1024 * 1024,
