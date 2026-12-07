@@ -2,6 +2,7 @@ mod backperssure_channel;
 mod cancellation_token;
 mod container_info;
 mod fair_queue;
+mod fair_rwlock;
 mod peer;
 mod stream;
 
@@ -10,6 +11,7 @@ pub use cancellation_token::CancellationToken;
 use chrono::{DateTime, TimeZone, Utc};
 pub use container_info::*;
 pub use fair_queue::*;
+pub use fair_rwlock::*;
 pub use peer::*;
 pub use stream::*;
 

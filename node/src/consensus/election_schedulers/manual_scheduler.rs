@@ -1,6 +1,7 @@
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use spin::{ Mutex, RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 use crate::utils::{Condvar, JoinHandle};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};

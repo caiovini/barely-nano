@@ -2,7 +2,8 @@ use crate::utils::SyncSender;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use tracing::debug;
 

@@ -242,6 +242,24 @@ where
     }
 }
 
+impl<T> ContainerInfoProvider for Arc<super::FairRwLock<T>>
+where
+    T: ContainerInfoProvider,
+{
+    fn container_info(&self) -> ContainerInfo {
+        #[cfg(not(test))]
+        {
+            self.try_read()
+                .map(|g| g.container_info())
+                .unwrap_or_default()
+        }
+        #[cfg(test)]
+        {
+            self.read().container_info()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

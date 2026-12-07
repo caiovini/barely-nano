@@ -55,6 +55,9 @@ build-block-test: boot.scr build-stress-wasm
 
 build-spammer: build-block-test
 
+run-common-tests:
+	RUSTFLAGS="" $(CARGO) test -p kernel-common --target x86_64-unknown-linux-gnu
+
 run-crypto-tests:
 	RUSTFLAGS="" $(CARGO) test -p rsnano_sha --target x86_64-unknown-linux-gnu --features simd
 
@@ -85,7 +88,7 @@ run-websocket-client-tests:
 run-websocket-server-tests:
 	RUSTFLAGS="" $(CARGO) test -p rsnano_websocket_server --target x86_64-unknown-linux-gnu
 
-run-tests: run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests
+run-tests: run-common-tests run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests
 
 run-picocom:
 	sudo picocom -b 115200 /dev/ttyUSB0 > orpi.log

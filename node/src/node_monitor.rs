@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use rsnano_nullable_clock::Timestamp as Instant;
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use tracing::{debug, info};
 

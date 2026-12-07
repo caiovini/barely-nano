@@ -5,7 +5,7 @@ use core::any::Any;
 use core::any::TypeId;
 use rsnano_core::utils::{CancellationToken, Tickable};
 use rsnano_nullable_clock::SteadyClock;
-use spin::RwLock;
+use rsnano_core::utils::FairRwLock as RwLock;
 
 use super::ActiveElectionsContainer;
 

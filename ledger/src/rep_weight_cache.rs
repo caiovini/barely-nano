@@ -7,7 +7,7 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use hashbrown::HashMap;
-use spin::{RwLock, RwLockReadGuard};
+use rsnano_core::utils::{FairRwLock as RwLock, FairRwLockReadGuard as RwLockReadGuard};
 
 #[derive(Default, Clone)]
 pub struct RepWeights(HashMap<PublicKey, Amount>);

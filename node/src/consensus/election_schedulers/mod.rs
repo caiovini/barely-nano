@@ -10,7 +10,8 @@ pub use manual_scheduler::*;
 pub use optimistic_scheduler::*;
 
 use alloc::{boxed::Box, sync::Arc};
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use rsnano_core::{
     Account, AccountInfo, BlockHash, ConfirmationHeightInfo, Networks, SavedBlock,

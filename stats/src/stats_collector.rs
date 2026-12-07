@@ -113,6 +113,20 @@ where
     }
 }
 
+impl<T> StatsSource for Arc<rsnano_core::utils::FairRwLock<T>>
+where
+    T: StatsSource,
+{
+    fn collect_stats(&self, result: &mut StatsCollection) {
+        #[cfg(test)]
+        self.read().collect_stats(result);
+        #[cfg(not(test))]
+        if let Some(guard) = self.try_read() {
+            guard.collect_stats(result);
+        }
+    }
+}
+
 pub struct StatsCollector {
     stats: Mutex<StatsCollection>,
     sources: Vec<Box<dyn StatsSource + Send + Sync>>,

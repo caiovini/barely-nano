@@ -4,7 +4,7 @@
 //! to prevent the system from resetting. The reset is identified by "sys: 0x200"
 //! in the console output.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 #[cfg(target_arch = "riscv64")]
 const WDT_BASE: usize = crate::soc::WDT_BASE;
@@ -21,6 +21,8 @@ const WDT_WMER: usize = 0xb8; // Watchdog Mode Enable Register
 
 static HART6_LAST_HEARTBEAT_MTIME: AtomicU64 = AtomicU64::new(0);
 static HART0_LAST_HEARTBEAT_MTIME: AtomicU64 = AtomicU64::new(0);
+static HART0_STAGE: AtomicU8 = AtomicU8::new(0);
+static HART0_TASK_NAME: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static FATAL_STALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(target_arch = "riscv64")]
 static STALL_REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -35,6 +37,77 @@ pub fn heartbeat_hart6(mtime: u64) {
 #[inline]
 pub fn heartbeat_hart0(mtime: u64) {
     HART0_LAST_HEARTBEAT_MTIME.store(mtime, Ordering::Relaxed);
+}
+
+/// Records the current execution stage of Hart 0 for lock-free stall diagnostics.
+#[inline]
+pub fn set_hart0_stage(stage: u8) {
+    HART0_STAGE.store(stage, Ordering::Relaxed);
+}
+
+/// Returns the last recorded Hart 0 execution stage.
+#[inline]
+pub fn hart0_stage() -> u8 {
+    HART0_STAGE.load(Ordering::Relaxed)
+}
+
+/// Records the name of the async task currently being polled on Hart 0 (up to 24 ASCII bytes).
+#[inline]
+pub fn set_hart0_task_name(name: Option<&str>) {
+    let mut raw = [0u8; 24];
+    if let Some(s) = name {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(24);
+        raw[..n].copy_from_slice(&bytes[..n]);
+    }
+    HART0_TASK_NAME[0].store(u64::from_le_bytes(raw[0..8].try_into().unwrap()), Ordering::Relaxed);
+    HART0_TASK_NAME[1].store(u64::from_le_bytes(raw[8..16].try_into().unwrap()), Ordering::Relaxed);
+    HART0_TASK_NAME[2].store(u64::from_le_bytes(raw[16..24].try_into().unwrap()), Ordering::Relaxed);
+}
+
+/// Copies the current Hart 0 async task name into `buf` and returns it as a `&str`.
+pub fn hart0_task_name(buf: &mut [u8; 24]) -> &str {
+    buf[0..8].copy_from_slice(&HART0_TASK_NAME[0].load(Ordering::Relaxed).to_le_bytes());
+    buf[8..16].copy_from_slice(&HART0_TASK_NAME[1].load(Ordering::Relaxed).to_le_bytes());
+    buf[16..24].copy_from_slice(&HART0_TASK_NAME[2].load(Ordering::Relaxed).to_le_bytes());
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(24);
+    core::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
+/// Returns the age of Hart 0's last heartbeat in milliseconds (0 if not started).
+#[inline]
+pub fn hart0_age_ms() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let last = HART0_LAST_HEARTBEAT_MTIME.load(Ordering::Relaxed);
+        if last == 0 {
+            0
+        } else {
+            crate::clint::mtime().saturating_sub(last) * 1000 / crate::clint::FREQ
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
+}
+
+/// Returns the age of Hart 6's last heartbeat in milliseconds (0 if not started).
+#[inline]
+pub fn hart6_age_ms() -> u64 {
+    #[cfg(target_arch = "riscv64")]
+    {
+        let last = HART6_LAST_HEARTBEAT_MTIME.load(Ordering::Relaxed);
+        if last == 0 {
+            0
+        } else {
+            crate::clint::mtime().saturating_sub(last) * 1000 / crate::clint::FREQ
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        0
+    }
 }
 
 /// Marks an unrecoverable trap or panic on any hart so `kick()` stops feeding the hardware watchdog.
@@ -74,6 +147,14 @@ pub fn kick() {
                 crate::uart::print_usize_no_lock(h6_age_s);
                 crate::uart::print_no_lock(b" h0_age_s=");
                 crate::uart::print_usize_no_lock(h0_age_s);
+                crate::uart::print_no_lock(b" h0_stage=");
+                crate::uart::print_usize_no_lock(hart0_stage() as usize);
+                let mut task_buf = [0u8; 24];
+                let task_name = hart0_task_name(&mut task_buf);
+                if !task_name.is_empty() {
+                    crate::uart::print_no_lock(b" h0_task=");
+                    crate::uart::print_no_lock(task_name.as_bytes());
+                }
                 crate::uart::print_no_lock(b" observer_hart=");
                 crate::uart::print_usize_no_lock(crate::uart::current_hart_id());
                 crate::uart::print_no_lock(b"\n");

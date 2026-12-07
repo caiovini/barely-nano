@@ -2,6 +2,7 @@
 extern crate alloc;
 
 pub mod async_rt;
+pub mod buddy_alloc;
 pub mod bump_alloc;
 pub mod clint;
 pub mod crypto;

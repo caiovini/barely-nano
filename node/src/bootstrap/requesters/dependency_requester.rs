@@ -120,7 +120,8 @@ mod tests {
     use crate::bootstrap::progress;
     use rsnano_core::{Account, BlockHash};
     use rsnano_network::{token_bucket::TokenBucket, Network};
-    use spin::{ Mutex, RwLock };
+    use rsnano_core::utils::FairRwLock as RwLock;
+    use spin::Mutex;
 
     #[test]
     fn happy_path() {

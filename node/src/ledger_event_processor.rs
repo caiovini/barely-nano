@@ -2,7 +2,7 @@ use crate::utils::SyncSender;
 use alloc::sync::Arc;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use spin::{ RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
 
 use rsnano_core::Networks;
 use rsnano_stats::{DetailType, StatType, Stats};
