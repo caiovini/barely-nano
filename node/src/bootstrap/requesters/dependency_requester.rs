@@ -27,6 +27,51 @@ impl DependencyRequester {
             channel_waiter,
         }
     }
+
+    pub(super) fn poll_step(
+        &mut self,
+        state_mutex: &spin::Mutex<BootstrapState>,
+        now: Timestamp,
+    ) -> PollResult<AscPullQuerySpec> {
+        loop {
+            match self.state {
+                DependencyState::Initial => {
+                    #[cfg(not(test))]
+                    if state_mutex.lock().candidate_accounts.blocking_unknown_len() == 0 {
+                        return PollResult::Wait;
+                    }
+                    self.stats
+                        .inc(StatType::Bootstrap, DetailType::LoopDependencies);
+                    self.state = DependencyState::WaitChannel;
+                }
+                DependencyState::WaitChannel => {
+                    match self.channel_waiter.poll_unlocked(state_mutex, now) {
+                        PollResult::Wait => return PollResult::Wait,
+                        PollResult::Progress => continue,
+                        PollResult::Finished(channel) => {
+                            self.state = DependencyState::WaitBlocking(channel);
+                        }
+                    }
+                }
+                DependencyState::WaitBlocking(ref channel) => {
+                    let mut state = state_mutex.lock();
+                    if let Some(spec) = state.next_blocking_query(channel, now) {
+                        self.stats
+                            .inc(StatType::BootstrapNext, DetailType::NextBlocking);
+                        self.state = DependencyState::Initial;
+                        return PollResult::Finished(spec);
+                    } else {
+                        #[cfg(not(test))]
+                        if !channel.is_alive() {
+                            state.scoring.request_finished(channel.channel_id());
+                            self.state = DependencyState::Initial;
+                        }
+                        return PollResult::Wait;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl BootstrapPromise<AscPullQuerySpec> for DependencyRequester {

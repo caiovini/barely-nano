@@ -174,10 +174,9 @@ impl Executor {
     {
         // Hart 0, Hart 3 (Cluster 0, co-located in shared 2 MB L2 with Hart 1 NIC/smoltcp and
         // Hart 2 MessageProcessor), and Hart 4 (Cluster 1) drive `Executor::run_once`.
-        // Hart 7 is dedicated to Ledger-C + WAL DMA and Hart 15 is dedicated to HDMI + A100 crypto;
-        // spawning onto Cluster 0 harts [0, 3] keeps TCP socket reads local to Cluster 0 L2 while
-        // allowing [0, 3, 4] to work-steal across all active executor queues.
-        const SPAWN_HARTS: [u8; 2] = [0, 3];
+        // Distributing across [0, 3, 4] prevents 300+ TcpChannel Read/Write tasks from starving
+        // WebsocketListener and Bootstrap requesters while keeping Hart 7 (WAL) and Hart 15 (HDMI) isolated.
+        const SPAWN_HARTS: [u8; 3] = [0, 3, 4];
         let idx = (self.next_spawn_hart.fetch_add(1, Ordering::Relaxed) as usize) % SPAWN_HARTS.len();
         let hart_id = SPAWN_HARTS[idx];
         

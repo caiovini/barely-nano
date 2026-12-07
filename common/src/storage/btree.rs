@@ -45,18 +45,37 @@ const BTREE_META_MAGIC: u32 = 0xBEEFCB03;
 /// (`heads[0..num_keys]`) immediately following the slot directory is populated.
 const PAGE_FLAG_SOA: u8 = 1;
 
+/// Counter tracking corrupt or uninitialized node pages quarantined in RAM.
+static CORRUPT_PAGES_QUARANTINED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Marker written to `data[4..8]` of freed pages so a free-list page can never pass node header validation.
+const FREE_PAGE_MARKER: u32 = 0xFFFF_FFFF;
+
 /// Extracts the first 8 bytes of a key as a big-endian `u64` (`ld` + `rev8` on RISC-V `Zbb`),
 /// preserving lexicographical byte ordering in a single 64-bit register.
 #[inline(always)]
 fn key_head(k: &[u8]) -> u64 {
-    u64::from_be_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]])
+    if k.len() >= 8 {
+        u64::from_be_bytes([k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7]])
+    } else {
+        let mut b = [0u8; 8];
+        b[..k.len()].copy_from_slice(k);
+        u64::from_be_bytes(b)
+    }
 }
 
 /// Extracts the first 4 bytes of a key as a big-endian `u32` (`table_id: u8` + 24-bit key prefix),
 /// stored in the page's SoA `heads` directory for single-instruction RVV `e32` vector search.
 #[inline(always)]
 fn key_head32(k: &[u8]) -> u32 {
-    u32::from_be_bytes([k[0], k[1], k[2], k[3]])
+    if k.len() >= 4 {
+        u32::from_be_bytes([k[0], k[1], k[2], k[3]])
+    } else {
+        let mut b = [0u8; 4];
+        b[..k.len()].copy_from_slice(k);
+        u32::from_be_bytes(b)
+    }
 }
 
 /// Losslessly compacts a 65-byte key to 33 bytes when bytes `33..65` are all zero.
@@ -81,6 +100,10 @@ fn expand_cell_key(cell_key: &[u8]) -> [u8; KEY_SIZE] {
 /// Compares a stored cell key (`33` or `65` bytes) against a 65-byte target key and its precomputed head.
 #[inline(always)]
 fn cmp_cell_key(cell_key: &[u8], target: &[u8; KEY_SIZE], target_head: u64) -> Ordering {
+    if cell_key.len() < 33 {
+        let expanded = expand_cell_key(cell_key);
+        return expanded.cmp(target);
+    }
     let ch = key_head(cell_key);
     if ch != target_head {
         return ch.cmp(&target_head);
@@ -201,18 +224,32 @@ fn page_set_child(data: &mut [u8; BLOCK_SIZE], idx: usize, child_id: u32) {
 
 #[inline(always)]
 fn page_cell(data: &[u8; BLOCK_SIZE], cell_off: usize) -> (&[u8], &[u8]) {
+    if cell_off + 3 > BLOCK_SIZE {
+        return (&[], &[]);
+    }
     let klen = data[cell_off] as usize;
     let vlen = u16::from_le_bytes([data[cell_off + 1], data[cell_off + 2]]) as usize;
     let kstart = cell_off + 3;
-    let vstart = kstart + klen;
-    (&data[kstart..vstart], &data[vstart..vstart + vlen])
+    let Some(vstart) = kstart.checked_add(klen) else {
+        return (&[], &[]);
+    };
+    let Some(vend) = vstart.checked_add(vlen) else {
+        return (&[], &[]);
+    };
+    if vend > BLOCK_SIZE {
+        return (&[], &[]);
+    }
+    (&data[kstart..vstart], &data[vstart..vend])
 }
 
 #[inline(always)]
 fn page_cell_len(data: &[u8; BLOCK_SIZE], cell_off: usize) -> usize {
+    if cell_off + 3 > BLOCK_SIZE {
+        return 0;
+    }
     let klen = data[cell_off] as usize;
     let vlen = u16::from_le_bytes([data[cell_off + 1], data[cell_off + 2]]) as usize;
-    3 + klen + vlen
+    (3 + klen + vlen).min(BLOCK_SIZE - cell_off)
 }
 
 #[inline(always)]
@@ -244,15 +281,160 @@ fn page_is_full_for_insert(data: &[u8; BLOCK_SIZE], leaf_need: usize) -> bool {
     page_usable_free(data) < need
 }
 
+/// Conservative split threshold for `delete_slow`: guarantees every ancestor along a delete path
+/// has headroom for 1 proactive child split (`MAX_INSERT_BYTES`) plus up to 2 larger separator
+/// cell overwrites (predecessor replacement + sibling rotation) without overflowing `free_start`.
+#[inline(always)]
+fn page_needs_split_for_delete(data: &[u8; BLOCK_SIZE]) -> bool {
+    page_num_keys(data) + 2 >= MAX_KEYS || page_usable_free(data) < MAX_INSERT_BYTES * 3
+}
+
+/// Fast O(1) structural check on the 8-byte slotted-page header.
+/// Rejects `Page 0` (`MetaData`), free-list pages, all-zero uninitialized sectors (`raw_fe == 0`),
+/// invalid `is_leaf` / `flags` bytes, `num_keys > MAX_KEYS`, and overlapping `free_end < dir_end`.
+#[inline(always)]
+fn page_header_is_valid(data: &[u8; BLOCK_SIZE]) -> bool {
+    let leaf_byte = data[0];
+    if leaf_byte > 1 {
+        return false;
+    }
+    let flags = data[7];
+    if flags != 0 && flags != PAGE_FLAG_SOA {
+        return false;
+    }
+    let raw_nk = u16::from_le_bytes([data[1], data[2]]) as usize;
+    if raw_nk > MAX_KEYS {
+        return false;
+    }
+    let raw_fe = u16::from_le_bytes([data[3], data[4]]) as usize;
+    let is_leaf = leaf_byte != 0;
+    let min_fs = if flags == PAGE_FLAG_SOA {
+        page_free_start(is_leaf, raw_nk)
+    } else if is_leaf {
+        8 + raw_nk * 2
+    } else {
+        12 + raw_nk * 6
+    };
+    raw_fe >= min_fs && raw_fe <= BLOCK_SIZE
+}
+
+#[inline(always)]
+fn is_valid_node_id(page_id: u32, next_free_page: u32) -> bool {
+    page_id != 0 && (next_free_page == 0 || page_id < next_free_page)
+}
+
+#[inline(always)]
+fn is_valid_child_id(child_id: u32, parent_id: u32, next_free_page: u32) -> bool {
+    child_id != 0 && child_id != parent_id && (next_free_page == 0 || child_id < next_free_page)
+}
+
+/// Full structural check of header, slot offsets, and cell lengths (`klen` in `{33, 65}`, `vlen <= VALUE_SIZE`).
+/// Individual child links in multi-key internal nodes are validated per-hop via `is_valid_child_id`
+/// so a single damaged child pointer isolates/heals only that branch without discarding healthy siblings.
+fn page_is_structurally_valid(
+    page_id: u32,
+    next_free_page: u32,
+    data: &[u8; BLOCK_SIZE],
+) -> bool {
+    if !is_valid_node_id(page_id, next_free_page) || !page_header_is_valid(data) {
+        return false;
+    }
+    let is_leaf = page_is_leaf(data);
+    let nk = u16::from_le_bytes([data[1], data[2]]) as usize;
+    let raw_fe = u16::from_le_bytes([data[3], data[4]]) as usize;
+    if !is_leaf && nk == 0 && !is_valid_child_id(page_get_child(data, 0), page_id, next_free_page) {
+        return false;
+    }
+    for i in 0..nk {
+        let cell_off = page_get_slot(data, is_leaf, i);
+        if cell_off < raw_fe || cell_off + 3 > BLOCK_SIZE {
+            return false;
+        }
+        let klen = data[cell_off] as usize;
+        if klen != 33 && klen != KEY_SIZE {
+            return false;
+        }
+        let vlen = u16::from_le_bytes([data[cell_off + 1], data[cell_off + 2]]) as usize;
+        if vlen > VALUE_SIZE || cell_off + 3 + klen + vlen > BLOCK_SIZE {
+            return false;
+        }
+    }
+    true
+}
+
+/// O(1) fast-path wrapper around `sanitize_node_page` that skips the `O(nk)` slot/child scan
+/// once `FrameMeta::validated` is set on the resident `BufferPool` frame.
+#[inline]
+fn sanitize_guard(
+    page_id: u32,
+    next_free_page: u32,
+    guard: &crate::storage::bpm::PageGuard,
+) -> bool {
+    if guard.is_validated() && guard.data()[7] == PAGE_FLAG_SOA {
+        return true;
+    }
+    let ok = sanitize_node_page(page_id, next_free_page, guard.data_cache_mut());
+    if page_id != 0 {
+        guard.mark_validated();
+    }
+    ok
+}
+#[inline]
+fn sanitize_node_page(page_id: u32, next_free_page: u32, data: &mut [u8; BLOCK_SIZE]) -> bool {
+    if page_id == 0 {
+        return false;
+    }
+    if page_is_structurally_valid(page_id, next_free_page, data) {
+        if data[7] == PAGE_FLAG_SOA {
+            return true;
+        }
+        let _ = page_ensure_soa(data);
+        return true;
+    }
+    let total = CORRUPT_PAGES_QUARANTINED.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if total <= 16 || total % 256 == 0 {
+        tracing::error!(
+            "[btree] Corrupt/uninitialized node page {} (next_free={}, b0={:#x}, nk={}, fe={}, flags={:#x}); quarantining as empty leaf in RAM (total={})",
+            page_id,
+            next_free_page,
+            data[0],
+            u16::from_le_bytes([data[1], data[2]]),
+            u16::from_le_bytes([data[3], data[4]]),
+            data[7],
+            total
+        );
+    }
+    page_init(data, true);
+    false
+}
+
 /// Ensures that `data` has its inline SoA `u32` key-head directory (`PAGE_FLAG_SOA`) populated.
 /// Legacy pages (`data[7] == 0`) loaded from NVMe are upgraded in place in RAM on first access.
 #[inline]
 fn page_ensure_soa(data: &mut [u8; BLOCK_SIZE]) -> bool {
+    if !page_header_is_valid(data) {
+        return false;
+    }
     if data[7] == PAGE_FLAG_SOA {
         return true;
     }
     let is_leaf = page_is_leaf(data);
     let nk = page_num_keys(data);
+    let raw_fe = u16::from_le_bytes([data[3], data[4]]) as usize;
+    for i in 0..nk {
+        let cell_off = page_get_slot(data, is_leaf, i);
+        if cell_off < raw_fe || cell_off + 3 > BLOCK_SIZE {
+            return false;
+        }
+        let klen = data[cell_off] as usize;
+        let vlen = u16::from_le_bytes([data[cell_off + 1], data[cell_off + 2]]) as usize;
+        if (klen != 33 && klen != KEY_SIZE)
+            || vlen > VALUE_SIZE
+            || cell_off + 3 + klen + vlen > BLOCK_SIZE
+        {
+            return false;
+        }
+    }
     let fs = page_free_start(is_leaf, nk);
     if page_free_end(data) < fs {
         if page_free_end(data) + page_dead_bytes(data) >= fs {
@@ -265,6 +447,9 @@ fn page_ensure_soa(data: &mut [u8; BLOCK_SIZE]) -> bool {
     let hb = page_heads_base(is_leaf, nk);
     for i in 0..nk {
         let cell_off = page_get_slot(data, is_leaf, i);
+        if cell_off + 7 > BLOCK_SIZE {
+            return false;
+        }
         let h32 = key_head32(&data[cell_off + 3..cell_off + 7]);
         let o = hb + i * 4;
         data[o..o + 4].copy_from_slice(&h32.to_le_bytes());
@@ -326,6 +511,9 @@ unsafe fn rvv_search_heads32(
 /// Searches `data` (`0..num_keys`) for `key`. Returns `(lower_bound_idx, is_equal)`.
 #[inline]
 fn page_lower_bound(data: &[u8; BLOCK_SIZE], key: &[u8; KEY_SIZE], target_head: u64) -> (usize, bool) {
+    if !page_header_is_valid(data) {
+        return (0, false);
+    }
     let is_leaf = page_is_leaf(data);
     let nk = page_num_keys(data);
     if nk == 0 {
@@ -407,6 +595,9 @@ fn page_compact_skip(data: &mut [u8; BLOCK_SIZE], skip_idx: Option<usize>) {
         }
         let old_off = page_get_slot(data, is_leaf, i);
         let clen = page_cell_len(data, old_off);
+        if clen == 0 || old_off + clen > BLOCK_SIZE {
+            continue;
+        }
         fe -= clen;
         buf[fe..fe + clen].copy_from_slice(&data[old_off..old_off + clen]);
         page_set_slot(data, is_leaf, i, fe);
@@ -432,7 +623,13 @@ fn page_alloc_cell(
         page_compact_skip(data, skip_idx);
         fe = page_free_end(data);
     }
-    debug_assert!(fe >= min_free_start + clen, "Slotted page overflow");
+    assert!(
+        fe >= min_free_start + clen,
+        "Slotted page overflow (fe={} min_fs={} clen={})",
+        fe,
+        min_free_start,
+        clen
+    );
     let new_fe = fe - clen;
     data[new_fe] = klen as u8;
     data[new_fe + 1..new_fe + 3].copy_from_slice(&(vlen as u16).to_le_bytes());
@@ -461,10 +658,19 @@ fn page_overwrite_slot(
 ) {
     let has_soa = page_ensure_soa(data);
     let old_off = page_get_slot(data, is_leaf, pos);
-    let old_klen = data[old_off] as usize;
-    let old_vlen = u16::from_le_bytes([data[old_off + 1], data[old_off + 2]]) as usize;
-    let old_clen = 3 + old_klen + old_vlen;
-    let old_val_off = old_off + 3 + old_klen;
+    let (old_klen, old_vlen) = if old_off + 3 <= BLOCK_SIZE {
+        let kl = data[old_off] as usize;
+        let vl = u16::from_le_bytes([data[old_off + 1], data[old_off + 2]]) as usize;
+        if old_off + 3 + kl + vl <= BLOCK_SIZE {
+            (kl, vl)
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    let old_clen = if old_klen > 0 { 3 + old_klen + old_vlen } else { 0 };
+    let old_val_off = old_off.saturating_add(3 + old_klen).min(BLOCK_SIZE);
 
     let old_is_compact = old_vlen >= 1 && (data[old_val_off] & 0x80) != 0;
     let new_is_compact =
@@ -563,12 +769,17 @@ fn page_overwrite_same_key(
     preserve_mode: TailPreserveMode,
 ) {
     let old_off = page_get_slot(data, is_leaf, pos);
+    if old_off + 3 > BLOCK_SIZE {
+        page_overwrite_slot(data, is_leaf, pos, key_slice, value, preserve_mode);
+        return;
+    }
     let old_klen = data[old_off] as usize;
     let old_vlen = u16::from_le_bytes([data[old_off + 1], data[old_off + 2]]) as usize;
     let vlen = value.len().min(VALUE_SIZE);
     if preserve_mode != TailPreserveMode::CompactBlock32
         && key_slice.len() == old_klen
         && vlen == old_vlen
+        && old_off + 3 + old_klen + old_vlen <= BLOCK_SIZE
     {
         let val_off = old_off + 3 + old_klen;
         let copy_len = if preserve_mode == TailPreserveMode::Fixed32 && vlen >= 32 {
@@ -865,6 +1076,7 @@ impl BTree {
 
     pub fn wipe(&mut self) {
         crate::storage::STORAGE_GEN.fetch_add(1, core::sync::atomic::Ordering::Release);
+        self.bpm.reset_all();
         self.meta = MetaData {
             root_page_id: 0,
             next_free_page: 1,
@@ -883,44 +1095,64 @@ impl BTree {
     pub fn allocate_page(&mut self) -> u32 {
         if self.meta.first_free_page != 0 {
             let reused_id = self.meta.first_free_page;
-            let next_free = {
-                let guard = self.bpm.fetch_page(reused_id as usize).unwrap();
-                u32::from_le_bytes(guard.data()[0..4].try_into().unwrap())
-            };
-            self.meta.first_free_page = next_free;
-            self.save_meta();
-            reused_id
-        } else {
-            if self.meta.next_free_page == 0 {
-                self.meta.next_free_page = 1;
+            if is_valid_node_id(reused_id, self.meta.next_free_page) {
+                let next_free = {
+                    let guard = self.bpm.fetch_page(reused_id as usize).unwrap();
+                    u32::from_le_bytes(guard.data()[0..4].try_into().unwrap())
+                };
+                self.meta.first_free_page =
+                    if is_valid_node_id(next_free, self.meta.next_free_page) && next_free != reused_id
+                    {
+                        next_free
+                    } else {
+                        0
+                    };
+                self.save_meta();
+                return reused_id;
             }
-            if self.max_pages != 0 && self.meta.next_free_page as usize >= self.max_pages {
-                panic!("BTree shard capacity exhausted");
-            }
-            let id = self.meta.next_free_page;
-            self.meta.next_free_page += 1;
+            self.meta.first_free_page = 0;
             self.save_meta();
-            id
         }
+        if self.meta.next_free_page == 0 {
+            self.meta.next_free_page = 1;
+        }
+        if self.max_pages != 0 && self.meta.next_free_page as usize >= self.max_pages {
+            panic!("BTree shard capacity exhausted");
+        }
+        let id = self.meta.next_free_page;
+        self.meta.next_free_page += 1;
+        self.save_meta();
+        id
     }
 
     /// Adds a page to the free list for future reuse.
     pub fn free_page(&mut self, page_id: u32) {
-        if page_id == 0 || page_id == self.meta.root_page_id {
+        if page_id == 0
+            || page_id == self.meta.root_page_id
+            || !is_valid_node_id(page_id, self.meta.next_free_page)
+        {
             return;
         }
         let first_free = self.meta.first_free_page;
         {
             let mut guard = self.bpm.new_page(page_id as usize).unwrap();
-            guard.data_mut()[0..4].copy_from_slice(&first_free.to_le_bytes());
+            let d = guard.data_mut();
+            d[0..4].copy_from_slice(&first_free.to_le_bytes());
+            d[4..8].copy_from_slice(&FREE_PAGE_MARKER.to_le_bytes());
         }
         self.meta.first_free_page = page_id;
         self.save_meta();
     }
 
     pub fn read_page(&mut self, page_id: u32) -> [u8; BLOCK_SIZE] {
+        if !is_valid_node_id(page_id, self.meta.next_free_page) {
+            let mut empty = [0u8; BLOCK_SIZE];
+            page_init(&mut empty, true);
+            return empty;
+        }
+        let next_free = self.meta.next_free_page;
         let guard = self.bpm.fetch_page(page_id as usize).unwrap();
-        let _ = page_ensure_soa(guard.data_cache_mut());
+        let _ = sanitize_guard(page_id, next_free, &guard);
         *guard.data()
     }
 
@@ -957,28 +1189,40 @@ impl BTree {
 
     fn get_with_impl<R>(&mut self, key: &[u8; KEY_SIZE], f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let target_head = key_head(key);
+        let next_free = self.meta.next_free_page;
         let mut current_id = self.meta.root_page_id;
-        loop {
+        for _ in 0..32 {
+            if !is_valid_node_id(current_id, next_free) {
+                return None;
+            }
             let guard = self
                 .bpm
                 .fetch_page(current_id as usize)
                 .expect("Failed to fetch node");
-            let _ = page_ensure_soa(guard.data_cache_mut());
+            let _ = sanitize_guard(current_id, next_free, &guard);
             let data = guard.data();
             let is_leaf = page_is_leaf(data);
             let (lo, equal) = page_lower_bound(data, key, target_head);
             if equal {
                 let cell_off = page_get_slot(data, is_leaf, lo);
-                let (_, val) = page_cell(data, cell_off);
+                let (ck, val) = page_cell(data, cell_off);
+                if ck.is_empty() {
+                    return None;
+                }
                 return Some(f(val));
             }
             if is_leaf {
                 return None;
             }
-            current_id = page_get_child(data, lo);
+            let next_id = page_get_child(data, lo);
+            if !is_valid_child_id(next_id, current_id, next_free) {
+                return None;
+            }
+            current_id = next_id;
             drop(guard);
             self.bpm.prefetch_page(current_id as usize);
         }
+        None
     }
 
     /// In-place overwrite of the last 32 bytes of `key`'s value (used for fixed-tail 32B suffixes).
@@ -1000,13 +1244,17 @@ impl BTree {
         compact_mode: bool,
     ) -> bool {
         let target_head = key_head(key);
+        let next_free = self.meta.next_free_page;
         let mut current_id = self.meta.root_page_id;
-        loop {
+        for _ in 0..32 {
+            if !is_valid_node_id(current_id, next_free) {
+                return false;
+            }
             let mut guard = match self.bpm.fetch_page(current_id as usize) {
                 Ok(g) => g,
                 Err(_) => return false,
             };
-            let _ = page_ensure_soa(guard.data_cache_mut());
+            let _ = sanitize_guard(current_id, next_free, &guard);
             let (is_leaf, lo, equal, next_child) = {
                 let data = guard.data();
                 let is_leaf = page_is_leaf(data);
@@ -1021,9 +1269,15 @@ impl BTree {
             if equal {
                 let data = guard.data_mut();
                 let cell_off = page_get_slot(data, is_leaf, lo);
+                if cell_off + 3 > BLOCK_SIZE {
+                    return false;
+                }
                 let klen = data[cell_off] as usize;
                 let vlen = u16::from_le_bytes([data[cell_off + 1], data[cell_off + 2]]) as usize;
                 let val_off = cell_off + 3 + klen;
+                if (klen != 33 && klen != KEY_SIZE) || val_off + vlen > BLOCK_SIZE {
+                    return false;
+                }
 
                 if compact_mode && vlen >= 1 && (data[val_off] & 0x80) != 0 {
                     let has_succ = (data[val_off] & 0x40) != 0 && vlen > 32;
@@ -1083,13 +1337,14 @@ impl BTree {
                 }
                 return false;
             }
-            if is_leaf {
+            if is_leaf || !is_valid_child_id(next_child, current_id, next_free) {
                 return false;
             }
             drop(guard);
             self.bpm.prefetch_page_write(next_child as usize);
             current_id = next_child;
         }
+        false
     }
 
     /// Walks resident internal nodes from `root_page_id` without pinning or I/O, refreshing
@@ -1099,19 +1354,27 @@ impl BTree {
     #[inline]
     pub fn resolve_first_missing_page(&mut self, key: &[u8; KEY_SIZE]) -> Option<usize> {
         let target_head = key_head(key);
-        let mut cur = self.meta.root_page_id as usize;
+        let next_free = self.meta.next_free_page;
+        let mut cur = self.meta.root_page_id;
         for _ in 0..8 {
-            let Some(data) = self.bpm.peek_and_touch_internal(cur) else {
-                return Some(cur);
+            if !is_valid_node_id(cur, next_free) {
+                return None;
+            }
+            let Some(data) = self.bpm.peek_and_touch_internal(cur as usize) else {
+                return Some(cur as usize);
             };
-            if page_is_leaf(data) {
+            if !page_header_is_valid(data) || page_is_leaf(data) {
                 return None;
             }
             let (lb, equal) = page_lower_bound(data, key, target_head);
             if equal {
                 return None;
             }
-            cur = page_get_child(data, lb) as usize;
+            let child = page_get_child(data, lb);
+            if !is_valid_child_id(child, cur, next_free) {
+                return None;
+            }
+            cur = child;
         }
         None
     }
@@ -1166,11 +1429,18 @@ impl BTree {
     #[inline]
     pub fn prefetch_key_write(&self, key: &[u8; KEY_SIZE]) {
         let target_head = key_head(key);
+        let next_free = self.meta.next_free_page;
         let mut cur = self.meta.root_page_id;
         for _ in 0..4 {
+            if !is_valid_node_id(cur, next_free) {
+                break;
+            }
             let Some(data) = self.bpm.peek_resident_page(cur as usize) else {
                 break;
             };
+            if !page_header_is_valid(data) {
+                break;
+            }
             if page_is_leaf(data) {
                 self.bpm.prefetch_page_write(cur as usize);
                 break;
@@ -1181,6 +1451,9 @@ impl BTree {
                 break;
             }
             let child = page_get_child(data, lb);
+            if !is_valid_child_id(child, cur, next_free) {
+                break;
+            }
             self.bpm.prefetch_page_write(child as usize);
             cur = child;
         }
@@ -1189,15 +1462,19 @@ impl BTree {
     /// Zero-copy lower-bound key lookup: returns the smallest key `>= start_key` in the B-Tree.
     pub fn first_key_from(&mut self, start_key: &[u8; KEY_SIZE]) -> Option<[u8; KEY_SIZE]> {
         let start_head = key_head(start_key);
+        let next_free = self.meta.next_free_page;
         let mut current_id = self.meta.root_page_id;
         let mut candidate: Option<[u8; KEY_SIZE]> = None;
 
-        loop {
+        for _ in 0..32 {
+            if !is_valid_node_id(current_id, next_free) {
+                return candidate;
+            }
             let guard = self
                 .bpm
                 .fetch_page(current_id as usize)
                 .expect("Failed to fetch node");
-            let _ = page_ensure_soa(guard.data_cache_mut());
+            let _ = sanitize_guard(current_id, next_free, &guard);
             let data = guard.data();
             let is_leaf = page_is_leaf(data);
             let nk = page_num_keys(data);
@@ -1208,13 +1485,20 @@ impl BTree {
             if lo < nk {
                 let cell_off = page_get_slot(data, is_leaf, lo);
                 let (ck, _) = page_cell(data, cell_off);
-                candidate = Some(expand_cell_key(ck));
+                if !ck.is_empty() {
+                    candidate = Some(expand_cell_key(ck));
+                }
             }
             if is_leaf {
                 return candidate;
             }
-            current_id = page_get_child(data, lo);
+            let next_id = page_get_child(data, lo);
+            if !is_valid_child_id(next_id, current_id, next_free) {
+                return candidate;
+            }
+            current_id = next_id;
         }
+        candidate
     }
 
     pub fn insert(&mut self, key: [u8; KEY_SIZE], value: &[u8]) -> bool {
@@ -1281,13 +1565,17 @@ impl BTree {
         let klen = k_slice.len();
         let vlen = value.len().min(VALUE_SIZE);
         let new_clen = 3 + klen + vlen;
+        let next_free = self.meta.next_free_page;
         let mut cur = self.meta.root_page_id;
-        loop {
+        for _ in 0..32 {
+            if !is_valid_node_id(cur, next_free) {
+                return None;
+            }
             let mut guard = match self.bpm.fetch_page(cur as usize) {
                 Ok(g) => g,
                 Err(_) => return None,
             };
-            let _ = page_ensure_soa(guard.data_cache_mut());
+            let _ = sanitize_guard(cur, next_free, &guard);
             let (is_leaf, lb, equal, child) = {
                 let d = guard.data();
                 let is_leaf = page_is_leaf(d);
@@ -1313,7 +1601,11 @@ impl BTree {
                     }
                     (true, lb, false, 0)
                 } else {
-                    (false, lb, false, page_get_child(d, lb))
+                    let child = page_get_child(d, lb);
+                    if !is_valid_child_id(child, cur, next_free) {
+                        return None;
+                    }
+                    (false, lb, false, child)
                 }
             };
 
@@ -1336,6 +1628,7 @@ impl BTree {
             self.bpm.prefetch_page_write(child as usize);
             cur = child;
         }
+        None
     }
 
     fn split_child_in_place(
@@ -1393,11 +1686,22 @@ impl BTree {
         let leaf_need =
             (8 + 3 + k_slice.len() + value.len().min(VALUE_SIZE) + 32).min(MAX_INSERT_BYTES);
 
-        let root_id = self.meta.root_page_id;
+        let mut root_id = self.meta.root_page_id;
+        if !is_valid_node_id(root_id, self.meta.next_free_page) {
+            let fresh_root = self.allocate_page();
+            {
+                let mut guard = self.bpm.new_page(fresh_root as usize).unwrap();
+                page_init(guard.data_mut(), true);
+            }
+            self.meta.root_page_id = fresh_root;
+            self.save_meta();
+            root_id = fresh_root;
+        }
         let mut cur_id = root_id;
         let root_full = {
+            let next_free = self.meta.next_free_page;
             let guard = self.bpm.fetch_page(root_id as usize).unwrap();
-            let _ = page_ensure_soa(guard.data_cache_mut());
+            let _ = sanitize_guard(root_id, next_free, &guard);
             page_is_full_for_insert(guard.data(), leaf_need)
         };
 
@@ -1424,10 +1728,11 @@ impl BTree {
             cur_id = new_root_id;
         }
 
-        loop {
+        for _ in 0..32 {
+            let next_free = self.meta.next_free_page;
             let mut cur_guard = self.bpm.fetch_page(cur_id as usize).unwrap();
-            let _ = page_ensure_soa(cur_guard.data_cache_mut());
-            let (is_leaf, lb, equal, child_id) = {
+            let _ = sanitize_guard(cur_id, next_free, &cur_guard);
+            let (is_leaf, lb, equal, mut child_id) = {
                 let d = cur_guard.data();
                 let is_leaf = page_is_leaf(d);
                 let (lb, equal) = page_lower_bound(d, &key, target_head);
@@ -1455,9 +1760,24 @@ impl BTree {
             }
             drop(cur_guard);
 
+            if !is_valid_child_id(child_id, cur_id, self.meta.next_free_page) {
+                // Heal dangling child link by allocating a fresh empty leaf rather than touching Page 0.
+                let healed_id = self.allocate_page();
+                {
+                    let mut new_leaf = self.bpm.new_page(healed_id as usize).unwrap();
+                    page_init(new_leaf.data_mut(), true);
+                }
+                {
+                    let mut parent_guard = self.bpm.fetch_page(cur_id as usize).unwrap();
+                    page_set_child(parent_guard.data_mut(), lb, healed_id);
+                }
+                child_id = healed_id;
+            }
+
             let child_full = {
+                let next_free = self.meta.next_free_page;
                 let child_guard = self.bpm.fetch_page(child_id as usize).unwrap();
-                let _ = page_ensure_soa(child_guard.data_cache_mut());
+                let _ = sanitize_guard(child_id, next_free, &child_guard);
                 page_is_full_for_insert(child_guard.data(), leaf_need)
             };
             if child_full {
@@ -1484,19 +1804,24 @@ impl BTree {
             }
             cur_id = child_id;
         }
+        false
     }
 
     /// In-place delete for the common case where `key` is in a leaf node with `> 1` keys (or root).
     fn delete_fast(&mut self, key: &[u8; KEY_SIZE]) -> bool {
         let target_head = key_head(key);
+        let next_free = self.meta.next_free_page;
         let root_id = self.meta.root_page_id;
         let mut cur = root_id;
-        loop {
+        for _ in 0..32 {
+            if !is_valid_node_id(cur, next_free) {
+                return true;
+            }
             let mut guard = match self.bpm.fetch_page(cur as usize) {
                 Ok(g) => g,
                 Err(_) => return false,
             };
-            let _ = page_ensure_soa(guard.data_cache_mut());
+            let _ = sanitize_guard(cur, next_free, &guard);
             let (is_leaf, nk, lb, equal, child) = {
                 let d = guard.data();
                 let is_leaf = page_is_leaf(d);
@@ -1519,8 +1844,12 @@ impl BTree {
                 page_remove_at(guard.data_mut(), lb);
                 return true;
             }
+            if !is_valid_child_id(child, cur, next_free) {
+                return true;
+            }
             cur = child;
         }
+        false
     }
 
     pub fn delete(&mut self, key: [u8; KEY_SIZE]) {
@@ -1536,9 +1865,12 @@ impl BTree {
         let mut stack_len = 0usize;
 
         let mut cur_id = self.meta.root_page_id;
+        if !is_valid_node_id(cur_id, self.meta.next_free_page) {
+            return;
+        }
         let mut cur_data = self.read_page(cur_id);
 
-        if page_is_full(&cur_data) {
+        if page_needs_split_for_delete(&cur_data) && page_num_keys(&cur_data) >= 2 {
             let new_root_id = self.allocate_page();
             let mut new_root_data = [0u8; BLOCK_SIZE];
             page_init(&mut new_root_data, false);
@@ -1564,7 +1896,8 @@ impl BTree {
             cur_data = new_root_data;
         }
 
-        // 1. Descend until we find `key` (proactively splitting full nodes so every ancestor has >= 330B free).
+        // 1. Descend until we find `key` (proactively splitting nodes with `< 3 * MAX_INSERT_BYTES`
+        // free so every ancestor has room for 1 child split + up to 2 larger cell overwrites).
         let (found_node_id, mut found_data, found_idx, found_is_leaf) = loop {
             let is_leaf = page_is_leaf(&cur_data);
             let (mut lb, equal) = page_lower_bound(&cur_data, key, target_head);
@@ -1575,8 +1908,11 @@ impl BTree {
                 return;
             }
             let mut child_id = page_get_child(&cur_data, lb);
+            if !is_valid_child_id(child_id, cur_id, self.meta.next_free_page) {
+                return;
+            }
             let mut child_data = self.read_page(child_id);
-            if page_is_full(&child_data) {
+            if page_needs_split_for_delete(&child_data) && page_num_keys(&child_data) >= 2 {
                 let (mid_key, new_child_id, new_child_data) =
                     self.split_child_by_id(cur_id, &mut cur_data, lb, child_id, &mut child_data);
                 match key.cmp(&mid_key) {
@@ -1591,10 +1927,11 @@ impl BTree {
                     Ordering::Less => {}
                 }
             }
-            if stack_len < stack.len() {
-                stack[stack_len] = (cur_id, lb);
-                stack_len += 1;
+            if stack_len >= stack.len() {
+                return;
             }
+            stack[stack_len] = (cur_id, lb);
+            stack_len += 1;
             cur_id = child_id;
             cur_data = child_data;
         };
@@ -1609,10 +1946,13 @@ impl BTree {
             let mut internal_data = found_data;
             let mut internal_idx = found_idx;
 
-            // Ensure left child of `internal_idx` is non-full before descending to predecessor.
+            // Ensure left child of `internal_idx` has delete headroom before descending to predecessor.
             let mut pred_id = page_get_child(&internal_data, internal_idx);
+            if !is_valid_child_id(pred_id, internal_id, self.meta.next_free_page) {
+                return;
+            }
             let mut pred_data = self.read_page(pred_id);
-            if page_is_full(&pred_data) {
+            if page_needs_split_for_delete(&pred_data) && page_num_keys(&pred_data) >= 2 {
                 let (_, new_child_id, new_child_data) = self.split_child_by_id(
                     internal_id,
                     &mut internal_data,
@@ -1624,17 +1964,21 @@ impl BTree {
                 pred_id = new_child_id;
                 pred_data = new_child_data;
             }
-            if stack_len < stack.len() {
-                stack[stack_len] = (internal_id, internal_idx);
-                stack_len += 1;
+            if stack_len >= stack.len() {
+                return;
             }
+            stack[stack_len] = (internal_id, internal_idx);
+            stack_len += 1;
 
             while !page_is_leaf(&pred_data) {
                 let nk = page_num_keys(&pred_data);
                 let mut rc_id = page_get_child(&pred_data, nk);
+                if !is_valid_child_id(rc_id, pred_id, self.meta.next_free_page) {
+                    return;
+                }
                 let mut rc_data = self.read_page(rc_id);
                 let mut child_pos = nk;
-                if page_is_full(&rc_data) {
+                if page_needs_split_for_delete(&rc_data) && page_num_keys(&rc_data) >= 2 {
                     let (_, new_rc_id, new_rc_data) = self.split_child_by_id(
                         pred_id,
                         &mut pred_data,
@@ -1649,18 +1993,26 @@ impl BTree {
                     rc_id = new_rc_id;
                     rc_data = new_rc_data;
                 }
-                if stack_len < stack.len() {
-                    stack[stack_len] = (pred_id, child_pos);
-                    stack_len += 1;
+                if stack_len >= stack.len() {
+                    return;
                 }
+                stack[stack_len] = (pred_id, child_pos);
+                stack_len += 1;
                 pred_id = rc_id;
                 pred_data = rc_data;
             }
 
             // Copy predecessor `(pred_k, pred_v)` from the last slot of `pred_data`.
             let pred_nk = page_num_keys(&pred_data);
+            if pred_nk == 0 {
+                // Quarantined empty leaf encountered while looking for predecessor; abort safely.
+                return;
+            }
             let pred_off = page_get_slot(&pred_data, true, pred_nk - 1);
             let (pck, pcv) = page_cell(&pred_data, pred_off);
+            if pck.is_empty() {
+                return;
+            }
             let pk_len = pck.len();
             let pv_len = pcv.len();
             let mut pk_buf = [0u8; KEY_SIZE];
@@ -1692,6 +2044,9 @@ impl BTree {
             stack_len -= 1;
             let (parent_id, child_idx) = stack[stack_len];
             let mut parent_data = self.read_page(parent_id);
+            if page_is_leaf(&parent_data) || page_num_keys(&parent_data) == 0 {
+                break;
+            }
             let child_is_leaf = page_is_leaf(&leaf_data);
             let c0 = if child_is_leaf {
                 0
@@ -1701,11 +2056,20 @@ impl BTree {
 
             if child_idx > 0 {
                 let sep = child_idx - 1;
+                if sep >= page_num_keys(&parent_data) {
+                    break;
+                }
                 let left_id = page_get_child(&parent_data, sep);
+                if !is_valid_child_id(left_id, parent_id, self.meta.next_free_page) {
+                    break;
+                }
                 let mut left_data = self.read_page(left_id);
 
                 let sep_off = page_get_slot(&parent_data, false, sep);
                 let (sck, scv) = page_cell(&parent_data, sep_off);
+                if sck.is_empty() {
+                    break;
+                }
                 let sk_len = sck.len();
                 let sv_len = scv.len();
                 let mut sk_buf = [0u8; KEY_SIZE];
@@ -1728,9 +2092,15 @@ impl BTree {
                     self.free_page(leaf_id);
                 } else {
                     let left_nk = page_num_keys(&left_data);
+                    if left_nk == 0 {
+                        break;
+                    }
                     let borrow_idx = left_nk - 1;
                     let b_off = page_get_slot(&left_data, child_is_leaf, borrow_idx);
                     let (bck, bcv) = page_cell(&left_data, b_off);
+                    if bck.is_empty() {
+                        break;
+                    }
                     let bk_len = bck.len();
                     let bv_len = bcv.len();
                     let mut bk_buf = [0u8; KEY_SIZE];
@@ -1766,10 +2136,16 @@ impl BTree {
             } else {
                 let sep = 0usize;
                 let right_id = page_get_child(&parent_data, 1);
+                if !is_valid_child_id(right_id, parent_id, self.meta.next_free_page) {
+                    break;
+                }
                 let mut right_data = self.read_page(right_id);
 
                 let sep_off = page_get_slot(&parent_data, false, sep);
                 let (sck, scv) = page_cell(&parent_data, sep_off);
+                if sck.is_empty() {
+                    break;
+                }
                 let sk_len = sck.len();
                 let sv_len = scv.len();
                 let mut sk_buf = [0u8; KEY_SIZE];
@@ -1799,8 +2175,14 @@ impl BTree {
                     self.write_page(parent_id, &parent_data);
                     self.free_page(leaf_id);
                 } else {
+                    if page_num_keys(&right_data) == 0 {
+                        break;
+                    }
                     let b_off = page_get_slot(&right_data, child_is_leaf, 0);
                     let (bck, bcv) = page_cell(&right_data, b_off);
+                    if bck.is_empty() {
+                        break;
+                    }
                     let bk_len = bck.len();
                     let bv_len = bcv.len();
                     let mut bk_buf = [0u8; KEY_SIZE];
@@ -1858,7 +2240,7 @@ impl BTree {
         let root_data = self.read_page(root_id);
         if !page_is_leaf(&root_data) && page_num_keys(&root_data) == 0 {
             let new_root_id = page_get_child(&root_data, 0);
-            if new_root_id != 0 {
+            if is_valid_child_id(new_root_id, root_id, self.meta.next_free_page) {
                 self.meta.root_page_id = new_root_id;
                 self.save_meta();
                 self.free_page(root_id);
@@ -1870,11 +2252,15 @@ impl BTree {
     /// form a contiguous run of non-resident page IDs (`c, c+1, c+2, ...`), and if `run_len > 1`,
     /// prefetches them in a single multi-sector NVMe read via `BufferPool::prefetch_contiguous_scan`.
     fn prefetch_child_run(&mut self, parent_id: u32, start_child_idx: usize) {
+        let next_free = self.meta.next_free_page;
+        if !is_valid_node_id(parent_id, next_free) {
+            return;
+        }
         let (first_child, run_len) = {
             let Some(data) = self.bpm.peek_resident_page(parent_id as usize) else {
                 return;
             };
-            if page_is_leaf(data) {
+            if !page_header_is_valid(data) || page_is_leaf(data) {
                 return;
             }
             let num_keys = page_num_keys(data);
@@ -1882,13 +2268,14 @@ impl BTree {
                 return;
             }
             let first = page_get_child(data, start_child_idx);
-            if first == 0 {
+            if !is_valid_child_id(first, parent_id, next_free) {
                 return;
             }
             let max_k = (num_keys + 1 - start_child_idx).min(crate::storage::DMA_BOUNCE_PAGES);
             let mut k = 1usize;
             while k < max_k {
-                if page_get_child(data, start_child_idx + k) != first + (k as u32) {
+                let cid = page_get_child(data, start_child_idx + k);
+                if cid != first + (k as u32) || !is_valid_child_id(cid, parent_id, next_free) {
                     break;
                 }
                 k += 1;
@@ -1902,17 +2289,18 @@ impl BTree {
 
     pub fn iter(&mut self, start_key: [u8; KEY_SIZE]) -> RangeIterator<'_> {
         let start_head = key_head(&start_key);
+        let next_free = self.meta.next_free_page;
         let mut stack = [(0u32, 0u16); 24];
         let mut stack_len = 0usize;
         let mut current_id = self.meta.root_page_id;
 
-        loop {
+        while is_valid_node_id(current_id, next_free) {
             let (is_leaf, lo, equal, child_id) = {
                 let guard = self
                     .bpm
                     .fetch_page_scan(current_id as usize)
                     .expect("Failed to fetch node");
-                let _ = page_ensure_soa(guard.data_cache_mut());
+                let _ = sanitize_guard(current_id, next_free, &guard);
                 let data = guard.data();
                 let is_leaf = page_is_leaf(data);
                 let (lo, equal) = page_lower_bound(data, &start_key, start_head);
@@ -1923,9 +2311,11 @@ impl BTree {
             if stack_len < stack.len() {
                 stack[stack_len] = (current_id, lo as u16);
                 stack_len += 1;
+            } else {
+                break;
             }
 
-            if is_leaf || equal {
+            if is_leaf || equal || !is_valid_child_id(child_id, current_id, next_free) {
                 break;
             } else {
                 self.prefetch_child_run(current_id, lo);
@@ -1946,8 +2336,9 @@ impl BTree {
 
     pub fn free_page_count(&mut self) -> usize {
         let mut count = 0;
+        let max_walk = self.meta.next_free_page as usize;
         let mut curr = self.meta.first_free_page;
-        while curr != 0 {
+        while curr != 0 && count < max_walk && is_valid_node_id(curr, self.meta.next_free_page) {
             count += 1;
             if let Ok(guard) = self.bpm.fetch_page_read_only(curr as usize) {
                 curr = u32::from_le_bytes(guard.data()[0..4].try_into().unwrap());
@@ -2009,44 +2400,58 @@ impl<'tree> RangeIterator<'tree> {
     /// Zero-allocation iterator step: invokes `f(&key, value_slice)` directly on the pinned
     /// 4KB page slice without allocating a `Vec<u8>` on the heap.
     pub fn next_kv_with<R>(&mut self, mut f: impl FnMut(&[u8; KEY_SIZE], &[u8]) -> R) -> Option<R> {
+        let next_free = self.tree.meta.next_free_page;
         while let Some((node_id, index)) = self.pop_stack() {
+            if !is_valid_node_id(node_id, next_free) {
+                continue;
+            }
             let step = {
                 let guard = self
                     .tree
                     .bpm
                     .fetch_page_scan(node_id as usize)
                     .expect("Failed to fetch node");
+                let _ = sanitize_guard(node_id, next_free, &guard);
                 let data = guard.data();
                 let is_leaf = page_is_leaf(data);
                 let num_keys = page_num_keys(data);
                 if index < num_keys {
                     let cell_off = page_get_slot(data, is_leaf, index);
                     let (ck, cv) = page_cell(data, cell_off);
-                    let key = expand_cell_key(ck);
                     let child = if !is_leaf {
-                        Some(page_get_child(data, index + 1))
+                        let cid = page_get_child(data, index + 1);
+                        is_valid_child_id(cid, node_id, next_free).then_some(cid)
                     } else {
                         None
                     };
-                    let out = f(&key, cv);
-                    Some((out, child))
+                    if ck.is_empty() {
+                        Some((None, child))
+                    } else {
+                        let key = expand_cell_key(ck);
+                        let out = f(&key, cv);
+                        Some((Some(out), child))
+                    }
                 } else {
                     None
                 }
             };
 
-            if let Some((out, next_child)) = step {
+            if let Some((out_opt, next_child)) = step {
                 self.push_stack(node_id, index + 1);
 
                 if let Some(mut curr_id) = next_child {
                     self.tree.prefetch_child_run(node_id, index + 1);
-                    loop {
+                    for _ in 0..24 {
+                        if !is_valid_node_id(curr_id, next_free) {
+                            break;
+                        }
                         let (is_leaf, first_child) = {
                             let guard = self
                                 .tree
                                 .bpm
                                 .fetch_page_scan(curr_id as usize)
                                 .expect("Failed to fetch node");
+                            let _ = sanitize_guard(curr_id, next_free, &guard);
                             let data = guard.data();
                             let is_leaf = page_is_leaf(data);
                             let c0 = if !is_leaf {
@@ -2057,7 +2462,7 @@ impl<'tree> RangeIterator<'tree> {
                             (is_leaf, c0)
                         };
                         self.push_stack(curr_id, 0);
-                        if is_leaf {
+                        if is_leaf || !is_valid_child_id(first_child, curr_id, next_free) {
                             break;
                         }
                         self.tree.prefetch_child_run(curr_id, 0);
@@ -2065,7 +2470,9 @@ impl<'tree> RangeIterator<'tree> {
                     }
                 }
 
-                return Some(out);
+                if let Some(out) = out_opt {
+                    return Some(out);
+                }
             }
         }
         None
@@ -2076,43 +2483,56 @@ impl<'tree> RangeIterator<'tree> {
     }
 
     pub fn next_key(&mut self) -> Option<[u8; KEY_SIZE]> {
+        let next_free = self.tree.meta.next_free_page;
         while let Some((node_id, index)) = self.pop_stack() {
-            let (key_opt, next_child) = {
+            if !is_valid_node_id(node_id, next_free) {
+                continue;
+            }
+            let step = {
                 let guard = self
                     .tree
                     .bpm
                     .fetch_page_scan(node_id as usize)
                     .expect("Failed to fetch node");
+                let _ = sanitize_guard(node_id, next_free, &guard);
                 let data = guard.data();
                 let is_leaf = page_is_leaf(data);
                 let num_keys = page_num_keys(data);
                 if index < num_keys {
                     let cell_off = page_get_slot(data, is_leaf, index);
                     let (ck, _) = page_cell(data, cell_off);
-                    let key = expand_cell_key(ck);
                     let child = if !is_leaf {
-                        Some(page_get_child(data, index + 1))
+                        let cid = page_get_child(data, index + 1);
+                        is_valid_child_id(cid, node_id, next_free).then_some(cid)
                     } else {
                         None
                     };
-                    (Some(key), child)
+                    if ck.is_empty() {
+                        Some((None, child))
+                    } else {
+                        Some((Some(expand_cell_key(ck)), child))
+                    }
                 } else {
-                    (None, None)
+                    None
                 }
             };
 
-            if let Some(key) = key_opt {
+            if let Some((key_opt, next_child)) = step {
                 self.push_stack(node_id, index + 1);
 
                 if let Some(mut curr_id) = next_child {
                     self.tree.prefetch_child_run(node_id, index + 1);
-                    loop {
+                    for _ in 0..24 {
+                        if !is_valid_node_id(curr_id, next_free) {
+                            break;
+                        }
                         let (is_leaf, first_child) = {
                             let guard = self
                                 .tree
                                 .bpm
                                 .fetch_page_scan(curr_id as usize)
                                 .expect("Failed to fetch node");
+                            let _ = sanitize_guard(curr_id, next_free, &guard);
                             let data = guard.data();
                             let is_leaf = page_is_leaf(data);
                             let c0 = if !is_leaf {
@@ -2123,7 +2543,7 @@ impl<'tree> RangeIterator<'tree> {
                             (is_leaf, c0)
                         };
                         self.push_stack(curr_id, 0);
-                        if is_leaf {
+                        if is_leaf || !is_valid_child_id(first_child, curr_id, next_free) {
                             break;
                         }
                         self.tree.prefetch_child_run(curr_id, 0);
@@ -2131,7 +2551,9 @@ impl<'tree> RangeIterator<'tree> {
                     }
                 }
 
-                return Some(key);
+                if let Some(key) = key_opt {
+                    return Some(key);
+                }
             }
         }
         None

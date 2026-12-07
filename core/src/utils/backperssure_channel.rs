@@ -12,6 +12,7 @@ pub struct BackpressureSender<T> {
     queue_size: Arc<AtomicI32>,
     waker: Arc<Mutex<Option<Waker>>>,
     has_waker: Arc<AtomicBool>,
+    soft_limit: usize,
     hard_limit: usize,
 }
  
@@ -51,6 +52,7 @@ pub fn backpressure_channel<T>(
         queue_size: Arc::clone(&queue_size),
         waker: Arc::clone(&waker),
         has_waker: Arc::clone(&has_waker),
+        soft_limit,
         hard_limit,
     };
  
@@ -91,6 +93,24 @@ impl<T> BackpressureSender<T> {
         self.send(t)
     }
 
+    /// Enqueues a critical control/lifecycle event without dropping at `hard_limit` so quorum
+    /// confirmations and cooldown recovery signals can never be lost during event bursts.
+    pub fn send_guaranteed(&self, t: T) {
+        let was_empty;
+        {
+            let mut q = self.queue.lock();
+            was_empty = q.is_empty();
+            q.push_back(t);
+            self.queue_size.fetch_add(1, Ordering::Release);
+        }
+        if was_empty || self.has_waker.load(Ordering::Acquire) {
+            if let Some(w) = self.waker.lock().take() {
+                self.has_waker.store(false, Ordering::Release);
+                w.wake();
+            }
+        }
+    }
+
     pub fn len(&self) -> usize {
         let len = self.queue_size.load(Ordering::Relaxed);
         max(len, 0) as usize
@@ -98,6 +118,10 @@ impl<T> BackpressureSender<T> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub fn soft_limit(&self) -> usize {
+        self.soft_limit
     }
 }
 
@@ -217,6 +241,7 @@ impl<T> Clone for BackpressureSender<T> {
             queue_size: Arc::clone(&self.queue_size),
             waker: Arc::clone(&self.waker),
             has_waker: Arc::clone(&self.has_waker),
+            soft_limit: self.soft_limit,
             hard_limit: self.hard_limit,
         }
     }

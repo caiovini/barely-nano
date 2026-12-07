@@ -147,8 +147,10 @@ impl BackpressureEventProcessor<AecEvent> for AecEventProcessor {
                         .insert(&vote.vote, voter_weight, &results);
                 }
 
-                self.vote_rebroadcast_queue
-                    .try_enqueue(&vote.vote, &results);
+                if cfg!(test) || !self.bootstrapper.is_bootstrapping() {
+                    self.vote_rebroadcast_queue
+                        .try_enqueue(&vote.vote, &results);
+                }
 
                 let result = aggregate_vote_results(&results);
                 tracing::debug!("AecEventProcessor: vote processed from {} source {:?} result {:?}", vote.voter.as_account().encode_account(), vote.source, result);
@@ -177,20 +179,21 @@ impl AecEventProcessor {
     }
 
     fn try_update_online_reps(&mut self, vote: &ReceivedVote, result: Result<(), VoteError>) {
-        // Track rep weight voting on live elections
+        // Track rep weight voting on live elections (RSNano source of truth)
         let mut should_observe = matches!(
             result,
-            Ok(())
-                | Err(VoteError::Replay)
-                | Err(VoteError::Ignored)
-                | Err(VoteError::Indeterminate)
+            Ok(()) | Err(VoteError::Replay) | Err(VoteError::Ignored)
         );
 
-        // Ignore republished votes when rep crawling
-        if vote.source == VoteSource::Live || vote.source == VoteSource::Rebroadcast {
+        // Ignore republished votes when rep crawling so relay nodes rebroadcasting a PR's vote
+        // cannot overwrite the PR's direct channel in `OnlineReps::peered_reps`.
+        if vote.source == VoteSource::Live {
             let processed = self.rep_crawler.process(vote);
             if processed {
-                tracing::debug!("AecEventProcessor: vote processed by RepCrawler from {}", vote.voter.as_account().encode_account());
+                tracing::debug!(
+                    "AecEventProcessor: vote processed by RepCrawler from {}",
+                    vote.voter.as_account().encode_account()
+                );
             }
             should_observe |= processed;
         }

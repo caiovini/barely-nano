@@ -59,6 +59,83 @@ impl FrontierRequester {
             count: FrontiersReqPayload::MAX_FRONTIERS,
         })
     }
+
+    pub(crate) fn poll_step(
+        &mut self,
+        state_mutex: &spin::Mutex<BootstrapState>,
+        now: Timestamp,
+    ) -> PollResult<AscPullQuerySpec> {
+        loop {
+            match self.state {
+                FrontierState::Initial => {
+                    self.stats
+                        .inc(StatType::Bootstrap, DetailType::LoopFrontiers);
+                    self.state = FrontierState::WaitAckProcessor;
+                }
+                FrontierState::WaitAckProcessor => {
+                    let can_proceed = {
+                        let boot_state = state_mutex.lock();
+                        #[cfg(not(test))]
+                        let should_pause_for_dependencies =
+                            boot_state.candidate_accounts.priority_len() >= 512;
+                        #[cfg(test)]
+                        let should_pause_for_dependencies = false;
+                        !boot_state.frontier_ack_processor_busy && !should_pause_for_dependencies
+                    };
+                    if can_proceed {
+                        self.state = FrontierState::WaitLimiter;
+                    } else {
+                        self.stats
+                            .inc(StatType::BootstrapFrontierScan, DetailType::WaitAckProcessor);
+                        return PollResult::Wait;
+                    }
+                }
+                FrontierState::WaitLimiter => {
+                    if self.frontiers_limiter.try_consume(1, now) {
+                        self.state = FrontierState::WaitChannel;
+                    } else {
+                        self.stats
+                            .inc(StatType::BootstrapFrontierScan, DetailType::WaitLimiter);
+                        return PollResult::Wait;
+                    }
+                }
+                FrontierState::WaitChannel => {
+                    match self.channel_waiter.poll_unlocked(state_mutex, now) {
+                        PollResult::Wait => {
+                            self.stats
+                                .inc(StatType::BootstrapFrontierScan, DetailType::WaitChannel);
+                            return PollResult::Wait;
+                        }
+                        PollResult::Progress => continue,
+                        PollResult::Finished(channel) => {
+                            self.state = FrontierState::WaitFrontier(channel);
+                        }
+                    }
+                }
+                FrontierState::WaitFrontier(ref channel) => {
+                    let now = self.clock.now();
+                    let mut boot_state = state_mutex.lock();
+                    let start = boot_state.frontier_scan.next(now);
+                    if !start.is_zero() {
+                        self.stats
+                            .inc(StatType::BootstrapNext, DetailType::NextFrontier);
+                        let spec = Self::create_query_spec(channel, start);
+                        self.state = FrontierState::Initial;
+                        return PollResult::Finished(spec);
+                    } else {
+                        self.stats
+                            .inc(StatType::BootstrapFrontierScan, DetailType::NextNone);
+                        #[cfg(not(test))]
+                        if !channel.is_alive() {
+                            boot_state.scoring.request_finished(channel.channel_id());
+                            self.state = FrontierState::Initial;
+                        }
+                        return PollResult::Wait;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl BootstrapPromise<AscPullQuerySpec> for FrontierRequester {

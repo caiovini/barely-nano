@@ -4,7 +4,7 @@ use spin::Mutex;
 
 use rsnano_core::{
     utils::{ContainerInfo, ContainerInfoProvider},
-    BlockHash, VoteSource,
+    BlockHash,
 };
 use rsnano_stats::{DetailType, StatType, Stats};
 
@@ -49,10 +49,11 @@ impl VoteCacheProcessor {
     }
 
     pub fn run_once(&self) -> bool {
+        const MAX_TRIGGER_BATCH: usize = 64;
         if self.is_empty_relaxed() {
             return false;
         }
-        let triggered = {
+        let triggered: VecDeque<BlockHash> = {
             let Some(mut state) = self.state.try_lock() else {
                 return false;
             };
@@ -61,11 +62,11 @@ impl VoteCacheProcessor {
                     .store(0, core::sync::atomic::Ordering::Relaxed);
                 return false;
             }
-            let mut triggered = VecDeque::new();
-            core::mem::swap(&mut triggered, &mut state.triggered);
+            let n = state.triggered.len().min(MAX_TRIGGER_BATCH);
+            let chunk: VecDeque<BlockHash> = state.triggered.drain(..n).collect();
             self.pending_count
-                .store(0, core::sync::atomic::Ordering::Relaxed);
-            triggered
+                .store(state.triggered.len(), core::sync::atomic::Ordering::Release);
+            chunk
         };
 
         let hashes: HashSet<BlockHash> = triggered.into_iter().collect();
@@ -76,11 +77,15 @@ impl VoteCacheProcessor {
             hashes.len() as u64,
         );
 
+        let on_hart0 = kernel_common::uart::current_hart_id() == 0;
         for hash in hashes {
             let cached = self.vote_cache.lock().find(&hash);
-            for cached_vote in cached {
-                self.vote_queue
-                    .enqueue(cached_vote, None, VoteSource::Cache, Some(hash));
+            if !cached.is_empty() {
+                self.vote_queue.enqueue_cached_batch(&cached, hash);
+            }
+            if on_hart0 {
+                let now = kernel_common::clint::mtime();
+                kernel_common::watchdog::heartbeat_hart0(now);
             }
         }
         true

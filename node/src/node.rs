@@ -765,6 +765,7 @@ impl Node {
         {
             let mut guard = aec_ticker.lock();
             guard.add_plugin(ConfirmationSolicitorPlugin {
+                bootstrapper: bootstrapper.clone(),
                 message_flooder: message_flooder.clone(),
                 online_reps: online_reps.clone(),
                 winner_block_broadcaster: winner_block_broadcaster.clone(),

@@ -83,6 +83,7 @@ pub struct FrameMeta {
     pub gen: u64,
     pub is_dirty: bool,
     pub in_dirty_list: bool,
+    pub validated: bool,
     pub ref_count: u8,
 }
 
@@ -94,6 +95,7 @@ impl FrameMeta {
             gen: 0,
             is_dirty: false,
             in_dirty_list: false,
+            validated: false,
             ref_count: 0,
         }
     }
@@ -149,6 +151,18 @@ pub static SHARD_URGENT: [core::sync::atomic::AtomicBool; crate::storage::SHARD_
 /// in `O(1)` without re-acquiring any `SHARDS[i]` spinlocks.
 pub static SHARD_WATERMARK: [core::sync::atomic::AtomicBool; crate::storage::SHARD_COUNT] =
     [const { core::sync::atomic::AtomicBool::new(false) }; crate::storage::SHARD_COUNT];
+
+/// Lock-free sum of dirty frames across all ledger shards.
+#[inline]
+pub fn total_dirty_est() -> usize {
+    let mut sum = 0usize;
+    let mut i = 0usize;
+    while i < crate::storage::SHARD_COUNT {
+        sum = sum.saturating_add(SHARD_DIRTY_EST[i].load(Ordering::Relaxed));
+        i += 1;
+    }
+    sum
+}
 
 /// A dirty page captured for a WAL checkpoint.
 pub struct DirtyPage {
@@ -227,6 +241,18 @@ impl PageGuard {
         self.is_dirty = true;
         // SAFETY: Caller holds the shard's `ShardMutex`, granting exclusive access to the frame.
         unsafe { &mut *self.data_ptr }
+    }
+
+    #[inline]
+    pub fn is_validated(&self) -> bool {
+        // SAFETY: Caller holds the shard's `ShardMutex` and `self.bpm` is valid for the guard lifetime.
+        unsafe { (*self.bpm).frame_is_validated(self.frame_id) }
+    }
+
+    #[inline]
+    pub fn mark_validated(&self) {
+        // SAFETY: Caller holds the shard's `ShardMutex` and `self.bpm` is valid for the guard lifetime.
+        unsafe { (*self.bpm).frame_mark_validated(self.frame_id) }
     }
 }
 
@@ -395,6 +421,30 @@ impl BufferPool {
     pub fn needs_urgent_checkpoint(&self) -> bool {
         let margin = self.urgent_margin();
         margin > 0 && self.max_frames.saturating_sub(self.dirty_count) <= margin
+    }
+
+    #[inline]
+    pub fn frame_is_validated(&self, frame_id: usize) -> bool {
+        self.meta[frame_id].validated
+    }
+
+    #[inline]
+    pub fn frame_mark_validated(&mut self, frame_id: usize) {
+        self.meta[frame_id].validated = true;
+    }
+
+    /// Drops all cached frames and dirty tracking in RAM without writing to NVMe (used by `BTree::wipe`).
+    pub fn reset_all(&mut self) {
+        for chunk in self.page_to_frame.iter_mut().flatten() {
+            chunk.fill(u32::MAX);
+        }
+        self.meta.clear();
+        self.free_list.clear();
+        self.dirty_frames.clear();
+        self.dirty_count = 0;
+        self.dirty_cursor = 0;
+        self.clock_hand = 0;
+        self.publish_dirty_est();
     }
 
     #[inline]
@@ -868,6 +918,7 @@ impl BufferPool {
 
     fn claim_victim_frame(&mut self) -> Result<usize, crate::storage::StorageError> {
         if let Some(fid) = self.free_list.pop() {
+            self.meta[fid].validated = false;
             Ok(fid)
         } else if self.meta.len() < self.target_frames {
             let fid = self.meta.len();
@@ -912,6 +963,7 @@ impl BufferPool {
                 if let Some(old_pid) = self.meta[fid].page_id() {
                     self.set_page_frame(old_pid, u32::MAX);
                 }
+                self.meta[fid].validated = false;
                 Ok(fid)
             } else {
                 if self.meta.len() >= self.max_frames {

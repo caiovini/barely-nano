@@ -165,6 +165,9 @@ impl DeadChannelCleanupStep for InboundMessageQueueCleanup {
         for channel_id in dead_channel_ids {
             guard.queue.remove(channel_id);
         }
+        self.0
+            .pending_count
+            .store(guard.queue.len(), Ordering::Release);
     }
 }
 

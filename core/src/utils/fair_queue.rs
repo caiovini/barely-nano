@@ -1,8 +1,8 @@
 use core::{
     cmp::min,
-    ops::RangeBounds,
+    ops::{Bound, RangeBounds},
 };
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::boxed::Box;
 use hashbrown::HashMap;
 use core::hash::Hash;
@@ -15,6 +15,7 @@ where
     S: Ord + Copy,
 {
     queues: BTreeMap<S, Entry<T>>,
+    non_empty: BTreeSet<S>,
     current_queue_key: Option<S>,
     max_size_query: Box<dyn Fn(&S) -> usize + Send + Sync>,
     priority_query: Box<dyn Fn(&S) -> usize + Send + Sync>,
@@ -32,6 +33,7 @@ where
     ) -> Self {
         Self {
             queues: BTreeMap::new(),
+            non_empty: BTreeSet::new(),
             current_queue_key: None,
             counter: 0,
             total_len: 0,
@@ -86,6 +88,9 @@ where
 
     pub fn clear(&mut self) {
         self.queues.clear();
+        self.non_empty.clear();
+        self.current_queue_key = None;
+        self.counter = 0;
         self.total_len = 0;
     }
 
@@ -93,13 +98,17 @@ where
     /// item will be dropped if the queue is full
     /// @return true if added, false if dropped
     pub fn push(&mut self, source: S, item: T) -> bool {
-        let entry = self.queues.entry(source.clone()).or_insert_with(|| {
+        let entry = self.queues.entry(source).or_insert_with(|| {
             let max_size = (self.max_size_query)(&source);
             let priority = (self.priority_query)(&source);
             Entry::new(max_size, priority)
         });
+        let was_empty = entry.is_empty();
         let added = entry.push(item);
         if added {
+            if was_empty {
+                self.non_empty.insert(source);
+            }
             self.total_len += 1;
         }
         added
@@ -114,11 +123,15 @@ where
             self.seek_next();
         }
 
-        let it = self.current_queue_key.as_ref()?;
-        let queue = self.queues.get_mut(it).unwrap();
+        let key = *self.current_queue_key.as_ref()?;
+        let queue = self.queues.get_mut(&key)?;
+        let item = queue.pop()?;
+        if queue.is_empty() {
+            self.non_empty.remove(&key);
+        }
         self.counter += 1;
         self.total_len -= 1;
-        Some((it.clone(), queue.pop().unwrap()))
+        Some((key, item))
     }
 
     fn should_seek(&self) -> bool {
@@ -149,9 +162,12 @@ where
     }
 
     pub fn remove(&mut self, key: &S) -> Option<VecDeque<T>> {
+        self.non_empty.remove(key);
         if let Some(removed) = self.queues.remove(key) {
             self.total_len -= removed.len();
-            self.current_queue_key = None;
+            if self.current_queue_key.as_ref() == Some(key) {
+                self.current_queue_key = None;
+            }
             Some(removed.requests)
         } else {
             None
@@ -211,29 +227,20 @@ where
 
     fn seek_next(&mut self) {
         self.counter = 0;
-        //TODO unwraps and inefficient access!
-        //TODO Endless loop if everything is empty!
-        loop {
-            if let Some(current) = self.current_queue_key.take() {
-                let mut it = self.queues.range(current..);
-                if let Some(_) = it.next() {
-                    self.current_queue_key = it.next().map(|(k, _)| k.clone());
-                }
-            }
-
-            if self.current_queue_key.is_none() {
-                self.current_queue_key = Some(self.queues.first_key_value().unwrap().0.clone());
-            }
-
-            if !self
-                .queues
-                .get(self.current_queue_key.as_ref().unwrap())
-                .unwrap()
-                .is_empty()
-            {
-                break;
-            }
+        if self.non_empty.is_empty() {
+            self.current_queue_key = None;
+            return;
         }
+        let next_key = match self.current_queue_key.take() {
+            Some(current) => self
+                .non_empty
+                .range((Bound::Excluded(current), Bound::Unbounded))
+                .next()
+                .or_else(|| self.non_empty.first())
+                .copied(),
+            None => self.non_empty.first().copied(),
+        };
+        self.current_queue_key = next_key;
     }
 }
 
@@ -437,5 +444,25 @@ mod tests {
         queue.push(7, "x");
 
         assert_eq!(queue.sum_queue_len(4..=6), 5);
+    }
+
+    #[test]
+    fn sparse_non_empty_seek_skips_hundreds_of_empty_sources() {
+        let mut queue: FairQueue<usize, usize> = FairQueue::new(|_| 16, |_| 1);
+        for src in 0..512 {
+            assert!(queue.push(src, src));
+            assert_eq!(queue.next(), Some((src, src)));
+        }
+        assert!(queue.is_empty());
+        assert_eq!(queue.queues_len(), 512);
+        assert_eq!(queue.next(), None);
+
+        queue.push(10, 100);
+        queue.push(500, 5000);
+        queue.push(10, 101);
+        assert_eq!(queue.next(), Some((10, 100)));
+        assert_eq!(queue.next(), Some((500, 5000)));
+        assert_eq!(queue.next(), Some((10, 101)));
+        assert_eq!(queue.next(), None);
     }
 }

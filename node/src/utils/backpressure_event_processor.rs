@@ -30,12 +30,22 @@ pub(crate) fn spawn_backpressure_processor<T, I>(
                 previous_cooldown_state = current_cooldown;
             }
 
-            let batch_limit = if current_cooldown { 128 } else { 64 };
+            let batch_limit = if current_cooldown { 64 } else { 16 };
+            let slice_start = kernel_common::clint::mtime();
+            let slice_budget = kernel_common::clint::FREQ / 200; // 5 ms cooperative slice
+            let on_hart0 = kernel_common::uart::current_hart_id() == 0;
             let mut processed = 0usize;
             while processed < batch_limit {
                 if let Ok(event) = receiver.try_recv() {
                     processor.process(event);
                     processed += 1;
+                    let now = kernel_common::clint::mtime();
+                    if on_hart0 {
+                        kernel_common::watchdog::heartbeat_hart0(now);
+                    }
+                    if now.wrapping_sub(slice_start) >= slice_budget {
+                        break;
+                    }
                 } else {
                     break;
                 }

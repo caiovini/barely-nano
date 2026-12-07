@@ -151,7 +151,7 @@ impl TcpNetworkAdapter {
                                 break;
                             }
                             ReceiveResult::Pause => loop {
-                                async_rt::sleep(core::time::Duration::from_micros(100)).await;
+                                async_rt::sleep(core::time::Duration::from_millis(5)).await;
                                 if channel_l.is_cancelled() {
                                     break;
                                 }

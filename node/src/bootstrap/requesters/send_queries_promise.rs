@@ -4,6 +4,7 @@ use crate::bootstrap::{AscPullQuerySpec, PollResult};
 use rsnano_nullable_clock::Timestamp;
 
 /// Promise for sending AscPullReq queries
+#[allow(dead_code)]
 pub(crate) struct SendQueriesPromise<T>
 where
     T: BootstrapPromise<AscPullQuerySpec>,
@@ -12,6 +13,7 @@ where
     sender: QuerySender,
 }
 
+#[allow(dead_code)]
 impl<T> SendQueriesPromise<T>
 where
     T: BootstrapPromise<AscPullQuerySpec>,

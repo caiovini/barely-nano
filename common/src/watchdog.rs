@@ -25,6 +25,8 @@ static HART0_LAST_HEARTBEAT_MTIME: AtomicU64 = AtomicU64::new(0);
 static FATAL_STALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 #[cfg(target_arch = "riscv64")]
 static WDT_STATUS: AtomicU8 = AtomicU8::new(2); // 2 = APB clock-gated on SpacemiT K3 (P1 PMIC WDT handled via I2C8)
+#[cfg(target_arch = "riscv64")]
+static STALL_REPORTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_arch = "riscv64")]
 #[inline]
@@ -69,13 +71,32 @@ pub fn kick() {
         }
         let now = crate::clint::mtime();
         let last_h6 = HART6_LAST_HEARTBEAT_MTIME.load(Ordering::Relaxed);
-        if last_h6 != 0 && now.saturating_sub(last_h6) > 60 * crate::clint::FREQ {
-            return;
-        }
+        let h6_stalled = last_h6 != 0 && now.saturating_sub(last_h6) > 60 * crate::clint::FREQ;
         let last_h0 = HART0_LAST_HEARTBEAT_MTIME.load(Ordering::Relaxed);
-        if last_h0 != 0 && now.saturating_sub(last_h0) > 60 * crate::clint::FREQ {
+        let h0_stalled = last_h0 != 0 && now.saturating_sub(last_h0) > 60 * crate::clint::FREQ;
+        if h6_stalled || h0_stalled {
+            if !STALL_REPORTED.swap(true, Ordering::Relaxed) {
+                let h6_age_s = if last_h6 == 0 {
+                    0
+                } else {
+                    (now.saturating_sub(last_h6) / crate::clint::FREQ) as usize
+                };
+                let h0_age_s = if last_h0 == 0 {
+                    0
+                } else {
+                    (now.saturating_sub(last_h0) / crate::clint::FREQ) as usize
+                };
+                crate::uart::print_no_lock(b"\n[WDT] Heartbeat stall >60s (withholding kick): h6_age_s=");
+                crate::uart::print_usize_no_lock(h6_age_s);
+                crate::uart::print_no_lock(b" h0_age_s=");
+                crate::uart::print_usize_no_lock(h0_age_s);
+                crate::uart::print_no_lock(b" observer_hart=");
+                crate::uart::print_usize_no_lock(crate::uart::current_hart_id());
+                crate::uart::print_no_lock(b"\n");
+            }
             return;
         }
+        STALL_REPORTED.store(false, Ordering::Relaxed);
         unsafe {
             let base = WDT_BASE as *mut u32;
 
@@ -118,6 +139,7 @@ pub fn enable() {
     #[cfg(target_arch = "riscv64")]
     {
         let now = crate::clint::mtime();
+        STALL_REPORTED.store(false, Ordering::Relaxed);
         HART6_LAST_HEARTBEAT_MTIME.store(now, Ordering::Relaxed);
         HART0_LAST_HEARTBEAT_MTIME.store(now, Ordering::Relaxed);
         if !wdt_accessible() {
