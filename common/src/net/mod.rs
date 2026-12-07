@@ -8,13 +8,18 @@ use spin::Mutex;
 
 pub static NET: Mutex<Option<NetworkContext<'static>>> = Mutex::new(None);
 pub static HART1_WANTS_NET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static NET_WORKERS_WAITING: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 pub fn lock_net_worker() -> spin::MutexGuard<'static, Option<NetworkContext<'static>>> {
-    while HART1_WANTS_NET.load(core::sync::atomic::Ordering::Relaxed) {
+    NET_WORKERS_WAITING.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+    while HART1_WANTS_NET.load(core::sync::atomic::Ordering::Acquire) {
         core::hint::spin_loop();
     }
-    NET.lock()
+    let guard = NET.lock();
+    NET_WORKERS_WAITING.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    guard
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -265,14 +270,15 @@ impl<'a> NetworkContext<'a> {
     }
 }
 
-pub async fn resolve(name: &str) -> Result<alloc::vec::Vec<IpAddress>, ()> {
+async fn resolve_once(name: &str, timeout: core::time::Duration) -> Result<alloc::vec::Vec<IpAddress>, ()> {
     use core::future::{poll_fn, Future};
     use core::task::Poll;
 
     let handle = {
         if let Some(ref mut ctx) = *lock_net_worker() {
             let dns_socket = ctx.sockets.get_mut::<DnsSocket>(ctx.dns_handle);
-            dns_socket.start_query(ctx.iface.context(), name, smoltcp::wire::DnsQueryType::A)
+            dns_socket
+                .start_query(ctx.iface.context(), name, smoltcp::wire::DnsQueryType::A)
                 .map_err(|_| ())?
         } else {
             return Err(());
@@ -297,7 +303,7 @@ pub async fn resolve(name: &str) -> Result<alloc::vec::Vec<IpAddress>, ()> {
 
     let done = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
     let _guard = QueryGuard { handle, done: done.clone() };
-    let mut timeout_fut = core::pin::pin!(crate::async_rt::sleep(core::time::Duration::from_secs(5)));
+    let mut timeout_fut = core::pin::pin!(crate::async_rt::sleep(timeout));
 
     poll_fn(move |cx| {
         if let Poll::Ready(()) = timeout_fut.as_mut().poll(cx) {
@@ -324,7 +330,27 @@ pub async fn resolve(name: &str) -> Result<alloc::vec::Vec<IpAddress>, ()> {
             done.store(true, core::sync::atomic::Ordering::SeqCst);
             Poll::Ready(Err(()))
         }
-    }).await
+    })
+    .await
+}
+
+pub async fn resolve(name: &str) -> Result<alloc::vec::Vec<IpAddress>, ()> {
+    if let Ok(addrs) = resolve_once(name, core::time::Duration::from_secs(3)).await {
+        return Ok(addrs);
+    }
+
+    // Fallback to public DNS (1.1.1.1) if the configured LAN resolver is unreachable (e.g. direct
+    // host-to-board Ethernet link where the LAN router drops non-subnet UDP DNS queries).
+    let cfg_dns = get_net_config().dns_server;
+    if cfg_dns != [1, 1, 1, 1] {
+        if let Some(ref mut ctx) = *lock_net_worker() {
+            let dns_socket = ctx.sockets.get_mut::<DnsSocket>(ctx.dns_handle);
+            dns_socket.update_servers(&[smoltcp::wire::Ipv4Address::new(1, 1, 1, 1).into()]);
+        }
+        return resolve_once(name, core::time::Duration::from_secs(3)).await;
+    }
+
+    Err(())
 }
 
 pub fn initialize_net() {

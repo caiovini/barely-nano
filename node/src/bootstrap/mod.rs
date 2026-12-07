@@ -17,10 +17,12 @@ use rsnano_messages::{AscPullReqType, FrontiersReqPayload, HashType};
 use rsnano_network::Channel;
 use rsnano_nullable_clock::Timestamp;
 
+#[allow(dead_code)]
 pub(crate) trait BootstrapPromise<T> {
     fn poll(&mut self, state: &mut state::BootstrapState, now: Timestamp) -> PollResult<T>;
 }
 
+#[allow(dead_code)]
 pub(crate) enum PollResult<T> {
     Progress,
     Wait,

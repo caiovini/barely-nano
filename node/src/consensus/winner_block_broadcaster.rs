@@ -51,6 +51,12 @@ impl WinnerBlockBroadcaster {
         self.broadcast_listener.track()
     }
 
+    #[inline]
+    pub fn can_broadcast_now(&self, winner_hash: &BlockHash) -> bool {
+        let now = self.clock.now();
+        self.broadcast_tracker.should_broadcast(now, winner_hash)
+    }
+
     pub fn try_broadcast_winner(
         &mut self,
         winner_block: &Block,

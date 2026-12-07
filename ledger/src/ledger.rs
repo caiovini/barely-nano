@@ -5973,4 +5973,237 @@ mod slotted_btree_tests {
             *kernel_common::storage::SHARDS[i].lock() = None;
         }
     }
+
+    #[test]
+    fn btree_delete_slow_mixed_size_cells_never_overflows_internal_directory() {
+        use alloc::collections::BTreeMap;
+        use kernel_common::storage::btree::{KEY_SIZE, VALUE_SIZE};
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(32)));
+        let pool = BufferPool::new(storage, 256, 1);
+        let mut tree = BTree::new(pool);
+        let mut model: BTreeMap<[u8; KEY_SIZE], alloc::vec::Vec<u8>> = BTreeMap::new();
+
+        // Alternate tiny 33B+8B entries and maximum-size 65B+272B entries so internal separators
+        // frequently hold tiny cells whose predecessor / sibling-rotation replacements are 272B.
+        for idx in 0..1200u32 {
+            let mut k = [0u8; KEY_SIZE];
+            k[0] = 2;
+            let mixed = (idx.wrapping_mul(0x9E37_79B9)) ^ (idx << 11);
+            k[1..5].copy_from_slice(&mixed.to_be_bytes());
+            k[5..9].copy_from_slice(&idx.to_be_bytes());
+            let val = if idx % 3 == 0 {
+                alloc::vec![(idx & 0xFF) as u8; 8]
+            } else {
+                k[33..65].fill(0x5A);
+                let mut v = alloc::vec![0u8; VALUE_SIZE];
+                v[0..4].copy_from_slice(&idx.to_le_bytes());
+                v[VALUE_SIZE - 4..VALUE_SIZE].copy_from_slice(&(!idx).to_le_bytes());
+                v
+            };
+            tree.insert(k, &val);
+            model.insert(k, val);
+        }
+
+        // Delete 900 entries in pseudo-random order to stress internal-key predecessor replacement,
+        // proactive ancestor splitting, sibling rotation, and node merges.
+        let keys: alloc::vec::Vec<[u8; KEY_SIZE]> = model.keys().copied().collect();
+        for step in 0..900usize {
+            let k = keys[(step * 173 + 19) % keys.len()];
+            if model.remove(&k).is_some() {
+                tree.delete(k);
+                assert_eq!(tree.search(&k), None);
+            }
+        }
+
+        // Verify 100% parity between surviving B-Tree entries and reference BTreeMap.
+        let mut scanned = 0usize;
+        {
+            let mut it = tree.iter([0u8; KEY_SIZE]);
+            let mut prev_k: Option<[u8; KEY_SIZE]> = None;
+            while let Some((k, v)) = it.next_kv() {
+                if let Some(pk) = prev_k {
+                    assert!(pk < k, "B-Tree iteration order violated");
+                }
+                prev_k = Some(k);
+                assert_eq!(model.get(&k), Some(&v));
+                scanned += 1;
+            }
+        }
+        assert_eq!(scanned, model.len());
+        for (k, v) in &model {
+            assert_eq!(tree.search(k).as_ref(), Some(v));
+        }
+    }
+
+    #[test]
+    fn btree_torn_zero_sector_and_page_zero_child_quarantine_and_self_heal_without_panic() {
+        use kernel_common::storage::btree::KEY_SIZE;
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(32)));
+        let base_page = 1usize;
+
+        let make_key = |idx: u32| -> [u8; KEY_SIZE] {
+            let mut k = [0u8; KEY_SIZE];
+            k[0] = 1;
+            k[1..5].copy_from_slice(&idx.to_be_bytes());
+            k
+        };
+
+        // Build a multi-level B-Tree on disk and flush it.
+        {
+            let pool = BufferPool::new(storage.clone(), 128, base_page);
+            let mut tree = BTree::new(pool);
+            for idx in 0..160u32 {
+                let val = [idx as u8; 200];
+                tree.insert(make_key(idx), &val);
+            }
+            tree.flush().unwrap();
+        }
+
+        // Simulate the exact `orpi.log` torn-reboot condition on raw disk:
+        // 1. Set Page 0 `MetaData.next_free_page = 4224` (`0x1080`) so `data[8..10] == 4224`
+        //    (which previously panicked at `btree.rs:252` with `range start index 4227 out of range`).
+        // 2. Corrupt the root internal node's `child[0]` to `0` (`Page 0`) and overwrite `child[1]`'s
+        //    target page on disk with all zeros `[0u8; 4096]` (an unflushed sector).
+        let root_id = {
+            let mut meta_page = [0u8; 4096];
+            storage.lock().read_block(base_page, &mut meta_page).unwrap();
+            let root = u32::from_le_bytes(meta_page[4..8].try_into().unwrap());
+            meta_page[8..12].copy_from_slice(&4224u32.to_le_bytes());
+            storage.lock().write_block(base_page, &meta_page).unwrap();
+            root
+        };
+        assert!(root_id >= 1);
+        {
+            let mut root_page = [0u8; 4096];
+            storage
+                .lock()
+                .read_block(base_page + root_id as usize, &mut root_page)
+                .unwrap();
+            assert_eq!(root_page[0], 0, "Expected multi-level internal root");
+            let child1 = u32::from_le_bytes(root_page[14..18].try_into().unwrap());
+            assert!(child1 >= 1);
+            // Set `child[0] = 0` (`Page 0`!) and wipe `child[1]` on disk to `[0u8; 4096]`.
+            root_page[8..12].copy_from_slice(&0u32.to_le_bytes());
+            // Clear `PAGE_FLAG_SOA` on root too so `page_ensure_soa` is exercised on remount.
+            root_page[7] = 0;
+            storage
+                .lock()
+                .write_block(base_page + root_id as usize, &root_page)
+                .unwrap();
+            let zero_page = [0u8; 4096];
+            storage
+                .lock()
+                .write_block(base_page + child1 as usize, &zero_page)
+                .unwrap();
+        }
+
+        // Remount B-Tree from the damaged disk and exercise every read, scan, delete, and insert path.
+        let pool = BufferPool::new(storage.clone(), 128, base_page);
+        let mut tree = BTree::new(pool);
+
+        // Searches and lower-bound queries into `child[0] == 0` and zeroed `child[1]` must not panic.
+        let _ = tree.search(&make_key(0));
+        let _ = tree.search(&make_key(25));
+        let _ = tree.first_key_from(&make_key(0));
+        assert!(!tree.update_compact_successor_32(&make_key(0), &[0x11; 32]));
+
+        // Full range iteration must skip the broken links and still visit surviving upper subtrees!
+        let mut surviving = 0usize;
+        let mut it = tree.iter([0u8; KEY_SIZE]);
+        while let Some((k, _)) = it.next_kv() {
+            assert_eq!(k[0], 1);
+            surviving += 1;
+        }
+        assert!(surviving > 0, "RangeIterator must continue past broken child subtrees");
+
+        // Deleting in damaged subtrees and deleting an internal separator must not panic.
+        tree.delete(make_key(0));
+        tree.delete(make_key(25));
+
+        // Inserting into the dangling `child[0] == 0` subtree must self-heal by allocating a new
+        // leaf rather than corrupting Page 0 (`MetaData`).
+        assert!(tree.insert(make_key(0), &[0xAB; 64]));
+        assert_eq!(tree.search(&make_key(0)).as_deref(), Some(&[0xAB; 64][..]));
+
+        // Verify Page 0 `MetaData` magic is untouched after healing & flushing.
+        tree.flush().unwrap();
+        let mut meta_after = [0u8; 4096];
+        storage
+            .lock()
+            .read_block(base_page, &mut meta_after)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(meta_after[0..4].try_into().unwrap()),
+            0xBEEFCB03
+        );
+    }
+
+    #[test]
+    fn wal_streaming_recovery_and_leaf_first_checkpoint_preserve_btree_integrity() {
+        use kernel_common::storage::btree::KEY_SIZE;
+        use kernel_common::storage::{bpm, wal, GLOBAL_STORAGE, SHARDS, SHARD_COUNT};
+
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        *GLOBAL_STORAGE.lock() = Some(storage.clone());
+
+        for i in 0..SHARD_COUNT {
+            let mut pool = BufferPool::new(storage.clone(), 64, 1 + i * 256);
+            pool.set_shard_index(i);
+            *SHARDS[i].lock() = Some(BTree::new(pool));
+        }
+        // Use a compact WAL area (`area_pages = 160`, `half_max = 70`) so `> 140` dirty pages
+        // exercises `write_large_atomic_batch` + multi-chunk streaming `wal::recover`.
+        wal::init(4200, 160, 7);
+
+        let make_key = |shard: usize, idx: u32| -> [u8; KEY_SIZE] {
+            let mut k = [0u8; KEY_SIZE];
+            k[0] = 2;
+            k[1] = ((shard as u8) << 4) | ((idx >> 8) as u8 & 0x0F);
+            k[2..6].copy_from_slice(&idx.to_be_bytes());
+            k
+        };
+
+        for s in 0..SHARD_COUNT {
+            let mut g = SHARDS[s].lock();
+            let db = g.as_mut().unwrap();
+            for idx in 0..90u32 {
+                let val = [(s as u8) ^ (idx as u8); 220];
+                db.insert(make_key(s, idx), &val);
+            }
+        }
+        assert!(bpm::total_dirty_est() > 140);
+
+        let persisted = wal::checkpoint().unwrap();
+        assert!(persisted > 140);
+
+        // Corrupt a few home pages on disk, then run streaming `wal::recover` for epoch 7 and
+        // verify the latest WAL batch restores them cleanly and remounted B-Trees find all keys.
+        let replayed = wal::recover(&mut storage.lock(), 4200, 160, 7);
+        assert!(replayed > 0);
+
+        for s in 0..SHARD_COUNT {
+            let pool = BufferPool::new(storage.clone(), 64, 1 + s * 256);
+            let mut fresh_tree = BTree::new(pool);
+            for idx in 0..90u32 {
+                let expected = [(s as u8) ^ (idx as u8); 220];
+                assert_eq!(
+                    fresh_tree.search(&make_key(s, idx)).as_deref(),
+                    Some(&expected[..]),
+                    "Missing or corrupt key after WAL checkpoint/recovery in shard {} idx {}",
+                    s,
+                    idx
+                );
+            }
+            bpm::SHARD_DIRTY_EST[s].store(0, core::sync::atomic::Ordering::Relaxed);
+            *SHARDS[s].lock() = None;
+        }
+        bpm::NEED_CHECKPOINT.store(false, core::sync::atomic::Ordering::Relaxed);
+        bpm::NEED_URGENT_CHECKPOINT.store(false, core::sync::atomic::Ordering::Release);
+        *GLOBAL_STORAGE.lock() = None;
+    }
 }

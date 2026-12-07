@@ -82,7 +82,11 @@ pub struct FrameMeta {
     pub is_dirty: bool,
     pub in_dirty_list: bool,
     pub ref_count: u8,
+    /// Set once B-Tree structural & SoA validation has verified this resident frame in RAM.
+    pub validated: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<FrameMeta>() == 24);
 
 impl FrameMeta {
     pub const fn new() -> Self {
@@ -93,6 +97,7 @@ impl FrameMeta {
             is_dirty: false,
             in_dirty_list: false,
             ref_count: 0,
+            validated: false,
         }
     }
 
@@ -107,6 +112,7 @@ impl FrameMeta {
 
     #[inline]
     pub fn set_page_id(&mut self, pid: Option<usize>) {
+        self.validated = false;
         self.raw_page_id = match pid {
             Some(p) => p as u32,
             None => u32::MAX,
@@ -127,16 +133,48 @@ const PAGE_DIR_CAP: usize = 16384;
 /// to snapshot a transaction-consistent WAL checkpoint and hand it to Hart 7 (`WAL_BG`).
 pub static NEED_CHECKPOINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Set when any shard grows close to its hard `max_frames` ceiling because background NVMe flushing
-/// has not yet cleaned enough frames; instructs Hart 6 to synchronously flush one WAL batch before
-/// committing the next block batch so `claim_victim_frame()` never hits `StorageError::IoError`.
+/// Set when any shard grows close to its hard `max_frames` ceiling or when an 8-shard WAL half
+/// approaches its single-batch atomic buffer ceiling while Hart 7's background NVMe flush is still
+/// in flight; instructs Hart 6 to synchronously flush an atomic WAL checkpoint before committing
+/// the next block batch so `BufferPool` never hits `IoError` and checkpoints never tear.
 pub static NEED_URGENT_CHECKPOINT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Lock-free per-shard dirty frame count published by each `BufferPool`, used by `wal.rs` to
-/// compute max-min fair water-filling checkpoint quotas across all 16 shards without extra locks.
+/// Soft dirty-page watermark per 8-shard WAL half (`~8 MB` per half = `~16 MB` across 16 shards).
+/// Triggers a non-blocking RAM snapshot handoff to Hart 7 (`Queue 3`) well below `HALF_CHECKPOINT_PAGES`
+/// (`4,096` pages / half) so every background checkpoint captures 100% of dirty pages atomically.
+pub const HALF_DIRTY_SOFT_WATERMARK: usize = 2048;
+
+/// Hard dirty-page ceiling per 8-shard WAL half (`4,096 - 512 = 3,584` pages), leaving 512 pages of
+/// headroom for the active block batch + `PRE_SNAPSHOT_HOOK` so one atomic `8,192`-page WAL batch
+/// always fits every dirty page across all 16 shards without partial/torn commits.
+pub const HALF_DIRTY_HARD_LIMIT: usize = 3584;
+
+/// Lock-free per-shard dirty frame count published by each `BufferPool`, used by `wal.rs` and
+/// `BufferPool` watermarks without extra shard lock acquisitions.
 pub static SHARD_DIRTY_EST: [core::sync::atomic::AtomicUsize; crate::storage::SHARD_COUNT] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; crate::storage::SHARD_COUNT];
+
+/// Lock-free sum of dirty frames across one 8-shard WAL half (`0..8` or `8..16`).
+#[inline]
+pub fn half_dirty_est(second_half: bool) -> usize {
+    let base = if second_half {
+        crate::storage::SHARD_COUNT / 2
+    } else {
+        0
+    };
+    let mut sum = 0usize;
+    for i in 0..(crate::storage::SHARD_COUNT / 2) {
+        sum = sum.saturating_add(SHARD_DIRTY_EST[base + i].load(Ordering::Relaxed));
+    }
+    sum
+}
+
+/// Lock-free sum of dirty frames across all 16 ledger shards.
+#[inline]
+pub fn total_dirty_est() -> usize {
+    half_dirty_est(false).saturating_add(half_dirty_est(true))
+}
 
 /// A dirty page captured for a WAL checkpoint.
 pub struct DirtyPage {
@@ -211,10 +249,27 @@ impl PageGuard {
     }
 
     #[inline]
+    pub fn is_validated(&self) -> bool {
+        // SAFETY: Caller holds the shard's `ShardMutex`, granting exclusive access to `BufferPool`.
+        unsafe { (*self.bpm).is_frame_validated(self.frame_id) }
+    }
+
+    #[inline]
+    pub fn mark_validated(&self) {
+        // SAFETY: Caller holds the shard's `ShardMutex`, granting exclusive access to `BufferPool`.
+        unsafe {
+            (*self.bpm).set_frame_validated(self.frame_id, true);
+        }
+    }
+
+    #[inline]
     pub fn data_mut(&mut self) -> &mut [u8; BLOCK_SIZE] {
         self.is_dirty = true;
         // SAFETY: Caller holds the shard's `ShardMutex`, granting exclusive access to the frame.
-        unsafe { &mut *self.data_ptr }
+        unsafe {
+            (*self.bpm).set_frame_validated(self.frame_id, false);
+            &mut *self.data_ptr
+        }
     }
 }
 
@@ -370,14 +425,47 @@ impl BufferPool {
 
     #[inline]
     pub fn needs_checkpoint_watermark(&self) -> bool {
-        let dirty_limit = (self.target_frames / 2).max(2048);
-        self.dirty_count >= dirty_limit || self.meta.len() > self.target_frames
+        let half_exceeded = self
+            .shard_idx
+            .map(|idx| half_dirty_est(idx >= crate::storage::SHARD_COUNT / 2) >= HALF_DIRTY_SOFT_WATERMARK)
+            .unwrap_or(false);
+        let dirty_limit = (self.target_frames / 2).clamp(512, HALF_DIRTY_SOFT_WATERMARK);
+        half_exceeded || self.dirty_count >= dirty_limit || self.meta.len() > self.target_frames
     }
 
     #[inline]
     pub fn needs_urgent_checkpoint(&self) -> bool {
         let margin = self.urgent_margin();
-        margin > 0 && self.meta.len() + margin >= self.max_frames && self.dirty_count >= self.target_frames
+        let frame_ceiling =
+            margin > 0 && self.meta.len() + margin >= self.max_frames && self.dirty_count > 0;
+        let half_hard_busy = self
+            .shard_idx
+            .map(|idx| {
+                half_dirty_est(idx >= crate::storage::SHARD_COUNT / 2) >= HALF_DIRTY_HARD_LIMIT
+                    && crate::storage::wal::is_wal_bg_pending()
+            })
+            .unwrap_or(false);
+        frame_ceiling || half_hard_busy
+    }
+
+    /// Drops all cached and dirty frames in O(N), resetting this pool to an empty state (used by `BTree::wipe`).
+    pub fn reset_all(&mut self) {
+        for m in &mut self.meta {
+            if let Some(pid) = m.page_id() {
+                let dir = pid >> PAGE_CHUNK_SHIFT;
+                let off = pid & PAGE_CHUNK_MASK;
+                if let Some(Some(chunk)) = self.page_to_frame.get_mut(dir) {
+                    chunk[off] = u32::MAX;
+                }
+            }
+        }
+        self.meta.clear();
+        self.free_list.clear();
+        self.dirty_frames.clear();
+        self.dirty_count = 0;
+        self.dirty_cursor = 0;
+        self.clock_hand = 0;
+        self.publish_dirty_est();
     }
 
     #[inline]
@@ -711,7 +799,12 @@ impl BufferPool {
         let frame_id = if fid != u32::MAX {
             let frame_id = fid as usize;
             let m = &mut self.meta[frame_id];
+            m.validated = false;
             m.pin_count += 1;
+            // SAFETY: `frame_id < self.meta.len() <= self.max_frames`.
+            unsafe {
+                (*self.data_ptr.add(frame_id)).bytes.fill(0);
+            }
             frame_id
         } else {
             let victim_frame_id = self.claim_victim_frame()?;
@@ -982,8 +1075,7 @@ impl BufferPool {
             self.dirty_count += 1;
             self.publish_dirty_est();
             if !self.is_wallet {
-                let dirty_limit = (self.target_frames / 2).max(2048);
-                if self.dirty_count >= dirty_limit {
+                if self.needs_checkpoint_watermark() {
                     NEED_CHECKPOINT.store(true, Ordering::Relaxed);
                 }
                 if self.needs_urgent_checkpoint() {
@@ -1000,8 +1092,10 @@ impl BufferPool {
 
     /// Collects up to `max_take` dirty `(page_id, frame_id, gen)` entries starting from
     /// `self.dirty_cursor` (wrapping around `self.dirty_frames`) so hot pages re-dirtied during
-    /// async NVMe I/O never starve cold pages behind them. Returns `true` if additional dirty
-    /// frames remain in this pool beyond `out`.
+    /// async NVMe I/O never starve cold pages behind them. When `self.dirty_count > max_take`
+    /// (a partial batch), leaf pages (`pid > 0 && bytes[0] != 0`) are selected ahead of internal
+    /// routing nodes and `Page 0` (`MetaData`) so newly allocated child pages land on NVMe before
+    /// parent pointers if a flush spans multiple passes.
     pub fn collect_dirty_batch(
         &mut self,
         max_take: usize,
@@ -1013,7 +1107,23 @@ impl BufferPool {
             return self.dirty_count > 0;
         }
         let start = self.dirty_cursor % len;
+        if self.dirty_count <= max_take {
+            for step in 0..len {
+                let fid = self.dirty_frames[(start + step) % len];
+                let m = &self.meta[fid];
+                if m.is_dirty {
+                    if let Some(pid) = m.page_id() {
+                        out.push((pid, fid, m.gen));
+                    }
+                }
+            }
+            self.dirty_cursor = 0;
+            return false;
+        }
+
+        // Partial batch (`dirty_count > max_take`): collect dirty leaf pages first.
         let mut scanned = 0usize;
+        let mut deferred_routing = false;
         while scanned < len && out.len() < max_take {
             let idx = (start + scanned) % len;
             scanned += 1;
@@ -1021,7 +1131,46 @@ impl BufferPool {
             let m = &self.meta[fid];
             if m.is_dirty {
                 if let Some(pid) = m.page_id() {
-                    out.push((pid, fid, m.gen));
+                    // SAFETY: `fid < self.meta.len() <= self.max_frames`.
+                    let b0 = unsafe { (*self.data_ptr.add(fid)).bytes[0] };
+                    if pid != 0 && b0 != 0 {
+                        out.push((pid, fid, m.gen));
+                    } else {
+                        deferred_routing = true;
+                    }
+                }
+            }
+        }
+        // If fewer than `max_take` dirty leaf pages existed, fill remaining quota with internal
+        // routing nodes (`pid != 0`) first and `Page 0` (`MetaData`) last.
+        if deferred_routing && out.len() < max_take {
+            for step in 0..len {
+                if out.len() >= max_take {
+                    break;
+                }
+                let fid = self.dirty_frames[(start + step) % len];
+                let m = &self.meta[fid];
+                if m.is_dirty {
+                    if let Some(pid) = m.page_id() {
+                        // SAFETY: `fid < self.meta.len() <= self.max_frames`.
+                        let b0 = unsafe { (*self.data_ptr.add(fid)).bytes[0] };
+                        if pid != 0 && b0 == 0 {
+                            out.push((pid, fid, m.gen));
+                        }
+                    }
+                }
+            }
+            if out.len() < max_take {
+                for step in 0..len {
+                    if out.len() >= max_take {
+                        break;
+                    }
+                    let fid = self.dirty_frames[(start + step) % len];
+                    let m = &self.meta[fid];
+                    if m.is_dirty && m.page_id() == Some(0) {
+                        out.push((0, fid, m.gen));
+                        break;
+                    }
                 }
             }
         }
@@ -1032,6 +1181,16 @@ impl BufferPool {
     #[inline]
     pub fn frame_meta(&self, frame_id: usize) -> &FrameMeta {
         &self.meta[frame_id]
+    }
+
+    #[inline]
+    fn is_frame_validated(&self, frame_id: usize) -> bool {
+        self.meta[frame_id].validated
+    }
+
+    #[inline]
+    fn set_frame_validated(&mut self, frame_id: usize, val: bool) {
+        self.meta[frame_id].validated = val;
     }
 
     #[inline]

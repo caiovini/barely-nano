@@ -32,6 +32,7 @@ impl QueryFactory {
         }
     }
 
+    #[allow(dead_code)]
     pub fn next_priority_query(
         &mut self,
         state: &mut BootstrapState,
@@ -67,6 +68,7 @@ impl QueryFactory {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn get_account_info(&self, account: &Account) -> (BlockHash, BlockHash) {
         self.ledger.get_healed_account_frontiers(account)
     }
@@ -76,39 +78,59 @@ impl QueryFactory {
         account: &Account,
         heal: bool,
     ) -> (BlockHash, BlockHash) {
-        let (head, mut confirmed_frontier) = if heal {
-            self.ledger.get_healed_account_frontiers(account)
-        } else {
+        let account_info = self.ledger.store.account.get(account);
+        let raw_head = account_info.as_ref().map(|i| i.head).unwrap_or_default();
+        let open_block = account_info
+            .as_ref()
+            .map(|i| i.open_block)
+            .unwrap_or_default();
+        let raw_conf = self
+            .ledger
+            .store
+            .confirmation_height
+            .get(account)
+            .map(|c| c.frontier)
+            .unwrap_or_default();
+
+        let has_pruned = self.ledger.store.pruned.has_pruned();
+        if !raw_head.is_zero() && raw_conf.is_zero() && has_pruned {
+            // `find_forward_gap_start` performs frontier self-healing once and checks for any
+            // internal chain break below `head`. If no internal break exists and `open_block`
+            // was pruned, return `head` as the safe anchor so bootstrap never pulls height 1.
+            let gap = self.ledger.find_forward_gap_start(account, true);
             let head = self
                 .ledger
                 .store
                 .account
                 .get(account)
                 .map(|i| i.head)
-                .unwrap_or_default();
-            let confirmed_frontier = self
-                .ledger
-                .store
-                .confirmation_height
-                .get(account)
-                .map(|c| c.frontier)
-                .unwrap_or_default();
-            if !head.is_zero()
-                && confirmed_frontier.is_zero()
-                && self.ledger.store.pruned.has_pruned()
-            {
-                self.ledger.get_healed_account_frontiers(account)
+                .unwrap_or(raw_head);
+            let conf = if !gap.is_zero() {
+                gap
             } else {
-                (head, confirmed_frontier)
-            }
-        };
-        if !head.is_zero()
-            && confirmed_frontier.is_zero()
-            && self.ledger.store.pruned.has_pruned()
-        {
-            confirmed_frontier = self.ledger.find_forward_gap_start(account, true);
+                let healed_conf = self
+                    .ledger
+                    .store
+                    .confirmation_height
+                    .get(account)
+                    .map(|c| c.frontier)
+                    .unwrap_or_default();
+                if !healed_conf.is_zero() {
+                    healed_conf
+                } else if !open_block.is_zero() && self.ledger.store.pruned.exists(&open_block) {
+                    head
+                } else {
+                    BlockHash::zero()
+                }
+            };
+            return (head, conf);
         }
-        (head, confirmed_frontier)
+
+        if heal {
+            self.ledger.get_healed_account_frontiers(account)
+        } else {
+            (raw_head, raw_conf)
+        }
     }
 
     #[cfg(not(test))]

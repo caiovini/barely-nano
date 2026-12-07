@@ -87,8 +87,8 @@ impl VoteApplier {
         };
 
         let results = {
-            let mut active = self.active_elections.write();
             let rep_weights = self.rep_weights.read();
+            let mut active = self.active_elections.write();
             active.apply_vote(ApplyVoteArgs {
                 vote,
                 rep_weights: &rep_weights,
@@ -106,11 +106,13 @@ impl VoteApplier {
     /// across Cluster 0 (`Hart 0`) and Cluster 1 (`Hart 4`).
     pub fn vote_batch(&self, votes: &[FilteredVote]) {
         const SUB_BATCH: usize = 64;
+        const WRITE_SLICE: usize = 16;
         if votes.is_empty() {
             return;
         }
 
         let has_observers = !self.event_senders.read().is_empty();
+        let on_hart0 = kernel_common::uart::current_hart_id() == 0;
 
         for chunk in votes.chunks(SUB_BATCH) {
             let minimum_pr_weight = self.online_reps.lock().minimum_principal_weight();
@@ -144,53 +146,80 @@ impl VoteApplier {
 
             let mut is_active = [false; SUB_BATCH];
             let mut any_active = false;
+            let mut batch_results: Vec<Option<HashMap<BlockHash, Result<(), VoteError>>>> =
+                if has_observers {
+                    alloc::vec![None; chunk.len()]
+                } else {
+                    Vec::new()
+                };
             {
                 let active = self.active_elections.read();
                 for (i, v) in chunk.iter().enumerate() {
-                    if eligible[i] && v.filtered_blocks().any(|h| active.is_active_hash(h)) {
+                    if !eligible[i] {
+                        continue;
+                    }
+                    if v.filtered_blocks().any(|h| active.is_active_hash(h)) {
                         is_active[i] = true;
                         any_active = true;
+                    } else if has_observers {
+                        // Fast read-only path: none of this vote's hashes match an active election,
+                        // so classify `Late` vs `Indeterminate` under `read()` without acquiring
+                        // `active_elections.write()`.
+                        let mut per_block = HashMap::with_capacity(v.hashes.len());
+                        for h in v.filtered_blocks() {
+                            if per_block.contains_key(h) {
+                                continue;
+                            }
+                            let err = if active.was_recently_confirmed(h) {
+                                Err(VoteError::Late)
+                            } else {
+                                Err(VoteError::Indeterminate)
+                            };
+                            per_block.insert(*h, err);
+                        }
+                        batch_results[i] = Some(per_block);
                     }
                 }
             }
 
-            let quorum_specs = {
-                let mut online = self.online_reps.lock();
-                if any_active {
+            if any_active {
+                let quorum_specs = {
+                    let mut online = self.online_reps.lock();
                     for (i, v) in chunk.iter().enumerate() {
                         if is_active[i] {
                             online.vote_observed(v.voter, now);
                         }
                     }
-                }
-                online.quorum_specs()
-            };
-
-            let mut batch_results: Vec<Option<HashMap<BlockHash, Result<(), VoteError>>>> =
-                if has_observers {
-                    Vec::with_capacity(chunk.len())
-                } else {
-                    Vec::new()
+                    online.quorum_specs()
                 };
 
-            {
-                let mut active = self.active_elections.write();
                 let rep_weights = self.rep_weights.read();
-                for (i, v) in chunk.iter().enumerate() {
-                    if eligible[i] {
-                        let res = active.apply_vote(ApplyVoteArgs {
-                            vote: v,
-                            rep_weights: &rep_weights,
-                            quorum_specs: &quorum_specs,
-                            now,
-                        });
-                        if has_observers {
-                            batch_results.push(Some(res));
+                let mut start = 0usize;
+                while start < chunk.len() {
+                    let end = (start + WRITE_SLICE).min(chunk.len());
+                    if is_active[start..end].iter().any(|&a| a) {
+                        let mut active = self.active_elections.write();
+                        for i in start..end {
+                            if is_active[i] {
+                                let res = active.apply_vote(ApplyVoteArgs {
+                                    vote: &chunk[i],
+                                    rep_weights: &rep_weights,
+                                    quorum_specs: &quorum_specs,
+                                    now,
+                                });
+                                if has_observers {
+                                    batch_results[i] = Some(res);
+                                }
+                            }
                         }
-                    } else if has_observers {
-                        batch_results.push(None);
                     }
+                    start = end;
                 }
+            }
+
+            if on_hart0 {
+                let mtime = kernel_common::clint::mtime();
+                kernel_common::watchdog::heartbeat_hart0(mtime);
             }
 
             if has_observers {
@@ -282,5 +311,70 @@ mod tests {
         // No quorum, because the vote of our rep has to be added to the online
         // weight before the quorum is checked!
         assert_eq!(election.has_quorum(), false);
+    }
+
+    #[test]
+    fn vote_batch_inactive_hashes_classify_late_and_indeterminate_without_write() {
+        use rsnano_core::utils::backpressure_channel;
+
+        let confirmed_block = SavedBlock::new_test_instance();
+        let confirmed_hash = confirmed_block.hash();
+        let unknown_hash = BlockHash::from(999_999);
+        let rep_key = PrivateKey::from(7);
+
+        let rep_weights = Arc::new(RepWeightCache::new());
+        rep_weights.set(rep_key.public_key(), Amount::nano(50_000_000));
+
+        let aec = Arc::new(RwLock::new(ActiveElectionsContainer::default()));
+        let online_reps = Arc::new(Mutex::new(
+            OnlineReps::builder()
+                .rep_weights(rep_weights.clone())
+                .finish(),
+        ));
+        let clock = Arc::new(SteadyClock::new_null());
+
+        // Insert and quorum-confirm `confirmed_block` so it sits in `recently_confirmed`.
+        aec.write()
+            .insert(
+                AecInsertRequest::new_priority(confirmed_block, BlockPriority::new_test_instance()),
+                clock.now(),
+            )
+            .unwrap();
+
+        let (tx, rx) = backpressure_channel(1024);
+        let vote_applier = VoteApplier::new(aec.clone(), online_reps, clock, rep_weights, false);
+        vote_applier.add_event_sink(tx);
+
+        let confirm_vote = FilteredVote::from(ReceivedVote::new(
+            Vote::new_final(&rep_key, vec![confirmed_hash]).into(),
+            VoteSource::Live,
+            None,
+        ));
+        vote_applier.vote_batch(&[confirm_vote]);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(aec.read().len(), 0);
+
+        // Now send a batch whose hashes are all inactive (one recently confirmed, one unknown).
+        let inactive_vote = FilteredVote::from(ReceivedVote::new(
+            Vote::new(
+                &rep_key,
+                UnixMillisTimestamp::new(456),
+                0,
+                vec![confirmed_hash, unknown_hash],
+            )
+            .into(),
+            VoteSource::Live,
+            None,
+        ));
+        vote_applier.vote_batch(&[inactive_vote]);
+
+        let event = rx.try_recv().expect("Expected VoteProcessed event");
+        match event {
+            AecEvent::VoteProcessed(_, _, res) => {
+                assert_eq!(res.get(&confirmed_hash), Some(&Err(VoteError::Late)));
+                assert_eq!(res.get(&unknown_hash), Some(&Err(VoteError::Indeterminate)));
+            }
+            _ => panic!("Unexpected AecEvent"),
+        }
     }
 }

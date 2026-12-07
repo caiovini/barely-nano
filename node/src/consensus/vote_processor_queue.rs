@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use spin::{ Mutex };
 // // // // // // // use std::{    collections::VecDeque, mem::size_of, sync::Condvar    }; // TODO: fix this
 
-use strum::IntoEnumIterator;
+use strum::{EnumCount, IntoEnumIterator};
 
 use rsnano_core::{
     utils::{ContainerInfo, ContainerInfoProvider, FairQueue, FairQueueInfo},
@@ -110,6 +110,67 @@ impl VoteProcessorQueue {
         added
     }
 
+    /// Enqueues a batch of cached votes for a single triggered election hash under one
+    /// `self.data.lock()` acquisition, avoiding per-vote spinlock contention on Hart 0.
+    pub fn enqueue_cached_batch(&self, votes: &[Arc<Vote>], hash: BlockHash) -> usize {
+        if votes.is_empty() {
+            return 0;
+        }
+        let mut tier_added = [0u64; RepTier::COUNT];
+        let mut tier_overfill = [0u64; RepTier::COUNT];
+        let mut added_count = 0usize;
+        {
+            let mut guard = self.data.lock();
+            for vote in votes {
+                let tier = guard.rep_tiers.tier(&vote.voter);
+                if guard.queue.push(
+                    (tier, ChannelId::LOOPBACK),
+                    (Arc::clone(vote), VoteSource::Cache, None, Some(hash)),
+                ) {
+                    added_count += 1;
+                    tier_added[tier as usize] += 1;
+                } else {
+                    tier_overfill[tier as usize] += 1;
+                }
+            }
+            if added_count > 0 {
+                self.pending_count
+                    .store(guard.queue.len(), core::sync::atomic::Ordering::Release);
+            }
+        }
+
+        if added_count > 0 {
+            self.stats.add(
+                StatType::VoteProcessor,
+                DetailType::Process,
+                added_count as u64,
+            );
+            for tier in RepTier::iter() {
+                let n = tier_added[tier as usize];
+                if n > 0 {
+                    self.stats.add(StatType::VoteProcessorTier, tier.into(), n);
+                }
+            }
+            self.condition.notify_one();
+        }
+        let overfilled = votes.len() - added_count;
+        if overfilled > 0 {
+            self.stats.add(
+                StatType::VoteProcessor,
+                DetailType::Overfill,
+                overfilled as u64,
+            );
+            for tier in RepTier::iter() {
+                let n = tier_overfill[tier as usize];
+                if n > 0 {
+                    self.stats
+                        .add(StatType::VoteProcessorOverfill, tier.into(), n);
+                }
+            }
+        }
+        added_count
+    }
+
     pub(crate) fn wait_for_votes(
         &self,
         max_batch_size: usize,
@@ -210,6 +271,9 @@ impl DeadChannelCleanupStep for VoteProcessorQueueCleanup {
                 guard.queue.remove(&(tier, *channel_id));
             }
         }
+        self.0
+            .pending_count
+            .store(guard.queue.len(), core::sync::atomic::Ordering::Release);
     }
 }
 

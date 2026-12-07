@@ -26,6 +26,7 @@ pub(crate) struct PriorityRequester {
     channel_waiter: ChannelWaiter,
     pub block_processor_threshold: usize,
     query_factory: QueryFactory,
+    #[allow(dead_code)]
     clock: Arc<SteadyClock>,
     stats: Arc<PriorityRequesterStats>,
 }
@@ -88,11 +89,7 @@ impl PriorityRequester {
                     }
                 }
                 PriorityState::WaitChannel => {
-                    let res = {
-                        let mut state = state_mutex.lock();
-                        self.channel_waiter.poll(&mut state, now)
-                    };
-                    match res {
+                    match self.channel_waiter.poll_unlocked(state_mutex, now) {
                         PollResult::Progress => {}
                         PollResult::Wait => return PollResult::Wait,
                         PollResult::Finished(channel) => {
@@ -101,6 +98,7 @@ impl PriorityRequester {
                     }
                 }
                 PriorityState::WaitPriority(ref channel) => {
+                    #[allow(unused_mut)]
                     let mut next = {
                         let mut state = state_mutex.lock();
                         let next = state.next_priority(now);
@@ -182,14 +180,19 @@ impl PriorityRequester {
                     }
 
                     // Query account head/confirmed frontier with NO BootstrapState lock held!
-                    // Stale elections mark their candidate account as `PullType::Safe`; otherwise
-                    // `pull_type_decider` decides (`optimistic_request_percentage = 100` -> Optimistic).
-                    let pull_type = if next.pull_type == crate::bootstrap::state::PullType::Safe {
+                    // Start optimistically from `head` on the first pull (`fails == 0`) even for
+                    // `PullType::Safe` accounts so unconfirmed/pruned chains on disk are not
+                    // re-downloaded from height 1 or lagging `confirmed_frontier`. If pulling from
+                    // `head` fails or returns `NothingNew` (`fails > 0`), escalate to `PullType::Safe`
+                    // to heal forks or internal chain breaks.
+                    let heal = next.fails > 0;
+                    let pull_type = if next.pull_type == crate::bootstrap::state::PullType::Safe
+                        && heal
+                    {
                         crate::bootstrap::state::PullType::Safe
                     } else {
                         self.query_factory.pull_type_decider.decide_pull_type()
                     };
-                    let heal = next.fails > 0;
                     let (head, confirmed_frontier) = match pull_type {
                         crate::bootstrap::state::PullType::Optimistic => (
                             self.query_factory.get_account_head(&next.account, heal),
@@ -397,5 +400,96 @@ mod tests {
         );
 
         (requester, network)
+    }
+
+    #[test]
+    fn safe_account_starts_from_head_then_escalates_on_failure() {
+        use kernel_common::storage::{
+            bpm::BufferPool, btree::BTree, StorageContext, SHARDS, SHARD_COUNT,
+        };
+        use rsnano_core::{AccountInfo, BlockHash, ConfirmationHeightInfo};
+        use rsnano_messages::{AscPullReqType, HashType};
+        use rsnano_nullable_clock::Timestamp;
+
+        let _storage_guard = crate::wallets::TEST_STORAGE_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(8)));
+        for i in 0..SHARD_COUNT {
+            let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 64);
+            *SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+
+        let b_conf = rsnano_core::SavedBlock::new_test_instance_with_key(11);
+        let b_head = rsnano_core::SavedBlock::new_test_instance_with_key(22);
+        let head = b_head.hash();
+        let conf_frontier = b_conf.hash();
+        let account = b_head.account();
+
+        let ledger = Arc::new(Ledger::new_null());
+        ledger.store.block.put(&b_conf);
+        ledger.store.block.put(&b_head);
+        ledger.store.account.put(
+            &account,
+            &AccountInfo {
+                head,
+                open_block: conf_frontier,
+                block_count: 2,
+                ..Default::default()
+            },
+        );
+        ledger
+            .store
+            .confirmation_height
+            .put(&account, &ConfirmationHeightInfo::new(1, conf_frontier));
+
+        let block_processor_queue = Arc::new(BlockProcessorQueue::default());
+        let network = Arc::new(RwLock::new(Network::new_test_instance()));
+        network.write().add_test_channel();
+        let rate_limiter = Arc::new(Mutex::new(TokenBucket::new(1024)));
+        let channel_waiter = ChannelWaiter::new(network, rate_limiter, 1024);
+        let clock = Arc::new(SteadyClock::new_null());
+        let mut config = BootstrapConfig::default();
+        config.optimistic_request_percentage = 100;
+
+        let mut requester = PriorityRequester::new(
+            block_processor_queue,
+            channel_waiter,
+            clock,
+            ledger,
+            &config,
+        );
+
+        let state = Arc::new(Mutex::new(BootstrapState::new(config)));
+        state.lock().candidate_accounts.priority_set_safe(&account);
+
+        let now = Timestamp::new_test_instance();
+        let PollResult::Finished(first_spec) = requester.poll_step(&state, now) else {
+            panic!("Expected first query");
+        };
+        match first_spec.req_type {
+            AscPullReqType::Blocks(p) => {
+                assert_eq!(p.start_type, HashType::Block);
+                assert_eq!(BlockHash::from(p.start), head);
+            }
+            _ => panic!("Expected Blocks request"),
+        }
+
+        // Simulate empty/failed optimistic response (`fails` becomes 1) and re-promote to Safe.
+        {
+            let mut guard = state.lock();
+            guard.candidate_accounts.priority_down(&account);
+            guard.candidate_accounts.reset_last_request(&account);
+            guard.candidate_accounts.priority_set_safe(&account);
+        }
+
+        let PollResult::Finished(retry_spec) = requester.poll_step(&state, now) else {
+            panic!("Expected retry query");
+        };
+        match retry_spec.req_type {
+            AscPullReqType::Blocks(p) => {
+                assert_eq!(p.start_type, HashType::Block);
+                assert_eq!(BlockHash::from(p.start), conf_frontier);
+            }
+            _ => panic!("Expected Blocks request"),
+        }
     }
 }

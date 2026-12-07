@@ -20,7 +20,10 @@ pub(super) struct ApplyVoteHelper<'a> {
 
 impl<'a> ApplyVoteHelper<'a> {
     pub fn apply_vote(&mut self) -> ApplyVoteResult {
-        let mut result = ApplyVoteResult::default();
+        let mut result = ApplyVoteResult {
+            per_block: HashMap::with_capacity(self.args.vote.hashes.len()),
+            confirmed: Vec::new(),
+        };
         for block_hash in self.args.vote.filtered_blocks() {
             // Ignore duplicate hashes (should not happen with a well-behaved voting node)
             if result.per_block.contains_key(block_hash) {
@@ -166,7 +169,11 @@ impl<'a> ApplyVoteToElectionHelper<'a> {
 
     fn notify(&self, event: AecEvent) {
         if let Some(o) = self.observer {
-            let _ = o.send(event);
+            if matches!(event, AecEvent::ElectionConfirmed(_)) {
+                o.send_guaranteed(event);
+            } else {
+                let _ = o.send(event);
+            }
         }
     }
 }
