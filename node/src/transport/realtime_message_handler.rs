@@ -1,7 +1,8 @@
 use alloc::sync::Arc;
 use core::net::SocketAddrV6;
 use rsnano_network_protocol::LatestKeepalives;
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use rsnano_core::VoteSource;
 use rsnano_messages::{Message, NetworkFilter};

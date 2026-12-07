@@ -7,7 +7,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 use tracing::debug;
 
 use rsnano_core::{

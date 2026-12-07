@@ -1,6 +1,7 @@
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::Ordering;
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use tracing::warn;
 

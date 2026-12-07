@@ -217,7 +217,8 @@ mod tests {
     use super::*;
     use crate::bootstrap::{progress, state::FrontierScan};
     use rsnano_network::Network;
-    use spin::{ Mutex, RwLock };
+    use rsnano_core::utils::FairRwLock as RwLock;
+    use spin::Mutex;
 
     #[test]
     fn happy_path() {

@@ -1,6 +1,6 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::{ RwLock };
+use rsnano_core::utils::FairRwLock as RwLock;
 // // // // // // // use std::{    time::SystemTime    }; // TODO: fix this
 
 use rsnano_core::{PrivateKey, Signature};

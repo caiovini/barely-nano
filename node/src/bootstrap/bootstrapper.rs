@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
-use spin::{ Mutex, RwLock, MutexGuard };
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::{Mutex, MutexGuard};
 use crate::utils::{JoinHandle, Condvar};
 use core::time::Duration;
 
@@ -497,9 +498,12 @@ impl BootstrapExt for Arc<Bootstrapper> {
         self.requesters.start();
 
         let self_l = Arc::clone(self);
-        kernel_common::async_rt::spawn(async move {
-            self_l.run_timeouts_async().await;
-        });
+        kernel_common::async_rt::spawn_named(
+            async move {
+                self_l.run_timeouts_async().await;
+            },
+            Some("Bootstrap clean"),
+        );
     }
 }
 

@@ -10,10 +10,10 @@ use core::{
 };
 use hashbrown::HashMap;
 use kernel_common::async_rt;
-use rsnano_core::utils::NULL_ENDPOINT;
+use rsnano_core::utils::{FairRwLock as RwLock, NULL_ENDPOINT};
 use rsnano_nullable_clock::SteadyClock;
 use rsnano_nullable_tcp::TcpStream;
-use spin::{Mutex, RwLock};
+use spin::Mutex;
 use tracing::warn;
 
 /// Connects the Network to TcpStreams

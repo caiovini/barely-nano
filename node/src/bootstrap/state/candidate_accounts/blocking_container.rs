@@ -352,8 +352,13 @@ impl BlockingContainer {
     }
 
     pub fn pop_oldest(&mut self) -> Option<BlockingEntry> {
-        let oldest = *self.sequenced.first_key_value()?.1;
-        self.remove(&oldest)
+        while let Some((seq, account)) = self.sequenced.first_key_value().map(|(&s, &a)| (s, a)) {
+            if let Some(entry) = self.remove(&account) {
+                return Some(entry);
+            }
+            self.sequenced.remove(&seq);
+        }
+        None
     }
 
     pub fn remove(&mut self, account: &Account) -> Option<BlockingEntry> {
@@ -362,15 +367,29 @@ impl BlockingContainer {
         Some(entry)
     }
 
+    #[allow(dead_code)]
     pub fn remove_older_than(&mut self, cutoff: Timestamp) -> usize {
+        self.remove_older_than_bounded(cutoff, usize::MAX)
+    }
+
+    /// Removes at most `max_remove` oldest entries with `added < cutoff`.
+    /// Bounding per-tick removals prevents multi-minute `BootstrapState.lock()` + heap
+    /// deallocation stalls when 100k+ entries expire together after `blocking_decay`.
+    pub fn remove_older_than_bounded(&mut self, cutoff: Timestamp, max_remove: usize) -> usize {
         let mut removed = 0;
-        while let Some((_, &account)) = self.sequenced.first_key_value() {
+        while removed < max_remove {
+            let Some((seq, account)) = self.sequenced.first_key_value().map(|(&s, &a)| (s, a))
+            else {
+                break;
+            };
             if let Some((_, entry)) = self.by_account.get(&account) {
                 if entry.added >= cutoff {
                     break;
                 }
             }
-            self.remove(&account);
+            if self.remove(&account).is_none() {
+                self.sequenced.remove(&seq);
+            }
             removed += 1;
         }
 

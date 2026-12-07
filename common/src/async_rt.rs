@@ -213,7 +213,13 @@ impl Executor {
             }
         };
 
+        if hart_id == 0 {
+            crate::watchdog::set_hart0_task_name(task.name.or(Some("unnamed")));
+        }
         let poll = future.as_mut().poll(&mut cx);
+        if hart_id == 0 {
+            crate::watchdog::set_hart0_task_name(None);
+        }
 
         match poll {
             Poll::Ready(_) => {

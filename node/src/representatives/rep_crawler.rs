@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 use core::ops::DerefMut;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use spin::{Mutex, RwLock};
+use rsnano_core::utils::FairRwLock as RwLock;
+use spin::Mutex;
 
 use crate::utils::BoundedVecDeque;
 use tracing::{debug, info};
