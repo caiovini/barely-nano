@@ -1,7 +1,7 @@
 #[cfg(target_arch = "riscv64")]
 use core::arch::global_asm;
 #[cfg(target_arch = "riscv64")]
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::sync::atomic::AtomicU64;
 
 #[cfg(target_arch = "riscv64")]
@@ -14,6 +14,17 @@ pub static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 static PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "riscv64")]
 static PROBE_FAULTED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "riscv64")]
+static LAST_FENCE_RETRY_SEPC: [AtomicUsize; 8] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
 
 // ---- CSR helpers --------------------------------------------------------
 
@@ -256,26 +267,45 @@ pub extern "C" fn rust_trap_handler(_regs: *const usize) {
     }
 
     // SpacemiT X60/X100 LSU erratum: when a non-cacheable AXI MMIO write or cross-cluster
-    // snoop/reservation is draining while the core executes a `pause` (`fence w, 0`,
-    // encoding `0x0100_000f`) hint instruction, the LSU can raise an imprecise
-    // `CAUSE_LOAD_ACCESS` (`scause = 0x5`) or `CAUSE_STORE_ACCESS` (`scause = 0x7`)
-    // with `stval = 0x0` and `sepc` pointing at `pause` (or at the instruction
-    // immediately following `pause` at `sepc - 4` if `pause` already retired).
+    // snoop/reservation is draining while the core executes a `fence` instruction
+    // (including `pause` = `fence w, 0`, encoding `0x0100_000f`, or release/acquire
+    // barriers such as `fence rw, w`, encoding `0x0310_000f`), the LSU can raise an
+    // imprecise `CAUSE_LOAD_ACCESS` (`scause = 0x5`) or `CAUSE_STORE_ACCESS`
+    // (`scause = 0x7`) with `stval = 0x0` and `sepc` pointing at the `fence` (or at
+    // the instruction immediately following it at `sepc - 4` if `fence` already
+    // retired). A RISC-V `fence` (`opcode = 0x0f`, `rd = 0`, `funct3 = 0`, `rs1 = 0`,
+    // i.e. `(insn & 0x000f_ffff) == 0x0000_000f`) performs no memory access and can
+    // never legitimately raise a load/store access fault.
     if !is_interrupt && (cause == 5 || cause == 7) {
         let sepc = csrr!("sepc");
         let stval = csrr!("stval");
         if stval == 0 && (0x1_0400_0000usize..0x1_0C00_0000usize).contains(&sepc) && (sepc & 1) == 0 {
+            // SAFETY: `sepc` is 2-byte aligned and inside the mapped `.text` region.
             let lo = unsafe { core::ptr::read_volatile(sepc as *const u16) } as u32;
             let hi = unsafe { core::ptr::read_volatile((sepc + 2) as *const u16) } as u32;
-            if (lo | (hi << 16)) == 0x0100_000f {
+            let insn = lo | (hi << 16);
+            if (insn & 0x000f_ffff) == 0x0000_000f {
+                // Preserve full memory ordering before skipping the faulting `fence`.
+                core::sync::atomic::fence(Ordering::SeqCst);
                 csrw!("sepc", sepc + 4);
                 return;
             }
             if sepc >= 0x1_0400_0004usize {
+                // SAFETY: `sepc - 4` is 2-byte aligned and inside the mapped `.text` region.
                 let prev_lo = unsafe { core::ptr::read_volatile((sepc - 4) as *const u16) } as u32;
                 let prev_hi = unsafe { core::ptr::read_volatile((sepc - 2) as *const u16) } as u32;
-                if (prev_lo | (prev_hi << 16)) == 0x0100_000f {
-                    return;
+                let prev_insn = prev_lo | (prev_hi << 16);
+                if (prev_insn & 0x000f_ffff) == 0x0000_000f {
+                    let hart_id: usize;
+                    unsafe { core::arch::asm!("mv {0}, tp", out(reg) hart_id, options(nostack)); }
+                    let slot = hart_id & 7;
+                    let prev_retry = LAST_FENCE_RETRY_SEPC[slot].swap(sepc, Ordering::Relaxed);
+                    if prev_retry != sepc {
+                        core::sync::atomic::fence(Ordering::SeqCst);
+                        return;
+                    }
+                    // Same `sepc` faulted twice in a row -> real fault, fall through to trap dump.
+                    LAST_FENCE_RETRY_SEPC[slot].store(0, Ordering::Relaxed);
                 }
             }
         }
