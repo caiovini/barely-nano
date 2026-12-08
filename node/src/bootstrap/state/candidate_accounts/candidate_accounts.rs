@@ -590,7 +590,7 @@ impl CandidateAccounts {
                 inserted += 1;
             } else {
                 #[cfg(not(test))]
-                if self.blocking.contains(dep_account) {
+                if resolved_walks < 64 && self.blocking.contains(dep_account) {
                     resolved_walks += 1;
                     let (resolved, cycle_acc) =
                         self.blocking.resolve_ancestor_or_cycle(dep_account);
@@ -607,10 +607,6 @@ impl CandidateAccounts {
                         ) {
                             inserted += 1;
                         }
-                    }
-                    if resolved_walks >= 64 {
-                        next_cursor = dep_account.inc().unwrap_or_else(|| Account::from(1));
-                        break;
                     }
                 }
             }
