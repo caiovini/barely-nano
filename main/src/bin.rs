@@ -1538,15 +1538,18 @@ fn run_ledger_b_loop(
 
         // 1. Highest priority: execute Shards 8-15 B-Tree mutations & WAL segments 8-15 clean/trim
         // in parallel with Hart 6 (Ledger-A, Shards 0-7) across Cluster 1's shared 512 KB L2.
+        kernel_common::watchdog::set_hart5_stage(1);
         while rsnano_ledger::try_run_ledger_b_job() {
             worked = true;
         }
+        kernel_common::watchdog::set_hart5_stage(2);
         if kernel_common::storage::wal::try_run_wal_b_job() {
             worked = true;
         }
 
         // 2. While Hart 6 is blocked in `sig_ms` waiting for synchronous batch signature checks,
         // help verify `sync_tasks` in Cluster 1's shared L2 cache.
+        kernel_common::watchdog::set_hart5_stage(3);
         while node_arc.signature_checker.has_sync_tasks() {
             if node_arc.signature_checker.help_verify_sync() > 0 {
                 worked = true;
@@ -1556,16 +1559,19 @@ fn run_ledger_b_loop(
         }
 
         // 3. Drain satisfied unchecked block dependencies into BlockProcessorQueue
+        kernel_common::watchdog::set_hart5_stage(4);
         if !node_arc.unchecked.is_empty()
             && node_arc.unchecked.buffer_count() > 0
             && node_arc.confirming_set.len() < 16_384
         {
             node_arc.unchecked.run_once();
             worked = true;
+            kernel_common::watchdog::set_hart5_stage(1);
             while rsnano_ledger::try_run_ledger_b_job() {}
         }
 
         // 4. Service bootstrap responder when ledger commit and unchecked queues are idle
+        kernel_common::watchdog::set_hart5_stage(5);
         if !worked
             && node_arc.block_processor.approx_queue_len() == 0
             && node_arc.unchecked.buffer_count() == 0
@@ -1573,6 +1579,7 @@ fn run_ledger_b_loop(
         {
             worked = true;
         }
+        kernel_common::watchdog::set_hart5_stage(0);
 
         // Keep idle backoff short on Hart 5 so it wakes immediately when Hart 6 publishes a batch
         kernel_common::uboot::eth_check_tx_stall();
@@ -1954,8 +1961,17 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
     let net_cfg = kernel_common::net::get_net_config();
     let mut h0_task_buf = [0u8; 24];
     let h0_task = kernel_common::watchdog::hart0_task_name(&mut h0_task_buf);
+    let mut panic_buf = [0u8; 48];
+    let panic_str = match kernel_common::watchdog::panic_info(&mut panic_buf) {
+        Some((h, f, l)) => alloc::format!("hart={} {}:{}", h, f, l),
+        None => alloc::string::String::new(),
+    };
+    let trap_str = match kernel_common::watchdog::trap_info() {
+        Some((h, sc, epc, tv)) => alloc::format!("hart={} scause={:#x} sepc={:#x} stval={:#x}", h, sc, epc, tv),
+        None => alloc::string::String::new(),
+    };
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"h0_age_ms\":{},\"h6_age_ms\":{},\"h0_stage\":{},\"h0_task\":\"{}\",\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"msgprof_n\":{},\"msgprof_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"h0_age_ms\":{},\"h6_age_ms\":{},\"h0_stage\":{},\"h0_task\":\"{}\",\"h5_stage\":{},\"h6_stage\":{},\"fatal_stall\":{},\"panic_info\":\"{}\",\"trap_info\":\"{}\",\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"msgprof_n\":{},\"msgprof_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
@@ -1965,6 +1981,11 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         kernel_common::watchdog::hart6_age_ms(),
         kernel_common::watchdog::hart0_stage(),
         h0_task,
+        kernel_common::watchdog::hart5_stage(),
+        kernel_common::watchdog::hart6_stage(),
+        kernel_common::watchdog::is_fatal_stall(),
+        panic_str,
+        trap_str,
         blocks_stored,
         blocks_full,
         blocks_pruned,
@@ -2810,10 +2831,14 @@ fn run_storage_flush_and_monitor_loop(
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    kernel_common::watchdog::mark_fatal_stall();
     let hart_id: usize;
     unsafe {
         core::arch::asm!("mv {0}, tp", out(reg) hart_id);
+    }
+    if let Some(loc) = info.location() {
+        kernel_common::watchdog::record_panic(hart_id, loc.file(), loc.line());
+    } else {
+        kernel_common::watchdog::record_panic(hart_id, "unknown", 0);
     }
     loop {
         uart::print_no_lock(b"\n[PANIC] hart=");
@@ -2950,12 +2975,14 @@ fn run_ledger_a_loop(
             for _ in 0..8 {
                 let mut batch_worked = false;
                 if node_arc.block_processor.approx_queue_len() > 0 {
+                    kernel_common::watchdog::set_hart6_stage(1);
                     node_arc.block_processor.run_once();
                     worked = true;
                     worked_blocks = true;
                     batch_worked = true;
                 }
                 if node_arc.confirming_set.len() >= 128 {
+                    kernel_common::watchdog::set_hart6_stage(2);
                     node_arc.confirming_set.run_once();
                 }
                 // Yield out of the 8-batch inner loop immediately if any shard needs urgent
@@ -2975,6 +3002,7 @@ fn run_ledger_a_loop(
             && !kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire)
             && (node_arc.block_processor.approx_queue_len() == 0 || node_arc.confirming_set.len() >= 128)
         {
+            kernel_common::watchdog::set_hart6_stage(2);
             node_arc.confirming_set.run_once();
             worked = true;
         }
@@ -2994,6 +3022,7 @@ fn run_ledger_a_loop(
             || (last_bpq_busy > 0 && now_after.saturating_sub(last_bpq_busy) < millis(500));
         let checkpoint_interval = if burst_active { seconds(5) } else { seconds(3) };
         if kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT.load(Ordering::Acquire) {
+            kernel_common::watchdog::set_hart6_stage(3);
             let _ = kernel_common::storage::wal::checkpoint_urgent();
             last_checkpoint = kernel_common::clint::mtime();
             worked = true;
@@ -3007,18 +3036,23 @@ fn run_ledger_a_loop(
             {
                 // Nothing dirty in any shard: advance timer without touching NVMe or locks.
                 last_checkpoint = now_after;
-            } else if kernel_common::storage::wal::checkpoint_nonblocking() {
-                last_checkpoint = kernel_common::clint::mtime();
-                worked = true;
+            } else {
+                kernel_common::watchdog::set_hart6_stage(4);
+                if kernel_common::storage::wal::checkpoint_nonblocking() {
+                    last_checkpoint = kernel_common::clint::mtime();
+                    worked = true;
+                }
             }
         }
 
         // 3. Periodic node tick
         if mtime - last_node_tick > seconds(2) {
+            kernel_common::watchdog::set_hart6_stage(5);
             node_arc.tick();
             last_node_tick = mtime;
             worked = true;
         }
+        kernel_common::watchdog::set_hart6_stage(0);
 
         iterations += 1;
         adaptive_pause_backoff(worked, &mut idle_spins);

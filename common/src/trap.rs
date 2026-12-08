@@ -319,6 +319,7 @@ pub extern "C" fn rust_trap_handler(_regs: *const usize) {
         uart::print_no_lock(b" SP=");
         uart::print_hex_no_lock(orig_sp);
         if sepc == 0 {
+            crate::watchdog::record_trap(hart_id, xcause, sepc, stval);
             uart::print_no_lock(b" (NULL JUMP!)\n");
             loop {}
         }
@@ -329,7 +330,7 @@ pub extern "C" fn rust_trap_handler(_regs: *const usize) {
         // 3: Breakpoint, 4: Load Address Misaligned, 5: Load Access Fault,
         // 6: Store/AMO Address Misaligned, 7: Store/AMO Access Fault, 12-15: Page Faults
         if xcause <= 7 || xcause >= 12 {
-            crate::watchdog::mark_fatal_stall();
+            crate::watchdog::record_trap(hart_id, xcause, sepc, stval);
             let mut last_print = crate::clint::mtime();
             loop {
                 let now = crate::clint::mtime();
