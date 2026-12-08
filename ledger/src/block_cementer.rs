@@ -169,6 +169,63 @@ impl<'a> BlockCementer<'a> {
                 }
 
                 if !stack.back().unwrap().1 {
+                    // Forward-from-frontier fast path for deep unconfirmed account chains:
+                    // When `block.height() > conf_height + 1`, step forward from
+                    // `conf_height.frontier` (or `account_info.open_block` when `conf_height == 0`)
+                    // via `store.successors` so we cement each block immediately in O(1) stack
+                    // space instead of walking millions of blocks backwards before cementing 1.
+                    let (top_account, top_height, top_hash) = {
+                        let b = &stack.back().unwrap().0;
+                        (b.account(), b.height(), b.hash())
+                    };
+                    let conf_info =
+                        Self::get_conf_height_cached(self.store, &mut conf_heights, &top_account);
+                    let conf_height = conf_info.as_ref().map(|i| i.height).unwrap_or(0);
+                    if top_height <= conf_height {
+                        stack.pop_back();
+                        if visited.len() < MAX_CEMENT_VISITED {
+                            visited.insert(top_hash);
+                        }
+                        continue;
+                    }
+                    if top_height > conf_height.saturating_add(1) {
+                        let (expected_prev, next_hash_opt) = if conf_height == 0 {
+                            let open = self
+                                .store
+                                .account
+                                .get(&top_account)
+                                .map(|a| a.open_block)
+                                .filter(|h| !h.is_zero());
+                            (BlockHash::zero(), open)
+                        } else {
+                            let frontier = conf_info.as_ref().unwrap().frontier;
+                            (frontier, self.store.successors.get(&frontier))
+                        };
+                        if let Some(next_hash) = next_hash_opt {
+                            if next_hash != top_hash && !visited.contains(&next_hash) {
+                                if let Some(next_block) = self.store.block.get(&next_hash) {
+                                    if next_block.account() == top_account
+                                        && next_block.previous() == expected_prev
+                                        && next_block.height() == conf_height + 1
+                                        && next_block.height() < top_height
+                                    {
+                                        self.stats.inc(
+                                            StatType::ConfirmationHeight,
+                                            DetailType::DependentUnconfirmed,
+                                        );
+                                        if stack.len() >= stack_cap {
+                                            stack.pop_front();
+                                        }
+                                        // Keep `(target, false)` on the stack so once `next_block`
+                                        // is cemented we advance to `conf_height + 2`, etc.
+                                        stack.push_back((next_block, false));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     let dependents = {
                         let (block, dependents_checked) = stack.back_mut().unwrap();
                         *dependents_checked = true;
@@ -293,22 +350,192 @@ impl<'a> BlockCementer<'a> {
     }
 
     #[inline(always)]
+    fn get_conf_height_cached(
+        store: &BtreeStore,
+        conf_heights: &mut hashbrown::HashMap<Account, Option<ConfirmationHeightInfo>>,
+        account: &Account,
+    ) -> Option<ConfirmationHeightInfo> {
+        if let Some(entry) = conf_heights.get(account) {
+            return entry.clone();
+        }
+        let fetched = store.confirmation_height.get(account);
+        if conf_heights.len() < MAX_CEMENT_CONF_CACHE {
+            conf_heights.insert(*account, fetched.clone());
+        }
+        fetched
+    }
+
+    #[inline(always)]
     fn is_block_confirmed_cached(
         store: &BtreeStore,
         conf_heights: &mut hashbrown::HashMap<Account, Option<ConfirmationHeightInfo>>,
         block: &SavedBlock,
     ) -> bool {
         let account = block.account();
-        if let Some(entry) = conf_heights.get(&account) {
-            return entry.as_ref().map_or(false, |info| block.height() <= info.height);
+        Self::get_conf_height_cached(store, conf_heights, &account)
+            .map_or(false, |info| block.height() <= info.height)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Ledger;
+    use rsnano_core::{Amount, PrivateKey, StateBlockArgs};
+
+    fn test_ledger_with_genesis() -> (spin::MutexGuard<'static, ()>, Ledger) {
+        let guard = crate::ledger::slotted_btree_tests::SHARD_TEST_LOCK.lock();
+        let shard_count = kernel_common::storage::SHARD_COUNT;
+        let storage_mb = ((shard_count * 128 + 16) * 4 + 1023) / 1024 + 4;
+        let storage = alloc::sync::Arc::new(spin::Mutex::new(
+            kernel_common::storage::StorageContext::new_ramdisk(storage_mb),
+        ));
+        for i in 0..shard_count {
+            let bpm = kernel_common::storage::bpm::BufferPool::new(storage.clone(), 64, 1 + i * 128);
+            *kernel_common::storage::SHARDS[i].lock() =
+                Some(kernel_common::storage::btree::BTree::new(bpm));
         }
-        let fetched = store.confirmation_height.get(&account);
-        let confirmed = fetched
-            .as_ref()
-            .map_or(false, |info| block.height() <= info.height);
-        if conf_heights.len() < MAX_CEMENT_CONF_CACHE {
-            conf_heights.insert(account, fetched);
+        let mut constants = LedgerConstants::unit_test();
+        constants.work.epoch_1 = 0;
+        constants.work.epoch_2 = 0;
+        constants.work.epoch_2_receive = 0;
+        constants.work.base = 0;
+        let ledger = Ledger::new(
+            BtreeStore::new(),
+            constants,
+            Amount::zero(),
+            alloc::sync::Arc::new(crate::RepWeightCache::new()),
+            alloc::sync::Arc::new(Stats::default()),
+            1,
+        )
+        .unwrap();
+        (guard, ledger)
+    }
+
+    #[test]
+    fn forward_cementing_handles_deep_chain_and_cross_account_receive() {
+        let (_guard, ledger) = test_ledger_with_genesis();
+        let genesis_key = rsnano_core::DEV_GENESIS_KEY.clone();
+        let genesis_acc = genesis_key.public_key().as_account();
+        let mut prev_genesis = ledger.constants.genesis_block.hash();
+        let mut bal_genesis = Amount::MAX;
+
+        // Build a 10-block send chain on genesis to account B, then a 10-block chain on B,
+        // and a receive on genesis from B's 10th block to test cross-account forward recursion.
+        let key_b = PrivateKey::from(42);
+        let acc_b = key_b.public_key().as_account();
+        let mut send_hashes = Vec::new();
+        for _ in 0..10 {
+            bal_genesis -= Amount::raw(100);
+            let b: rsnano_core::Block = StateBlockArgs {
+                key: &genesis_key,
+                previous: prev_genesis,
+                representative: genesis_key.public_key(),
+                balance: bal_genesis,
+                link: acc_b.into(),
+                work: 0.into(),
+            }
+            .into();
+            let h = b.hash();
+            ledger.process_one(&b).unwrap();
+            prev_genesis = h;
+            send_hashes.push(h);
         }
-        confirmed
+
+        // Open B with send_hashes[0], receive send_hashes[1..10], then send back to genesis
+        let mut prev_b = BlockHash::zero();
+        let mut bal_b = Amount::zero();
+        for sh in send_hashes {
+            bal_b += Amount::raw(100);
+            let b: rsnano_core::Block = StateBlockArgs {
+                key: &key_b,
+                previous: prev_b,
+                representative: key_b.public_key(),
+                balance: bal_b,
+                link: sh.into(),
+                work: 0.into(),
+            }
+            .into();
+            let h = b.hash();
+            ledger.process_one(&b).unwrap();
+            prev_b = h;
+        }
+        bal_b -= Amount::raw(50);
+        let send_back: rsnano_core::Block = StateBlockArgs {
+            key: &key_b,
+            previous: prev_b,
+            representative: key_b.public_key(),
+            balance: bal_b,
+            link: genesis_acc.into(),
+            work: 0.into(),
+        }
+        .into();
+        let send_back_hash = send_back.hash();
+        ledger.process_one(&send_back).unwrap();
+
+        bal_genesis += Amount::raw(50);
+        let recv_genesis: rsnano_core::Block = StateBlockArgs {
+            key: &genesis_key,
+            previous: prev_genesis,
+            representative: genesis_key.public_key(),
+            balance: bal_genesis,
+            link: send_back_hash.into(),
+            work: 0.into(),
+        }
+        .into();
+        let final_hash = recv_genesis.hash();
+        ledger.process_one(&recv_genesis).unwrap();
+
+        // Cement final_hash with small chunk size (4) to exercise multi-chunk forward cementing
+        struct Recorder(Vec<BlockHash>);
+        impl CementingObserver for Recorder {
+            fn batch_confirmed(&mut self, blocks: Vec<(SavedBlock, BlockHash)>) {
+                self.0.extend(blocks.into_iter().map(|(b, _)| b.hash()));
+            }
+        }
+        let stopped = AtomicBool::new(false);
+        let mut rec = Recorder(Vec::new());
+        ledger.confirm_batch([&final_hash], &stopped, 4, &mut rec);
+
+        // All 11 new blocks on genesis + 11 blocks on B = 22 blocks cemented
+        assert_eq!(rec.0.len(), 22);
+        let pos_send_back = rec.0.iter().position(|h| *h == send_back_hash).unwrap();
+        let pos_final = rec.0.iter().position(|h| *h == final_hash).unwrap();
+        assert!(pos_send_back < pos_final, "send must be cemented before receive");
+        assert_eq!(ledger.store.confirmation_height.get(&genesis_acc).unwrap().height, 12);
+        assert_eq!(ledger.store.confirmation_height.get(&acc_b).unwrap().height, 11);
+    }
+
+    #[test]
+    fn forward_cementing_falls_back_cleanly_when_successor_missing() {
+        let (_guard, ledger) = test_ledger_with_genesis();
+        let genesis_key = rsnano_core::DEV_GENESIS_KEY.clone();
+        let genesis_acc = genesis_key.public_key().as_account();
+        let mut prev = ledger.constants.genesis_block.hash();
+        let mut bal = Amount::MAX;
+        let mut hashes = Vec::new();
+        for _ in 0..8 {
+            bal -= Amount::raw(1);
+            let b: rsnano_core::Block = StateBlockArgs {
+                key: &genesis_key,
+                previous: prev,
+                representative: genesis_key.public_key(),
+                balance: bal,
+                link: Account::from(99).into(),
+                work: 0.into(),
+            }
+            .into();
+            let h = b.hash();
+            ledger.process_one(&b).unwrap();
+            prev = h;
+            hashes.push(h);
+        }
+
+        // Delete a mid-chain successor link to force fallback to backward DFS
+        ledger.store.successors.del(&hashes[2]);
+
+        let cemented = ledger.confirm(*hashes.last().unwrap());
+        assert_eq!(cemented.len(), 8);
+        assert_eq!(ledger.store.confirmation_height.get(&genesis_acc).unwrap().height, 9);
     }
 }
