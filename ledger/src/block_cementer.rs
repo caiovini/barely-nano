@@ -145,9 +145,18 @@ impl<'a> BlockCementer<'a> {
 
             stack.clear();
             stack.push_back((target_block, false));
+            #[cfg(not(test))]
+            let mut walk_steps = 0usize;
             while !stack.is_empty() {
                 if stopped.load(Ordering::Relaxed) {
                     break;
+                }
+                #[cfg(not(test))]
+                {
+                    walk_steps += 1;
+                    if (walk_steps & 4095) == 0 {
+                        kernel_common::watchdog::heartbeat_hart6(kernel_common::clint::mtime());
+                    }
                 }
                 let hash = stack.back().unwrap().0.hash();
                 if visited.contains(&hash) {
@@ -244,6 +253,15 @@ impl<'a> BlockCementer<'a> {
                         &mut chunk_confirmed_count,
                     );
                     cementing_observer.batch_confirmed(core::mem::take(&mut confirmed));
+                    #[cfg(not(test))]
+                    {
+                        kernel_common::watchdog::heartbeat_hart6(kernel_common::clint::mtime());
+                        if kernel_common::storage::bpm::NEED_URGENT_CHECKPOINT
+                            .load(Ordering::Acquire)
+                        {
+                            let _ = kernel_common::storage::wal::checkpoint_urgent();
+                        }
+                    }
                     if stop_after_one_chunk {
                         return;
                     }
