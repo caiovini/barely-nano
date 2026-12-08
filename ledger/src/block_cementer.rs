@@ -7,7 +7,9 @@ use rsnano_ledger_store::BtreeStore;
 
 use crate::{CementingObserver, LedgerConstants};
 
-const MAX_CEMENT_STACK: usize = 131_072;
+const MAX_CEMENT_STACK: usize = 16_384;
+const MAX_CEMENT_VISITED: usize = 65_536;
+const MAX_CEMENT_CONF_CACHE: usize = 32_768;
 
 /// Cements Blocks in the ledger
 pub(crate) struct BlockCementer<'a> {
@@ -83,7 +85,7 @@ impl<'a> BlockCementer<'a> {
         let mut sorted_dirty: Vec<(Account, ConfirmationHeightInfo)> = Vec::with_capacity(cap);
         let mut confirmed: Vec<(SavedBlock, BlockHash)> = Vec::with_capacity(cap.min(max_blocks));
         let mut stack: VecDeque<(SavedBlock, bool)> = VecDeque::with_capacity(16);
-        let stack_cap = max_blocks.max(MAX_CEMENT_STACK);
+        let stack_cap = MAX_CEMENT_STACK;
 
         // Pre-fetch target blocks in sorted 3-stripe parallel across Cluster 1 (Harts 5, 6, 7)
         let (sorted_targets, prefetched_targets) = if cap >= 8 {
@@ -139,7 +141,9 @@ impl<'a> BlockCementer<'a> {
                 continue;
             };
             if Self::is_block_confirmed_cached(self.store, &mut conf_heights, &target_block) {
-                visited.insert(target_hash);
+                if visited.len() < MAX_CEMENT_VISITED {
+                    visited.insert(target_hash);
+                }
                 continue;
             }
 
@@ -197,15 +201,15 @@ impl<'a> BlockCementer<'a> {
                                         DetailType::DependentUnconfirmed,
                                     );
 
-                                    stack.push_back((dep_block, false));
-                                    if stack.len() > stack_cap {
+                                    if stack.len() >= stack_cap {
                                         stack.pop_front();
                                     }
+                                    stack.push_back((dep_block, false));
                                     pushed = true;
-                                } else {
+                                } else if visited.len() < MAX_CEMENT_VISITED {
                                     visited.insert(*dependent);
                                 }
-                            } else {
+                            } else if visited.len() < MAX_CEMENT_VISITED {
                                 visited.insert(*dependent);
                             }
                         }
@@ -217,7 +221,9 @@ impl<'a> BlockCementer<'a> {
                 }
 
                 let (block, _) = stack.pop_back().unwrap();
-                visited.insert(hash);
+                if visited.len() < MAX_CEMENT_VISITED {
+                    visited.insert(hash);
+                }
                 if !Self::is_block_confirmed_cached(self.store, &mut conf_heights, &block) {
                     let account = block.account();
                     let delta = if self.store.pruned.has_pruned() {
@@ -253,6 +259,12 @@ impl<'a> BlockCementer<'a> {
                         &mut chunk_confirmed_count,
                     );
                     cementing_observer.batch_confirmed(core::mem::take(&mut confirmed));
+                    if visited.len() > MAX_CEMENT_VISITED {
+                        visited.clear();
+                    }
+                    if conf_heights.len() > MAX_CEMENT_CONF_CACHE {
+                        conf_heights.clear();
+                    }
                     #[cfg(not(test))]
                     {
                         kernel_common::watchdog::heartbeat_hart6(kernel_common::clint::mtime());
@@ -287,13 +299,16 @@ impl<'a> BlockCementer<'a> {
         block: &SavedBlock,
     ) -> bool {
         let account = block.account();
-        let entry = conf_heights
-            .entry(account)
-            .or_insert_with(|| store.confirmation_height.get(&account));
-        if let Some(info) = entry {
-            block.height() <= info.height
-        } else {
-            false
+        if let Some(entry) = conf_heights.get(&account) {
+            return entry.as_ref().map_or(false, |info| block.height() <= info.height);
         }
+        let fetched = store.confirmation_height.get(&account);
+        let confirmed = fetched
+            .as_ref()
+            .map_or(false, |info| block.height() <= info.height);
+        if conf_heights.len() < MAX_CEMENT_CONF_CACHE {
+            conf_heights.insert(account, fetched);
+        }
+        confirmed
     }
 }
