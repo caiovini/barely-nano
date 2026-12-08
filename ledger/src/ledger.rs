@@ -4654,7 +4654,7 @@ pub trait CementingObserver {
 }
 
 #[cfg(test)]
-mod slotted_btree_tests {
+pub(crate) mod slotted_btree_tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use kernel_common::storage::bpm::BufferPool;
@@ -4733,7 +4733,7 @@ mod slotted_btree_tests {
     }
 
     /// Serializes tests that install the global `SHARDS` ramdisk B-Trees.
-    static SHARD_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    pub(crate) static SHARD_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
     #[test]
     fn ledger_recount_merge_join_across_chunks() {
