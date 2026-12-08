@@ -21,8 +21,24 @@ const WDT_WMER: usize = 0xb8; // Watchdog Mode Enable Register
 static HART6_LAST_HEARTBEAT_MTIME: AtomicU64 = AtomicU64::new(0);
 static HART0_LAST_HEARTBEAT_MTIME: AtomicU64 = AtomicU64::new(0);
 static HART0_STAGE: AtomicU8 = AtomicU8::new(0);
+static HART5_STAGE: AtomicU8 = AtomicU8::new(0);
+static HART6_STAGE: AtomicU8 = AtomicU8::new(0);
 static HART0_TASK_NAME: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 static FATAL_STALL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PANIC_HART: AtomicU8 = AtomicU8::new(0xFF);
+static PANIC_LINE: AtomicU64 = AtomicU64::new(0);
+static PANIC_FILE: [AtomicU64; 6] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+static TRAP_HART: AtomicU8 = AtomicU8::new(0xFF);
+static TRAP_SCAUSE: AtomicU64 = AtomicU64::new(0);
+static TRAP_SEPC: AtomicU64 = AtomicU64::new(0);
+static TRAP_STVAL: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_arch = "riscv64")]
 static WDT_STATUS: AtomicU8 = AtomicU8::new(2); // 2 = APB clock-gated on SpacemiT K3 (P1 PMIC WDT handled via I2C8)
 #[cfg(target_arch = "riscv64")]
@@ -131,6 +147,95 @@ pub fn hart6_age_ms() -> u64 {
 #[inline]
 pub fn mark_fatal_stall() {
     FATAL_STALL.store(true, Ordering::SeqCst);
+}
+
+#[inline]
+pub fn is_fatal_stall() -> bool {
+    FATAL_STALL.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_hart5_stage(stage: u8) {
+    HART5_STAGE.store(stage, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn hart5_stage() -> u8 {
+    HART5_STAGE.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_hart6_stage(stage: u8) {
+    HART6_STAGE.store(stage, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn hart6_stage() -> u8 {
+    HART6_STAGE.load(Ordering::Relaxed)
+}
+
+/// Records the first panic location lock-free so `/api/metrics` can report it without UART.
+pub fn record_panic(hart_id: usize, file: &str, line: u32) {
+    if PANIC_HART
+        .compare_exchange(0xFF, hart_id as u8, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+    {
+        let mut raw = [0u8; 48];
+        let bytes = file.as_bytes();
+        // Keep the trailing 48 bytes so crate/file name is always preserved.
+        let src = if bytes.len() > 48 {
+            &bytes[bytes.len() - 48..]
+        } else {
+            bytes
+        };
+        raw[..src.len()].copy_from_slice(src);
+        for i in 0..6 {
+            let chunk: [u8; 8] = raw[i * 8..(i + 1) * 8].try_into().unwrap();
+            PANIC_FILE[i].store(u64::from_le_bytes(chunk), Ordering::Relaxed);
+        }
+        PANIC_LINE.store(line as u64, Ordering::Release);
+    }
+    mark_fatal_stall();
+}
+
+/// Returns `(hart_id, file_tail, line)` if any hart has recorded a panic.
+pub fn panic_info(buf: &mut [u8; 48]) -> Option<(u8, &str, u64)> {
+    let hart = PANIC_HART.load(Ordering::Acquire);
+    if hart == 0xFF {
+        return None;
+    }
+    let line = PANIC_LINE.load(Ordering::Acquire);
+    for i in 0..6 {
+        buf[i * 8..(i + 1) * 8].copy_from_slice(&PANIC_FILE[i].load(Ordering::Relaxed).to_le_bytes());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(48);
+    let file = core::str::from_utf8(&buf[..len]).unwrap_or("");
+    Some((hart, file, line))
+}
+
+/// Records the first fatal hardware trap lock-free so `/api/metrics` can report it without UART.
+pub fn record_trap(hart_id: usize, scause: usize, sepc: usize, stval: usize) {
+    if TRAP_HART
+        .compare_exchange(0xFF, hart_id as u8, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+    {
+        TRAP_SCAUSE.store(scause as u64, Ordering::Relaxed);
+        TRAP_SEPC.store(sepc as u64, Ordering::Relaxed);
+        TRAP_STVAL.store(stval as u64, Ordering::Release);
+    }
+    mark_fatal_stall();
+}
+
+/// Returns `(hart_id, scause, sepc, stval)` if any hart has recorded a fatal trap.
+pub fn trap_info() -> Option<(u8, u64, u64, u64)> {
+    let hart = TRAP_HART.load(Ordering::Acquire);
+    if hart == 0xFF {
+        return None;
+    }
+    let stval = TRAP_STVAL.load(Ordering::Acquire);
+    let scause = TRAP_SCAUSE.load(Ordering::Relaxed);
+    let sepc = TRAP_SEPC.load(Ordering::Relaxed);
+    Some((hart, scause, sepc, stval))
 }
 
 /// "Kicks" (pings) the hardware watchdog to reset its counter if mapped.
