@@ -128,6 +128,8 @@ impl BuddyCore {
         // so every buddy block of order k has both relative-index alignment and physical alignment.
         let min_align = if heap_size >= 64 * 1024 * 1024 {
             2 * 1024 * 1024
+        } else if heap_size >= 4 * 1024 * 1024 {
+            256 * 1024
         } else {
             16 * 1024
         };
@@ -626,5 +628,338 @@ mod tests {
         let (used_after, free_after, _) = a.stats();
         assert_eq!(used_after, 0);
         assert_eq!(free_after, total);
+    }
+
+    #[test]
+    fn high_alignment_and_slab_buddy_transitions() {
+        let (_buf, a) = make_arena(16 * 1024 * 1024);
+        let (_, _, total) = a.stats();
+
+        let layouts = [
+            Layout::from_size_align(1, 64).unwrap(),
+            Layout::from_size_align(64, 128).unwrap(),
+            Layout::from_size_align(64, 4096).unwrap(),
+            Layout::from_size_align(128, 65536).unwrap(),
+            Layout::from_size_align(2048, 64).unwrap(),
+            Layout::from_size_align(2048, 128).unwrap(),
+            Layout::from_size_align(4096, 4096).unwrap(),
+            Layout::from_size_align(32 * 1024, 65536).unwrap(),
+        ];
+
+        let mut live = Vec::new();
+        for (idx, &layout) in layouts.iter().enumerate() {
+            for rep in 0..8usize {
+                let p = unsafe { a.alloc(layout) };
+                assert!(!p.is_null(), "alloc failed for {:?}", layout);
+                assert_eq!(
+                    (p as usize) % layout.align(),
+                    0,
+                    "misaligned ptr {:p} for {:?}",
+                    p,
+                    layout
+                );
+                let tag = ((idx * 17 + rep) & 0xFF) as u8;
+                unsafe { core::ptr::write_bytes(p, tag, layout.size()) };
+                live.push((p, layout, tag));
+            }
+        }
+
+        // Verify all payloads remain intact (no overlapping allocations)
+        for &(p, layout, tag) in &live {
+            let slice = unsafe { core::slice::from_raw_parts(p, layout.size()) };
+            assert!(slice.iter().all(|&b| b == tag));
+        }
+
+        // Simulate realloc transitions: slab->slab, slab->buddy, buddy->slab, buddy->buddy
+        let transition_sizes = [32usize, 512, 2048, 8192, 65536, 128, 4096, 64];
+        let mut cur_layout = Layout::from_size_align(transition_sizes[0], 8).unwrap();
+        let mut cur_ptr = unsafe { a.alloc(cur_layout) };
+        assert!(!cur_ptr.is_null());
+        unsafe { core::ptr::write_bytes(cur_ptr, 0x5A, cur_layout.size()) };
+
+        for &next_sz in &transition_sizes[1..] {
+            let next_layout = Layout::from_size_align(next_sz, 8).unwrap();
+            let next_ptr = unsafe { a.alloc(next_layout) };
+            assert!(!next_ptr.is_null());
+            let copy_len = cur_layout.size().min(next_sz);
+            unsafe {
+                core::ptr::copy_nonoverlapping(cur_ptr, next_ptr, copy_len);
+                let preserved = core::slice::from_raw_parts(next_ptr, copy_len);
+                assert!(preserved.iter().all(|&b| b == 0x5A));
+                if next_sz > copy_len {
+                    core::ptr::write_bytes(next_ptr.add(copy_len), 0x5A, next_sz - copy_len);
+                }
+                a.dealloc(cur_ptr, cur_layout);
+            }
+            cur_ptr = next_ptr;
+            cur_layout = next_layout;
+        }
+        unsafe { a.dealloc(cur_ptr, cur_layout) };
+
+        for (p, layout, _) in live {
+            unsafe { a.dealloc(p, layout) };
+        }
+        unsafe { a.drain_empty_slabs() };
+        let (used_after, free_after, _) = a.stats();
+        assert_eq!(used_after, 0);
+        assert_eq!(free_after, total);
+    }
+
+    #[test]
+    fn oom_triggers_drain_empty_slabs_and_recovers() {
+        let (_buf, a) = make_arena(8 * 1024 * 1024);
+        let (_, _, total) = a.stats();
+
+        // Park warm empty slab pages across all 6 slab classes.
+        let mut parked = Vec::new();
+        for c in 0..SLAB_CLASSES {
+            let sz = 64usize << c;
+            let layout = Layout::from_size_align(sz, 8).unwrap();
+            for _ in 0..512 {
+                let p = unsafe { a.alloc(layout) };
+                if p.is_null() {
+                    break;
+                }
+                parked.push((p, layout));
+            }
+        }
+        for (p, layout) in parked {
+            unsafe { a.dealloc(p, layout) };
+        }
+        assert!(a.slab_cached_bytes() > 0, "expected warm empty slab pages");
+
+        // Request a large contiguous buddy allocation (half the arena): if the first attempt
+        // fails because warm empty slab pages fragment the top order, drain_empty_slabs()
+        // must reclaim them and allow the allocation to succeed.
+        let large_bytes = (total / 2).next_power_of_two() / 2;
+        let large_layout = Layout::from_size_align(large_bytes, PAGE_SIZE).unwrap();
+        let mut p1 = unsafe { a.alloc(large_layout) };
+        let mut p2 = unsafe { a.alloc(large_layout) };
+        if p1.is_null() || p2.is_null() {
+            unsafe { a.drain_empty_slabs() };
+            if p1.is_null() {
+                p1 = unsafe { a.alloc(large_layout) };
+            }
+            if p2.is_null() {
+                p2 = unsafe { a.alloc(large_layout) };
+            }
+        }
+        assert!(!p1.is_null());
+        assert!(!p2.is_null());
+        unsafe {
+            core::ptr::write_bytes(p1, 0xAA, large_bytes);
+            core::ptr::write_bytes(p2, 0xBB, large_bytes);
+            assert!(core::slice::from_raw_parts(p1, large_bytes).iter().all(|&b| b == 0xAA));
+            assert!(core::slice::from_raw_parts(p2, large_bytes).iter().all(|&b| b == 0xBB));
+        }
+
+        // Genuine OOM (request larger than arena) must return null cleanly without corruption.
+        let impossible = Layout::from_size_align(total * 2, PAGE_SIZE).unwrap();
+        assert!(unsafe { a.alloc(impossible) }.is_null());
+
+        unsafe {
+            a.dealloc(p1, large_layout);
+            a.dealloc(p2, large_layout);
+            a.drain_empty_slabs();
+        }
+        let (used_after, free_after, _) = a.stats();
+        assert_eq!(used_after, 0);
+        assert_eq!(free_after, total);
+    }
+
+    struct TaggedAlloc {
+        ptr: *mut u8,
+        layout: Layout,
+        tag: u64,
+    }
+    unsafe impl Send for TaggedAlloc {}
+
+    #[inline]
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[inline]
+    unsafe fn write_canary(ptr: *mut u8, size: usize, tag: u64) {
+        let byte = (tag as u8) ^ 0xA5;
+        if size >= 16 {
+            core::ptr::write_unaligned(ptr as *mut u64, tag);
+            core::ptr::write_unaligned(ptr.add(size - 8) as *mut u64, !tag);
+            if size <= 256 {
+                core::ptr::write_bytes(ptr.add(8), byte, size - 16);
+            }
+        } else {
+            core::ptr::write_bytes(ptr, byte, size);
+        }
+    }
+
+    #[inline]
+    unsafe fn verify_canary(ptr: *mut u8, size: usize, tag: u64) {
+        let byte = (tag as u8) ^ 0xA5;
+        if size >= 16 {
+            let head = core::ptr::read_unaligned(ptr as *const u64);
+            let tail = core::ptr::read_unaligned(ptr.add(size - 8) as *const u64);
+            assert_eq!(head, tag, "head canary corrupted at {:p} (size={})", ptr, size);
+            assert_eq!(tail, !tag, "tail canary corrupted at {:p} (size={})", ptr, size);
+            if size <= 256 {
+                let mid = core::slice::from_raw_parts(ptr.add(8), size - 16);
+                assert!(
+                    mid.iter().all(|&b| b == byte),
+                    "body corrupted at {:p} (size={})",
+                    ptr,
+                    size
+                );
+            }
+        } else {
+            let slice = core::slice::from_raw_parts(ptr, size);
+            assert!(slice.iter().all(|&b| b == byte));
+        }
+    }
+
+    fn run_multithreaded_stress(
+        arena_bytes: usize,
+        threads: usize,
+        ops_per_thread: usize,
+        max_live_per_thread: usize,
+        include_1mb: bool,
+    ) {
+        extern crate std;
+        use alloc::collections::VecDeque;
+
+        let (_buf, alloc) = make_arena(arena_bytes);
+        let (_, _, total) = alloc.stats();
+        let handoff: std::sync::Mutex<VecDeque<TaggedAlloc>> =
+            std::sync::Mutex::new(VecDeque::with_capacity(2048));
+
+        let mut layouts: Vec<Layout> = alloc::vec![
+            Layout::from_size_align(8, 8).unwrap(),
+            Layout::from_size_align(48, 8).unwrap(),
+            Layout::from_size_align(64, 64).unwrap(),
+            Layout::from_size_align(128, 8).unwrap(),
+            Layout::from_size_align(192, 8).unwrap(),
+            Layout::from_size_align(384, 16).unwrap(),
+            Layout::from_size_align(768, 8).unwrap(),
+            Layout::from_size_align(1536, 32).unwrap(),
+            Layout::from_size_align(2048, 64).unwrap(),
+            Layout::from_size_align(64, 128).unwrap(),
+            Layout::from_size_align(4096, 4096).unwrap(),
+            Layout::from_size_align(16 * 1024, 8).unwrap(),
+            Layout::from_size_align(64 * 1024, 4096).unwrap(),
+            Layout::from_size_align(256 * 1024, 4096).unwrap(),
+        ];
+        if include_1mb {
+            layouts.push(Layout::from_size_align(1024 * 1024, 4096).unwrap());
+        }
+
+        std::thread::scope(|s| {
+            for tid in 0..threads {
+                let alloc_ref = &alloc;
+                let handoff_ref = &handoff;
+                let layouts_ref = &layouts;
+                s.spawn(move || {
+                    let mut rng = 0x9E37_79B9_7F4A_7C15u64
+                        ^ (tid as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    let mut local: Vec<TaggedAlloc> = Vec::with_capacity(max_live_per_thread);
+
+                    for step in 0..ops_per_thread {
+                        let r = xorshift64(&mut rng);
+                        let action = r % 100;
+
+                        if action < 48 && local.len() < max_live_per_thread {
+                            // Bias towards slab sizes (matching real node traffic) with periodic large buddy allocs
+                            let idx = if (r >> 8) % 16 == 0 {
+                                10 + (((r >> 16) as usize) % (layouts_ref.len() - 10))
+                            } else {
+                                ((r >> 16) as usize) % 10
+                            };
+                            let layout = layouts_ref[idx];
+                            let mut ptr = unsafe { alloc_ref.alloc(layout) };
+                            if ptr.is_null() {
+                                unsafe { alloc_ref.drain_empty_slabs() };
+                                ptr = unsafe { alloc_ref.alloc(layout) };
+                            }
+                            if !ptr.is_null() {
+                                assert_eq!((ptr as usize) % layout.align(), 0);
+                                let tag = ((tid as u64) << 56) ^ (step as u64) ^ 0xCAFE_BABE_1234_5678;
+                                unsafe { write_canary(ptr, layout.size(), tag) };
+                                let item = TaggedAlloc { ptr, layout, tag };
+
+                                // 25% of allocations handed off for cross-hart free
+                                if (r >> 24) % 4 == 0 {
+                                    let mut q = handoff_ref.lock().unwrap();
+                                    if q.len() < 1024 {
+                                        q.push_back(item);
+                                    } else {
+                                        drop(q);
+                                        local.push(item);
+                                    }
+                                } else {
+                                    local.push(item);
+                                }
+                            }
+                        } else if action < 78 && !local.is_empty() {
+                            let pos = ((r >> 8) as usize) % local.len();
+                            let item = local.swap_remove(pos);
+                            unsafe {
+                                verify_canary(item.ptr, item.layout.size(), item.tag);
+                                alloc_ref.dealloc(item.ptr, item.layout);
+                            }
+                        } else if action < 96 {
+                            // Cross-thread free (simulates Hart 1 -> Hart 0/5 ownership transfer)
+                            let popped = handoff_ref.lock().unwrap().pop_front();
+                            if let Some(item) = popped {
+                                unsafe {
+                                    verify_canary(item.ptr, item.layout.size(), item.tag);
+                                    alloc_ref.dealloc(item.ptr, item.layout);
+                                }
+                            }
+                        } else {
+                            // Concurrent telemetry + empty-slab reclamation under contention
+                            let _ = alloc_ref.try_stats();
+                            let _ = alloc_ref.slab_cached_bytes();
+                            if step % 128 == 0 {
+                                unsafe { alloc_ref.drain_empty_slabs() };
+                            }
+                        }
+                    }
+
+                    for item in local {
+                        unsafe {
+                            verify_canary(item.ptr, item.layout.size(), item.tag);
+                            alloc_ref.dealloc(item.ptr, item.layout);
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut remaining = handoff.into_inner().unwrap();
+        while let Some(item) = remaining.pop_front() {
+            unsafe {
+                verify_canary(item.ptr, item.layout.size(), item.tag);
+                alloc.dealloc(item.ptr, item.layout);
+            }
+        }
+
+        unsafe { alloc.drain_empty_slabs() };
+        let (used_after, free_after, _) = alloc.stats();
+        assert_eq!(used_after, 0, "leaked {} bytes after concurrent stress", used_after);
+        assert_eq!(free_after, total, "free bytes mismatch after coalescing");
+    }
+
+    #[test]
+    fn multithreaded_8_hart_stress_and_cross_thread_frees() {
+        run_multithreaded_stress(64 * 1024 * 1024, 8, 25_000, 128, false);
+    }
+
+    #[test]
+    #[ignore = "extended multi-million op endurance soak test; run manually with -- --ignored"]
+    fn endurance_soak_8_harts_extended() {
+        run_multithreaded_stress(128 * 1024 * 1024, 8, 250_000, 256, true);
     }
 }
