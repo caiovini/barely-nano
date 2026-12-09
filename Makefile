@@ -58,6 +58,9 @@ build-spammer: build-block-test
 run-common-tests:
 	RUSTFLAGS="" $(CARGO) test -p kernel-common --target x86_64-unknown-linux-gnu
 
+run-common-soak:
+	RUSTFLAGS="" $(CARGO) test -p kernel-common --release --target x86_64-unknown-linux-gnu -- --ignored --nocapture
+
 run-crypto-tests:
 	RUSTFLAGS="" $(CARGO) test -p rsnano_sha --target x86_64-unknown-linux-gnu --features simd
 
