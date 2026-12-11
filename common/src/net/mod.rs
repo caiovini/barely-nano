@@ -168,6 +168,7 @@ pub struct NetworkContext<'a> {
     pub rpc_handles: [smoltcp::iface::SocketHandle; RPC_SOCKET_COUNT],
     pub dashboard_handles: [smoltcp::iface::SocketHandle; DASHBOARD_SOCKET_COUNT],
     pub sockets_to_drop: alloc::vec::Vec<smoltcp::iface::SocketHandle>,
+    eui64: [u8; 8],
     ipv6_logged: bool,
 }
 
@@ -231,6 +232,34 @@ impl<'a> NetworkContext<'a> {
         );
         match &mut self.device {
             NetDevice::Uboot(d) => d.flush_tx(),
+        }
+
+        // Apply any global unicast /64 prefix sniffed from multi-PIO Router Advertisements
+        // (works around smoltcp 0.13.0 retaining only the last PIO when global + ULA coexist).
+        let ra_global = match &mut self.device {
+            NetDevice::Uboot(d) => d.take_ra_global_prefix(),
+        };
+        if let Some((prefix8, router_ll, router_lifetime)) = ra_global {
+            let mut octets = [0u8; 16];
+            octets[..8].copy_from_slice(&prefix8);
+            octets[8..16].copy_from_slice(&self.eui64);
+            let global_v6 = smoltcp::wire::Ipv6Address::from_octets(octets);
+            let target_cidr = IpCidr::new(IpAddress::Ipv6(global_v6), 64);
+            if !self.iface.ip_addrs().contains(&target_cidr) {
+                self.iface.update_ip_addrs(|addrs| {
+                    // Replace any previous global unicast (2000::/3) address on prefix rotation.
+                    addrs.retain(|c| match c {
+                        IpCidr::Ipv6(v6) => (v6.address().octets()[0] & 0xe0) != 0x20,
+                        _ => true,
+                    });
+                    let _ = addrs.push(target_cidr);
+                });
+                self.ipv6_logged = false;
+            }
+            if router_lifetime > 0 && self.iface.routes().get_default_ipv6_route().is_none() {
+                let gw = smoltcp::wire::Ipv6Address::from_octets(router_ll);
+                let _ = self.iface.routes_mut().add_default_ipv6_route(gw);
+            }
         }
 
         let mut i = 0;
@@ -488,15 +517,7 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
             net_cfg.ipv4[2],
             net_cfg.ipv4[3],
         );
-        let link_local_ipv6 = smoltcp::wire::Ipv6Address::from_octets([
-            0xfe,
-            0x80,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
+        let eui64 = [
             mac_bytes[0] ^ 0x02,
             mac_bytes[1],
             mac_bytes[2],
@@ -505,6 +526,11 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
             mac_bytes[3],
             mac_bytes[4],
             mac_bytes[5],
+        ];
+        let link_local_ipv6 = smoltcp::wire::Ipv6Address::from_octets([
+            0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+            eui64[0], eui64[1], eui64[2], eui64[3],
+            eui64[4], eui64[5], eui64[6], eui64[7],
         ]);
         iface.update_ip_addrs(|ip_addrs| {
             ip_addrs.push(IpCidr::new(IpAddress::Ipv4(static_ip), net_cfg.prefix_len)).unwrap();
@@ -592,6 +618,7 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
             rpc_handles,
             dashboard_handles,
             sockets_to_drop: alloc::vec::Vec::new(),
+            eui64,
             ipv6_logged: false,
         });
     }

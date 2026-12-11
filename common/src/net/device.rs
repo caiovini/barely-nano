@@ -19,6 +19,70 @@ pub struct UbootNetDevice {
     tx_head: usize,
     tx_tail: usize,
     tx_count: usize,
+    /// Latest global unicast `/64` prefix (`2000::/3`) sniffed from an ICMPv6 Router Advertisement
+    /// `(prefix_hi8, router_link_local_16, router_lifetime_secs)`.
+    /// Works around `smoltcp 0.13.0` only retaining a single `NdiscPrefixInformation` option per RA
+    /// when a router advertises both a global prefix (`2xxx::/64`) and a ULA prefix (`fdxx::/64`).
+    ra_global_prefix: Option<([u8; 8], [u8; 16], u16)>,
+}
+
+/// Parses an Ethernet + IPv6 + ICMPv6 Router Advertisement frame and returns the first
+/// autonomous global unicast `/64` prefix (`2000::/3`) along with the router's link-local
+/// source IPv6 address and router lifetime.
+pub(crate) fn parse_ra_global_prefix(frame: &[u8]) -> Option<([u8; 8], [u8; 16], u16)> {
+    // 14 (Ethernet) + 40 (IPv6) + 16 (ICMPv6 RA header) = 70 bytes minimum
+    if frame.len() < 70 {
+        return None;
+    }
+    // EtherType 0x86DD (IPv6), Next Header 58 (ICMPv6), Hop Limit 255, Type 134 (RA), Code 0
+    if frame[12] != 0x86
+        || frame[13] != 0xDD
+        || frame[20] != 58
+        || frame[21] != 255
+        || frame[54] != 134
+        || frame[55] != 0
+    {
+        return None;
+    }
+    // Router source address must be link-local (`fe80::/10`)
+    if frame[22] != 0xfe || (frame[23] & 0xc0) != 0x80 {
+        return None;
+    }
+    let mut router_ll = [0u8; 16];
+    router_ll.copy_from_slice(&frame[22..38]);
+    let router_lifetime = u16::from_be_bytes([frame[60], frame[61]]);
+
+    let mut off = 70usize;
+    while off + 2 <= frame.len() {
+        let opt_type = frame[off];
+        let opt_len_bytes = (frame[off + 1] as usize) * 8;
+        if opt_len_bytes == 0 || off + opt_len_bytes > frame.len() {
+            break;
+        }
+        // Option Type 3 = Prefix Information Option (32 bytes)
+        if opt_type == 3 && opt_len_bytes >= 32 {
+            let prefix_len = frame[off + 2];
+            let flags = frame[off + 3];
+            let valid_lifetime = u32::from_be_bytes([
+                frame[off + 4],
+                frame[off + 5],
+                frame[off + 6],
+                frame[off + 7],
+            ]);
+            // Autonomous (A = 0x40), /64 prefix, non-zero valid lifetime, global unicast (2000::/3)
+            if prefix_len == 64
+                && (flags & 0x40) != 0
+                && valid_lifetime > 0
+                && (frame[off + 16] & 0xe0) == 0x20
+            {
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&frame[off + 16..off + 24]);
+                return Some((prefix, router_ll, router_lifetime));
+            }
+        }
+        off += opt_len_bytes;
+    }
+    None
 }
 
 impl UbootNetDevice {
@@ -36,7 +100,12 @@ impl UbootNetDevice {
             tx_head: 0,
             tx_tail: 0,
             tx_count: 0,
+            ra_global_prefix: None,
         }
+    }
+
+    pub fn take_ra_global_prefix(&mut self) -> Option<([u8; 8], [u8; 16], u16)> {
+        self.ra_global_prefix.take()
     }
 
     /// Refills the 2048-slot DRAM RX ring from U-Boot's hardware DMA descriptors on every poll
@@ -92,9 +161,18 @@ impl Device for UbootNetDevice {
             self.rx_head = (self.rx_head + 1) % RX_RING_SIZE;
             self.rx_count -= 1;
 
-            let rx = UbootRxToken {
-                buf: &self.rx_ring[head][..len],
-            };
+            let frame = &self.rx_ring[head][..len];
+            if len >= 70
+                && frame[12] == 0x86
+                && frame[13] == 0xDD
+                && frame[20] == 58
+                && frame[54] == 134
+            {
+                if let Some(ra) = parse_ra_global_prefix(frame) {
+                    self.ra_global_prefix = Some(ra);
+                }
+            }
+            let rx = UbootRxToken { buf: frame };
             let tx = UbootTxToken {
                 info: &self.info,
                 tx_ring: &mut self.tx_ring,
@@ -179,5 +257,50 @@ impl<'a> TxToken for UbootTxToken<'a> {
             let _ = uboot::eth_send(self.info, &fallback[..transmit_len]);
             res
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ra_global_prefix;
+
+    #[test]
+    fn parse_ra_extracts_global_prefix_when_ula_follows() {
+        // 14 (Eth) + 40 (IPv6) + 16 (RA hdr) + 32 (PIO global) + 32 (PIO ULA) = 134 bytes
+        let mut frame = [0u8; 134];
+        frame[12] = 0x86;
+        frame[13] = 0xDD;
+        frame[20] = 58; // ICMPv6
+        frame[21] = 255; // Hop limit
+        // Router link-local source: fe80::1
+        frame[22] = 0xfe;
+        frame[23] = 0x80;
+        frame[37] = 0x01;
+        // ICMPv6 RA (type 134, code 0), router lifetime = 1800s
+        frame[54] = 134;
+        frame[55] = 0;
+        frame[60..62].copy_from_slice(&1800u16.to_be_bytes());
+        // Option 1: Global PIO 2a0d:3341:b301:b810::/64
+        frame[70] = 3; // PIO
+        frame[71] = 4; // 32 bytes
+        frame[72] = 64; // /64
+        frame[73] = 0xc0; // L + A flags
+        frame[74..78].copy_from_slice(&300u32.to_be_bytes());
+        let global_prefix = [0x2a, 0x0d, 0x33, 0x41, 0xb3, 0x01, 0xb8, 0x10];
+        frame[86..94].copy_from_slice(&global_prefix);
+        // Option 2: ULA PIO fd01:dfe3:60fc:10::/64
+        frame[102] = 3;
+        frame[103] = 4;
+        frame[104] = 64;
+        frame[105] = 0xc0;
+        frame[106..110].copy_from_slice(&5400u32.to_be_bytes());
+        frame[118..126].copy_from_slice(&[0xfd, 0x01, 0xdf, 0xe3, 0x60, 0xfc, 0x00, 0x10]);
+
+        let (prefix, router_ll, lifetime) = parse_ra_global_prefix(&frame).expect("must parse global PIO");
+        assert_eq!(prefix, global_prefix);
+        assert_eq!(router_ll[0], 0xfe);
+        assert_eq!(router_ll[1], 0x80);
+        assert_eq!(router_ll[15], 0x01);
+        assert_eq!(lifetime, 1800);
     }
 }
