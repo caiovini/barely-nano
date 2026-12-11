@@ -1807,9 +1807,29 @@ impl Ledger {
                 .rep_weight
                 .for_each(|rep, weight| self.rep_weights_updater.representation_put(rep, weight));
 
-            // 1. Ensure genesis block exists
+            // 1. Ensure genesis block exists and no foreign-network genesis is mixed in
             let exists = self.any().block_exists_or_pruned(&genesis.hash());
-            tracing::debug!("[ledger] Checked genesis block. Exists={}", exists);
+            let foreign_dev_genesis = genesis.hash() != crate::DEV_GENESIS_BLOCK.hash()
+                && self.any().block_exists_or_pruned(&crate::DEV_GENESIS_BLOCK.hash());
+            let network_mismatch =
+                foreign_dev_genesis || (!exists && (self.block_count() > 0 || self.account_count() > 0));
+            tracing::debug!(
+                "[ledger] Checked genesis block. Exists={} foreign_dev_genesis={}",
+                exists,
+                foreign_dev_genesis
+            );
+
+            if network_mismatch && attempt == 0 {
+                tracing::warn!(
+                    "[ledger] Foreign-network ledger detected (blocks={}, accounts={}, genesis_exists={}, foreign_dev_genesis={}). Wiping database...",
+                    self.block_count(),
+                    self.account_count(),
+                    exists,
+                    foreign_dev_genesis
+                );
+                self.store.wipe();
+                continue;
+            }
 
             if !exists {
                 tracing::info!(

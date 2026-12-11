@@ -2709,6 +2709,7 @@ fn run_hdmi_display_and_monitor_loop(
     }
     let mut iterations = 0;
     let mut idle_spins = 1u32;
+    let mut last_touch_poll = kernel_common::clint::mtime();
 
     // Initial HDMI status render right after boot completes
     {
@@ -2767,8 +2768,16 @@ fn run_hdmi_display_and_monitor_loop(
             }
         }
 
+        // 0b. USB HID touch wakeup + 2-minute idle HDMI power-off (non-blocking poll every 50 ms)
+        if mtime.saturating_sub(last_touch_poll) > seconds(1) / 20 {
+            if kernel_common::hdmi_fb::poll_power_management() {
+                last_hdmi = 0;
+            }
+            last_touch_poll = mtime;
+        }
+
         // 1. Hardware Waveshare HDMI SimpleFB dashboard refresh (100% lock-free `try_lock` + `cbo.clean`)
-        if mtime - last_hdmi > seconds(1) {
+        if mtime.saturating_sub(last_hdmi) > seconds(1) {
             let stored_now = node_mon.ledger.block_count();
             let confirmed_now = node_mon.ledger.confirmed_count();
             let hdmi_bps = stored_now.saturating_sub(last_hdmi_stored);

@@ -119,6 +119,9 @@ pub struct JumpTable {
         unsafe extern "C" fn(start: c_ulong, blkcnt: c_ulong, buffer: *mut c_void) -> c_ulong,
     pub blk_write_lba:
         unsafe extern "C" fn(start: c_ulong, blkcnt: c_ulong, buffer: *const c_void) -> c_ulong,
+
+    // 59 (offset 0x1d8): Non-blocking USB XHCI HID touch poll
+    pub usb_touch_poll: unsafe extern "C" fn() -> c_int,
 }
 
 static UBOOT_JT: AtomicPtr<JumpTable> = AtomicPtr::new(core::ptr::null_mut());
@@ -600,6 +603,17 @@ pub fn video_fill(colour: u32) -> i32 {
     } else {
         -1
     }
+}
+
+/// Non-blocking USB XHCI HID touch poll via U-Boot jump table (<1 us when idle).
+pub fn usb_touch_poll() -> bool {
+    let jt = UBOOT_JT.load(Ordering::Relaxed);
+    if jt.is_null() {
+        return false;
+    }
+    let _lock = UBOOT_LOCK.lock();
+    let _ctx = UBootContext::enter();
+    unsafe { ((*jt).usb_touch_poll)() != 0 }
 }
 
 /// Flushes CPU D-cache lines for the HDMI framebuffer to DRAM so scanout reflects updates.
