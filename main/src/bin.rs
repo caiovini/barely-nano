@@ -1051,10 +1051,11 @@ fn run_consensus_and_elections_loop(
             last_rep_tel_tick = mtime;
         }
 
-        // 0. Idle ledger recount, unconfirmed index seeding & consensus-safe structural self-repair
-        //    (starts 10s after boot when block & cementing queues are idle, 1024 accounts / 5ms).
-        //    When `auto_repair = true` in `config.toml` (default), automatically heals structural
-        //    anomalies and reconciles cached counters without requiring `/api/recount_repair`.
+        // 0. On-demand ledger recount & consensus-safe structural self-repair
+        //    Only starts when explicitly triggered via `/api/recount_start` or `/api/recount_repair`,
+        //    or automatically when `auto_repair = true` detects counter drift (`confirmed > blocks`).
+        //    Avoids multi-hour full-table recount sweeps on every clean boot of a 100+ GB ledger
+        //    (hybrid `BacklogScan` discovers unconfirmed accounts without requiring a boot recount).
         if mtime - last_recount_step > millis(5)
             && mtime - loop_start > seconds(10)
             && node_arc.inbound_message_queue.is_empty_relaxed()
@@ -1066,25 +1067,18 @@ fn run_consensus_and_elections_loop(
             let mut to_bootstrap = alloc::vec::Vec::new();
             if let Some(mut rc) = rsnano_ledger::LEDGER_RECOUNT.try_lock() {
                 if !rc.started {
-                    let run_repair = if rc.repair_requested {
-                        true
-                    } else if rc.read_only_requested {
-                        false
-                    } else {
-                        auto_repair
-                    };
-                    if run_repair {
+                    let drift_detected = auto_repair
+                        && node_arc.ledger.confirmed_count() > node_arc.ledger.block_count();
+                    if rc.repair_requested || drift_detected {
                         rc.start_repair(&node_arc.ledger.store, mtime);
                         tracing::info!(
-                            "[recount] Idle structural self-repair & counter recount started (auto_repair={})",
-                            auto_repair
+                            "[recount] Structural self-repair & counter recount started (requested={}, drift={})",
+                            rc.repair_requested,
+                            drift_detected
                         );
-                    } else {
+                    } else if rc.read_only_requested {
                         rc.start(&node_arc.ledger.store, mtime);
-                        tracing::info!(
-                            "[recount] Read-only ledger recount started (auto_repair={})",
-                            auto_repair
-                        );
+                        tracing::info!("[recount] Read-only ledger recount started");
                     }
                 } else if rc.done
                     && auto_repair

@@ -37,16 +37,22 @@ impl ConfirmationSolicitorPlugin {
 
 impl AecTickerPlugin for ConfirmationSolicitorPlugin {
     fn run(&mut self, aec: &RwLock<ActiveElectionsContainer>) {
-        let peered_prs = self.online_reps.lock().peered_principal_reps();
+        let (peered_prs, under_quorum) = {
+            let reps = self.online_reps.lock();
+            let prs = reps.peered_principal_reps();
+            let under = reps.peered_weight() <= reps.quorum_delta();
+            (prs, under)
+        };
 
         // TODO don't clone flooder!'
         let flooder = self.message_flooder.clone();
         let mut solicitor = ConfirmationSolicitor::new(flooder);
         solicitor.prepare(&peered_prs);
 
-        // Matching AecEventProcessor: skip winner block rebroadcasting while bootstrapping so we
-        // don't flood historical blocks to peers or contend on NET.lock() during catch-up.
-        let rebroadcast_winners = !self.bootstrapper.is_bootstrapping();
+        // Skip winner block rebroadcasting during normal bootstrap catch-up when directly peered
+        // PRs already cover quorum; re-enable it whenever `peered_weight <= quorum_delta` so
+        // non-peered PRs (e.g. private/IPv6-only reps) can vote via relay rebroadcasts (matching RSNano).
+        let rebroadcast_winners = !self.bootstrapper.is_bootstrapping() || under_quorum;
         let mut to_broadcast: Vec<(Block, HashMap<PublicKey, VoteSummary>)> = Vec::new();
 
         /*
