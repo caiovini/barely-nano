@@ -37,6 +37,8 @@ pub struct BacklogScan {
     stats: Arc<BacklogScanStats>,
     flags: Arc<Mutex<BacklogScanFlags>>,
     next_account: Account,
+    disk_next_account: Account,
+    disk_pass_found_unconfirmed: bool,
 }
 
 impl BacklogScan {
@@ -62,6 +64,8 @@ impl BacklogScan {
             stats,
             flags,
             next_account: Account::zero(),
+            disk_next_account: Account::zero(),
+            disk_pass_found_unconfirmed: false,
         }
     }
 
@@ -92,7 +96,54 @@ impl BacklogScan {
                 let batch_size = loop_val.config.batch_size;
 
                 let next = self.next_account;
-                let result = BacklogScanLoop::scan_batch(&ledger, next, batch_size);
+                let mut result = BacklogScanLoop::scan_batch(&ledger, next, batch_size);
+                self.next_account = if result.done {
+                    Account::zero()
+                } else {
+                    result.next
+                };
+
+                // Paced NVMe TABLE_ACCOUNTS fallback whenever the 65,536-account in-RAM
+                // UNCONFIRMED_ACCOUNTS index overflowed (or drained while backlog_count > 0).
+                // Uses scan-eviction-protected B-Tree iteration (`fetch_page_scan`, ref_count=0)
+                // in bounded 256-account slices so hot BufferPool pages are never thrashed.
+                const DISK_FALLBACK_BATCH: usize = 256;
+                let need_disk_scan = ledger.unconfirmed_accounts_overflowed()
+                    || (ledger.tracked_unconfirmed_accounts() == 0 && ledger.backlog_count() > 0);
+                if need_disk_scan {
+                    let disk_limit = batch_size.min(DISK_FALLBACK_BATCH);
+                    let (disk_accounts, disk_last, disk_done) = ledger
+                        .store
+                        .account
+                        .scan_batch(self.disk_next_account, disk_limit);
+                    for (account, account_info) in disk_accounts {
+                        let conf_info = ledger
+                            .store
+                            .confirmation_height
+                            .get(&account)
+                            .unwrap_or_default();
+                        if conf_info.height >= account_info.block_count {
+                            result.fully_confirmed.push(account);
+                        } else {
+                            self.disk_pass_found_unconfirmed = true;
+                            result.unconfirmed.push(UnconfirmedInfo {
+                                account,
+                                account_info,
+                                conf_info,
+                            });
+                        }
+                    }
+                    if disk_done || disk_last == Some(Account::MAX) {
+                        self.disk_next_account = Account::zero();
+                        if !self.disk_pass_found_unconfirmed || ledger.backlog_count() == 0 {
+                            ledger.unconfirmed_accounts_clear_overflow();
+                        }
+                        self.disk_pass_found_unconfirmed = false;
+                    } else if let Some(last) = disk_last {
+                        self.disk_next_account = last.inc_or_max();
+                    }
+                }
+
                 if !result.unconfirmed.is_empty() || !result.fully_confirmed.is_empty() {
                     tracing::debug!(
                         "BacklogScan: found {} unconfirmed and {} fully confirmed accounts (next: {})",
@@ -104,11 +155,6 @@ impl BacklogScan {
                         tracing::debug!("  Unconfirmed: {}", unconf.account.encode_account());
                     }
                 }
-                self.next_account = if result.done {
-                    Account::zero()
-                } else {
-                    result.next
-                };
                 self.add_stats(&result);
                 self.notify_observers(result);
             }
