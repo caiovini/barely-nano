@@ -21,6 +21,7 @@ const MAX_RECENTLY_CONFIRMED: usize = 4096;
 static UNCONFIRMED_ACCOUNTS: [spin::Mutex<BTreeMap<Account, u64>>; SHARD_COUNT] =
     [const { spin::Mutex::new(BTreeMap::new()) }; SHARD_COUNT];
 static UNCONFIRMED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static UNCONFIRMED_OVERFLOW: AtomicBool = AtomicBool::new(false);
 
 static RECENTLY_CONFIRMED: spin::Mutex<Vec<Account>> = spin::Mutex::new(Vec::new());
 static RECENTLY_CONFIRMED_LEN: AtomicUsize = AtomicUsize::new(0);
@@ -64,6 +65,8 @@ pub fn unconfirmed_account_on_account_put(account: &Account, block_count: u64) {
     } else if map.len() < MAX_UNCONFIRMED_PER_SHARD {
         map.insert(*account, block_count);
         UNCONFIRMED_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        UNCONFIRMED_OVERFLOW.store(true, Ordering::Release);
     }
 }
 
@@ -131,8 +134,23 @@ pub fn unconfirmed_accounts_clear() {
         UNCONFIRMED_ACCOUNTS[s].lock().clear();
     }
     UNCONFIRMED_COUNT.store(0, Ordering::Relaxed);
+    UNCONFIRMED_OVERFLOW.store(false, Ordering::Release);
     RECENTLY_CONFIRMED.lock().clear();
     RECENTLY_CONFIRMED_LEN.store(0, Ordering::Relaxed);
+}
+
+/// Returns `true` if `UNCONFIRMED_ACCOUNTS` dropped at least one unconfirmed account
+/// due to hitting `MAX_UNCONFIRMED_PER_SHARD`, requiring a paced NVMe `TABLE_ACCOUNTS` fallback sweep.
+#[inline(always)]
+pub fn unconfirmed_accounts_overflowed() -> bool {
+    UNCONFIRMED_OVERFLOW.load(Ordering::Acquire)
+}
+
+/// Clears the overflow flag once a full NVMe `TABLE_ACCOUNTS` sweep confirms no unconfirmed
+/// accounts remain outside `UNCONFIRMED_ACCOUNTS`.
+#[inline(always)]
+pub fn unconfirmed_accounts_clear_overflow() {
+    UNCONFIRMED_OVERFLOW.store(false, Ordering::Release);
 }
 
 /// Lock-free $O(1)$ count of tracked unconfirmed accounts.
@@ -502,6 +520,8 @@ impl BtreeAccountStore {
                         } else if unconf_map.len() < MAX_UNCONFIRMED_PER_SHARD {
                             unconf_map.insert(*account, target_info.block_count);
                             added_unconf += 1;
+                        } else {
+                            UNCONFIRMED_OVERFLOW.store(true, Ordering::Release);
                         }
                     } else if unconf_map.remove(account).is_some() {
                         sub_unconf += 1;
@@ -799,6 +819,59 @@ impl BtreeAccountStore {
                 }
             }
         }
+    }
+
+    /// Scan-eviction-protected batch read of up to `max_count` accounts starting at `>= start`.
+    /// Releases each shard B-Tree lock before returning so callers can safely query other tables.
+    /// Returns `(accounts, last_account, reached_end)`.
+    pub fn scan_batch(
+        &self,
+        start: Account,
+        max_count: usize,
+    ) -> (Vec<(Account, AccountInfo)>, Option<Account>, bool) {
+        if max_count == 0 {
+            return (Vec::new(), None, false);
+        }
+        let mut out = Vec::with_capacity(max_count.min(256));
+        let mut last_acc = None;
+        let start_key = self.make_key(&start);
+        let start_shard = get_shard_index(&start_key);
+
+        for i in start_shard..SHARD_COUNT {
+            let mut lock = SHARDS[i].lock();
+            if let Some(db) = lock.as_mut() {
+                let seek_key = if i == start_shard {
+                    start_key
+                } else {
+                    let mut k = [0u8; KEY_SIZE];
+                    k[0] = Self::TABLE_ID;
+                    k[1] = (i as u8) << 4;
+                    k
+                };
+                let mut it = db.iter(seek_key);
+                while let Some(step) = it.next_kv_with(|key, value| {
+                    if key[0] != Self::TABLE_ID {
+                        return Err(());
+                    }
+                    let account = Account::from_bytes(key[1..33].try_into().unwrap());
+                    let mut stream = BufferReader::new(value);
+                    Ok(AccountInfo::deserialize(&mut stream).ok().map(|info| (account, info)))
+                }) {
+                    match step {
+                        Ok(Some((account, info))) => {
+                            last_acc = Some(account);
+                            out.push((account, info));
+                            if out.len() >= max_count {
+                                return (out, last_acc, false);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(()) => break,
+                    }
+                }
+            }
+        }
+        (out, last_acc, true)
     }
 
     pub fn iter(&self, start: Account) -> alloc::vec::Vec<(Account, AccountInfo)> {

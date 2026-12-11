@@ -1976,6 +1976,18 @@ impl Ledger {
     #[inline(always)]
     pub fn has_unconfirmed_backlog_work(&self) -> bool {
         rsnano_ledger_store::unconfirmed_accounts_has_work()
+            || rsnano_ledger_store::unconfirmed_accounts_overflowed()
+            || self.backlog_count() > 0
+    }
+
+    #[inline(always)]
+    pub fn unconfirmed_accounts_overflowed(&self) -> bool {
+        rsnano_ledger_store::unconfirmed_accounts_overflowed()
+    }
+
+    #[inline(always)]
+    pub fn unconfirmed_accounts_clear_overflow(&self) {
+        rsnano_ledger_store::unconfirmed_accounts_clear_overflow();
     }
 
     #[inline(always)]
