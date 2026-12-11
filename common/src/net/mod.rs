@@ -168,9 +168,29 @@ pub struct NetworkContext<'a> {
     pub rpc_handles: [smoltcp::iface::SocketHandle; RPC_SOCKET_COUNT],
     pub dashboard_handles: [smoltcp::iface::SocketHandle; DASHBOARD_SOCKET_COUNT],
     pub sockets_to_drop: alloc::vec::Vec<smoltcp::iface::SocketHandle>,
+    ipv6_logged: bool,
 }
 
 impl<'a> NetworkContext<'a> {
+    /// Returns the first global unicast IPv6 address (`2000::/3`) acquired via SLAAC, if any.
+    pub fn global_ipv6_addr(&self) -> Option<smoltcp::wire::Ipv6Address> {
+        for cidr in self.iface.ip_addrs() {
+            if let IpCidr::Ipv6(v6) = cidr {
+                let b = v6.address().octets();
+                if (b[0] & 0xe0) == 0x20 {
+                    return Some(v6.address());
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `true` once SLAAC has configured both a global unicast IPv6 address (`2000::/3`)
+    /// and an IPv6 default route.
+    pub fn has_global_ipv6(&self) -> bool {
+        self.global_ipv6_addr().is_some()
+            && self.iface.routes().get_default_ipv6_route().is_some()
+    }
     pub fn accept_peering(&mut self) -> Option<smoltcp::iface::SocketHandle> {
         use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
         let is_established = {
@@ -228,6 +248,15 @@ impl<'a> NetworkContext<'a> {
             }
         }
         
+        if !self.ipv6_logged {
+            if let Some(v6) = self.global_ipv6_addr() {
+                if self.has_global_ipv6() {
+                    self.ipv6_logged = true;
+                    tracing::info!("[net] IPv6 SLAAC global address: {}", v6);
+                }
+            }
+        }
+
         progress
     }
 
@@ -417,6 +446,7 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
         }
         tracing::info!("[net] Active U-Boot NIC: {}", uboot::eth_get_name());
         uboot::eth_disable_tx_auto_poll();
+        uboot::eth_enable_multicast_rx();
 
         let mut device = NetDevice::Uboot(UbootNetDevice::new(info));
 
@@ -443,6 +473,7 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
             seed = seed.wrapping_mul(0x6364136229384751).wrapping_add(1);
         }
         config.random_seed = seed;
+        config.slaac = true;
 
         // Initialize ephemeral port counter with randomness
         let start_port = (seed % 16384) as u16 + 49152;
@@ -457,8 +488,27 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
             net_cfg.ipv4[2],
             net_cfg.ipv4[3],
         );
+        let link_local_ipv6 = smoltcp::wire::Ipv6Address::from_octets([
+            0xfe,
+            0x80,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            mac_bytes[0] ^ 0x02,
+            mac_bytes[1],
+            mac_bytes[2],
+            0xff,
+            0xfe,
+            mac_bytes[3],
+            mac_bytes[4],
+            mac_bytes[5],
+        ]);
         iface.update_ip_addrs(|ip_addrs| {
             ip_addrs.push(IpCidr::new(IpAddress::Ipv4(static_ip), net_cfg.prefix_len)).unwrap();
+            ip_addrs.push(IpCidr::new(IpAddress::Ipv6(link_local_ipv6), 64)).unwrap();
         });
         let gw_ip = Ipv4Address::new(
             net_cfg.gateway[0],
@@ -542,6 +592,7 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
             rpc_handles,
             dashboard_handles,
             sockets_to_drop: alloc::vec::Vec::new(),
+            ipv6_logged: false,
         });
     }
 

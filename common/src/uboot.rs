@@ -272,6 +272,9 @@ static NET_COOKIE_TAG: i32 = 1;
 pub fn eth_disable_tx_auto_poll() {}
 
 #[inline]
+pub fn eth_enable_multicast_rx() {}
+
+#[inline]
 pub fn eth_check_tx_stall() {}
 
 /// Returns the active U-Boot Ethernet device name (e.g. `"eth_rtl8169"` for RTL8127 10GbE).

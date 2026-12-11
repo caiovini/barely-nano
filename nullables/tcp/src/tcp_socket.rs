@@ -39,7 +39,19 @@ impl TcpSocket {
                                 v6.port()
                             )
                         } else {
-                            return Err(anyhow::anyhow!("IPv6 not supported on IPv4-only interface"));
+                            let has_v6 = lock_net_worker()
+                                .as_ref()
+                                .map(|ctx| ctx.has_global_ipv6())
+                                .unwrap_or(false);
+                            if !has_v6 {
+                                return Err(anyhow::anyhow!("No global IPv6 address yet"));
+                            }
+                            smoltcp::wire::IpEndpoint::new(
+                                smoltcp::wire::IpAddress::Ipv6(
+                                    smoltcp::wire::Ipv6Address::from_octets(v6.ip().octets()),
+                                ),
+                                v6.port(),
+                            )
                         }
                     }
                 };
