@@ -220,6 +220,14 @@ const MAC_ADDRESS1_HIGH: usize = EMAC0_BASE + 0x0120;
 const MAC_ADDRESS1_MED: usize = EMAC0_BASE + 0x0124;
 #[cfg(target_arch = "riscv64")]
 const MAC_ADDRESS1_LOW: usize = EMAC0_BASE + 0x0128;
+#[cfg(target_arch = "riscv64")]
+const MAC_MULTICAST_HASH_TABLE1: usize = EMAC0_BASE + 0x0150;
+#[cfg(target_arch = "riscv64")]
+const MAC_MULTICAST_HASH_TABLE2: usize = EMAC0_BASE + 0x0154;
+#[cfg(target_arch = "riscv64")]
+const MAC_MULTICAST_HASH_TABLE3: usize = EMAC0_BASE + 0x0158;
+#[cfg(target_arch = "riscv64")]
+const MAC_MULTICAST_HASH_TABLE4: usize = EMAC0_BASE + 0x015C;
 
 /// CLINT `mtime` timestamp when Hart 1 entered `API_DEV_WRITE` (`emac_send`), or `0` when idle.
 /// Used by secondary harts to issue a delayed `DMA_TRANSMIT_POLL_DEMAND` kick if `emac_send`'s
@@ -258,6 +266,22 @@ pub fn eth_set_mac_addr(mac: &[u8; 6]) {
     }
     #[cfg(not(target_arch = "riscv64"))]
     let _ = mac;
+}
+
+/// Enables all 64 multicast hash buckets on SpacemiT K1 `EMAC0` (`0xCAC8_0150..0xCAC8_015C`)
+/// so IPv6 Neighbor Discovery (`33:33:ff:xx:xx:xx`) and Router Advertisements (`33:33:00:00:00:01`)
+/// pass the hardware MAC filter while keeping unicast filtering (`MAC_ADDRESS_CONTROL = 0x0001`) active.
+#[inline]
+pub fn eth_enable_multicast_rx() {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("fence rw, io", options(nostack));
+        core::ptr::write_volatile(MAC_MULTICAST_HASH_TABLE1 as *mut u32, 0xFFFF);
+        core::ptr::write_volatile(MAC_MULTICAST_HASH_TABLE2 as *mut u32, 0xFFFF);
+        core::ptr::write_volatile(MAC_MULTICAST_HASH_TABLE3 as *mut u32, 0xFFFF);
+        core::ptr::write_volatile(MAC_MULTICAST_HASH_TABLE4 as *mut u32, 0xFFFF);
+        core::arch::asm!("fence io, io", options(nostack));
+    }
 }
 
 /// Called by secondary harts during `adaptive_pause_backoff`. If an `emac_send` call has been
