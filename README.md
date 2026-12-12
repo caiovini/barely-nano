@@ -269,7 +269,6 @@ curl -s -d '{
 | **USB-C NVMe Enclosure** | **USB 3.x M.2 NVMe Enclosure to Host PC** | Used on the host workstation (`/dev/sdX`) with `./build_u-boot.sh /dev/sdX --flash` and `./tools/lmdb_to_nvme.sh` to partition the `255 MiB` `NANO_NODE` FAT32 boot partition, copy `u-boot.itb` / `boot.scr` / `barely-nano.bin` / `config.toml`, and write the 64-shard Nano ledger directly to raw NVMe sectors |
 | **Power Supply** | **$\ge 60\text{ W}$ USB-C PD Power Adapter** | Required to prevent board stalls/brownouts during boot and peak load; the board normally operates between **15 W and 25 W**, but requires a 60 W adapter to avoid stalling |
 | **GbE / 10GbE SFP+ Ethernet** | **Onboard Gigabit (`eth0: ethernet@cac80000`) or Realtek RTL8127 10GbE SFP+** | Works out of the box once the custom `u-boot.itb` is flashed; connect via an **SFP+ cable** or an **SFP+-to-RJ45 adapter** (to use a standard Ethernet cable) for P2P peering, bootstrap, JSON-RPC, WebSocket, and telemetry |
-| **USB-to-TTL UART Adapter** | **3.3V Logic (`115200 8N1`)**, e.g. **DSD TECH SH-U09C5** | Connects to the debug UART0 header (`TX`, `RX`, `GND`) to monitor serial logs (`orpi.log`) |
 
 ### Optional (Recommended) Accessories
 
@@ -277,7 +276,7 @@ curl -s -d '{
 | :--- | :--- | :--- |
 | **HDMI Status Display** | **Waveshare 5-Inch HDMI LCD (`800×480`, SimpleFB)** | Optional (the board runs headless without a display). Driven natively by Hart 15 ([`common/src/hdmi_fb.rs`](common/src/hdmi_fb.rs)) via U-Boot Jump Table `simplefb` (`XRGB8888`, 1 Hz refresh) to display real-time peers, blocks, confirmed height, BPS, active elections, and 12 GB Buffer Pool status |
 | **USB-C to HDMI + USB-C PD Adapter** | **USB-C to HDMI + USB-C Power Delivery (PD) Hub/Adapter** | Optional (only needed when using an HDMI display, since the display must connect through the board's USB-C power port while passing through 60 W PD power) |
-| **Active Heatsink / Fan** | **Pico-ITX PWM Fan / Heatsink** | Keeps the 16-core SpacemiT K3 SoC, RTL8127 10GbE, and PCIe Gen3 ×4 NVMe SSD cool during continuous 24/7 operation |
+| **USB-to-TTL UART Adapter** | **3.3V Logic (`115200 8N1`)**, e.g. **DSD TECH SH-U09C5** | Optional (only needed for debugging). Connects to the debug UART0 header (`TX`, `RX`, `GND`) to monitor serial console logs (`orpi.log`) |
 
 #### Debug UART Wiring (DSD TECH SH-U09C5 → SpacemiT K3 Debug UART0)
 
