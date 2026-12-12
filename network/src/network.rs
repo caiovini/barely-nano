@@ -38,7 +38,8 @@ pub struct Network {
 }
 
 impl Network {
-    const MAX_PEERS_PER_SUBNET: usize = 4;
+    /// Matches RSNano `NetworkConstants::max_peers_per_subnetwork` (16 per IPv4 /24 or IPv6 /32).
+    const MAX_PEERS_PER_SUBNET: usize = 16;
 
     pub fn new(
         clock: Arc<SteadyClock>,
