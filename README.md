@@ -267,14 +267,16 @@ curl -s -d '{
 | **Single-Board Computer** | **SpacemiT K3 Pico-ITX (16 GB LPDDR5)** | 16-core hybrid RVA23 RISC-V SoC (`8× X100 @ 2.4 GHz, VLEN=256` + `8× A100 @ 2.0 GHz, VLEN=1024`; `16 GB` dual-channel LPDDR5 `2 × MT62F2G32D4DS` at `0x1_0000_0000 .. 0x5_0000_0000` hosting a `3.00 GB` Heap and `12.00 GB` 64-shard B-Tree Buffer Pool; onboard **8 MB SPI NOR** `/dev/mtd0..mtd6` for FSBL/OpenSBI/U-Boot + **128 GB UFS**) |
 | **NVMe SSD** | **$\ge 128\text{ GB}$ M.2 2280 PCIe Gen3 ×4** (up to 1 TB) | Installed in the **M.2 M-Key 2280 slot** (`pcie@80000000` `PCIE-0`, bonding dual 2-lane PHYs `phy@81d00000` + `phy@81e00000`; keep the M.2 B-Key slot empty to preserve all 4 PCIe Gen3 lanes). Partition 1 (`nvme 0:1`, `LBA 2048..524,287`, first `255 MiB`, FAT32 label `NANO_NODE`) holds `u-boot.itb`, `u-boot.bin`, `boot.scr`, `config.toml`, and `barely-nano.bin`; raw sectors `>= 256 MiB` (`LBA 524,288+`) store the `BlockBloom` filter, isolated hardware wallet B-Tree (`384 MiB`), and 64-shard B-Tree + WAL ledger (`512 MiB+`) |
 | **USB-C NVMe Enclosure** | **USB 3.x M.2 NVMe Enclosure to Host PC** | Used on the host workstation (`/dev/sdX`) with `./build_u-boot.sh /dev/sdX --flash` and `./tools/lmdb_to_nvme.sh` to partition the `255 MiB` `NANO_NODE` FAT32 boot partition, copy `u-boot.itb` / `boot.scr` / `barely-nano.bin` / `config.toml`, and write the 64-shard Nano ledger directly to raw NVMe sectors |
-| **GbE / 10GbE SFP+ Ethernet** | **Onboard Gigabit (`eth0: ethernet@cac80000`) or Realtek RTL8127 10GbE SFP+** | Active onboard RGMII 1GbE (plus RTL8127 10GbE SFP+ driver support) for P2P peering, bootstrap, JSON-RPC, WebSocket, and telemetry |
+| **Power Supply** | **$\ge 60\text{ W}$ USB-C PD Power Adapter** | Required to prevent board stalls/brownouts during boot and peak load; the board normally operates between **15 W and 25 W**, but requires a 60 W adapter to avoid stalling |
+| **GbE / 10GbE SFP+ Ethernet** | **Onboard Gigabit (`eth0: ethernet@cac80000`) or Realtek RTL8127 10GbE SFP+** | Works out of the box once the custom `u-boot.itb` is flashed; connect via an **SFP+ cable** or an **SFP+-to-RJ45 adapter** (to use a standard Ethernet cable) for P2P peering, bootstrap, JSON-RPC, WebSocket, and telemetry |
 | **USB-to-TTL UART Adapter** | **3.3V Logic (`115200 8N1`)**, e.g. **DSD TECH SH-U09C5** | Connects to the debug UART0 header (`TX`, `RX`, `GND`) to monitor serial logs (`orpi.log`) |
 
 ### Optional (Recommended) Accessories
 
 | Accessory | Specification | Purpose |
 | :--- | :--- | :--- |
-| **HDMI Status Display** | **Waveshare 5-Inch HDMI LCD (`800×480`, SimpleFB)** | Driven natively by Hart 15 ([`common/src/hdmi_fb.rs`](common/src/hdmi_fb.rs)) via U-Boot Jump Table `simplefb` (`XRGB8888`, 1 Hz refresh) to display real-time peers, blocks, confirmed height, BPS, active elections, and 12 GB Buffer Pool status |
+| **HDMI Status Display** | **Waveshare 5-Inch HDMI LCD (`800×480`, SimpleFB)** | Optional (the board runs headless without a display). Driven natively by Hart 15 ([`common/src/hdmi_fb.rs`](common/src/hdmi_fb.rs)) via U-Boot Jump Table `simplefb` (`XRGB8888`, 1 Hz refresh) to display real-time peers, blocks, confirmed height, BPS, active elections, and 12 GB Buffer Pool status |
+| **USB-C to HDMI + USB-C PD Adapter** | **USB-C to HDMI + USB-C Power Delivery (PD) Hub/Adapter** | Optional (only needed when using an HDMI display, since the display must connect through the board's USB-C power port while passing through 60 W PD power) |
 | **Active Heatsink / Fan** | **Pico-ITX PWM Fan / Heatsink** | Keeps the 16-core SpacemiT K3 SoC, RTL8127 10GbE, and PCIe Gen3 ×4 NVMe SSD cool during continuous 24/7 operation |
 
 #### Debug UART Wiring (DSD TECH SH-U09C5 → SpacemiT K3 Debug UART0)
