@@ -39,6 +39,7 @@ pub struct BacklogScan {
     next_account: Account,
     disk_next_account: Account,
     disk_pass_found_unconfirmed: bool,
+    disk_sweep_pending: bool,
 }
 
 impl BacklogScan {
@@ -54,6 +55,7 @@ impl BacklogScan {
             triggered: false,
         }));
 
+        let disk_sweep_pending = ledger.backlog_count() > 0;
         Self {
             scan_loop: Some(BacklogScanLoop {
                 ledger,
@@ -66,6 +68,7 @@ impl BacklogScan {
             next_account: Account::zero(),
             disk_next_account: Account::zero(),
             disk_pass_found_unconfirmed: false,
+            disk_sweep_pending,
         }
     }
 
@@ -109,7 +112,8 @@ impl BacklogScan {
                 // in bounded 256-account slices so hot BufferPool pages are never thrashed.
                 const DISK_FALLBACK_BATCH: usize = 256;
                 let need_disk_scan = ledger.unconfirmed_accounts_overflowed()
-                    || (ledger.tracked_unconfirmed_accounts() == 0 && ledger.backlog_count() > 0);
+                    || (ledger.backlog_count() > 0
+                        && (self.disk_sweep_pending || ledger.tracked_unconfirmed_accounts() == 0));
                 if need_disk_scan {
                     let disk_limit = batch_size.min(DISK_FALLBACK_BATCH);
                     let (disk_accounts, disk_last, disk_done) = ledger
@@ -137,6 +141,7 @@ impl BacklogScan {
                         self.disk_next_account = Account::zero();
                         if !self.disk_pass_found_unconfirmed || ledger.backlog_count() == 0 {
                             ledger.unconfirmed_accounts_clear_overflow();
+                            self.disk_sweep_pending = false;
                         }
                         self.disk_pass_found_unconfirmed = false;
                     } else if let Some(last) = disk_last {
