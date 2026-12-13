@@ -15,7 +15,8 @@
 //! force-cemented; they are seeded into `UnconfirmedAccounts` for normal quorum confirmation.
 
 use alloc::vec::Vec;
-use rsnano_core::{Account, BlockHash};
+use hashbrown::HashMap;
+use rsnano_core::{Account, Amount, BlockHash, PublicKey};
 use rsnano_ledger_store::BtreeStore;
 
 /// Number of accounts with the largest `block_count - confirmation_height` gap to retain.
@@ -100,14 +101,17 @@ pub struct LedgerRecount {
     pub removed_orphan_conf_height: u64,
     pub bootstrap_seeded: u64,
     pub repair_failed: u64,
+    pub repaired_rep_weights: u64,
     pub counters_applied: bool,
     pub applied_block_count: u64,
     pub applied_confirmed_count: u64,
     pub applied_account_count: u64,
+    /// Exact per-representative weight totals accumulated during repair mode (non-zero balances only).
+    pub rep_sums: Option<HashMap<PublicKey, Amount>>,
 
     next_acc: Option<Account>,
     next_conf: Option<Account>,
-    acc_buf: Vec<(Account, u64, BlockHash, u64)>,
+    acc_buf: Vec<(Account, u64, BlockHash, PublicKey, Amount)>,
     conf_buf: Vec<(Account, u64, BlockHash)>,
 }
 
@@ -163,10 +167,12 @@ impl LedgerRecount {
             removed_orphan_conf_height: 0,
             bootstrap_seeded: 0,
             repair_failed: 0,
+            repaired_rep_weights: 0,
             counters_applied: false,
             applied_block_count: 0,
             applied_confirmed_count: 0,
             applied_account_count: 0,
+            rep_sums: None,
             next_acc: None,
             next_conf: None,
             acc_buf: Vec::new(),
@@ -204,6 +210,7 @@ impl LedgerRecount {
     pub fn start_repair(&mut self, store: &BtreeStore, now_tick: u64) {
         self.start(store, now_tick);
         self.repair = true;
+        self.rep_sums = Some(HashMap::new());
     }
 
     #[inline]
@@ -224,7 +231,7 @@ impl LedgerRecount {
         if let Some(start) = self.next_acc {
             let buf = &mut self.acc_buf;
             store.account.for_each_while(start, |acc, info| {
-                buf.push((acc, info.block_count, info.head, info.modified.as_u64()));
+                buf.push((acc, info.block_count, info.head, info.representative, info.balance));
                 if buf.len() >= budget {
                     acc_exhausted = false;
                     return false;
@@ -279,8 +286,9 @@ impl LedgerRecount {
             let a = self.acc_buf.get(i).copied();
             let c = self.conf_buf.get(j).copied();
             match (a, c) {
-                (Some((acc, bc, head, _)), Some((cacc, h, fr))) if acc == cacc => {
+                (Some((acc, bc, head, rep, bal)), Some((cacc, h, fr))) if acc == cacc => {
                     self.record_account(acc, bc, Some(h));
+                    self.record_rep_balance(rep, bal);
                     if self.repair {
                         if h > bc {
                             self.conf_over_queue.push((acc, bc, head, h, fr));
@@ -291,8 +299,9 @@ impl LedgerRecount {
                     i += 1;
                     j += 1;
                 }
-                (Some((acc, bc, head, _)), Some((cacc, _, _))) if acc < cacc => {
+                (Some((acc, bc, head, rep, bal)), Some((cacc, _, _))) if acc < cacc => {
                     self.record_account(acc, bc, None);
+                    self.record_rep_balance(rep, bal);
                     if self.repair && bc > 0 {
                         self.missing_conf_queue
                             .push((acc, bc, head, 0, BlockHash::zero()));
@@ -306,8 +315,9 @@ impl LedgerRecount {
                     }
                     j += 1;
                 }
-                (Some((acc, bc, head, _)), None) => {
+                (Some((acc, bc, head, rep, bal)), None) => {
                     self.record_account(acc, bc, None);
+                    self.record_rep_balance(rep, bal);
                     if self.repair && bc > 0 {
                         self.missing_conf_queue
                             .push((acc, bc, head, 0, BlockHash::zero()));
@@ -355,6 +365,17 @@ impl LedgerRecount {
             return false;
         }
         true
+    }
+
+    #[inline]
+    fn record_rep_balance(&mut self, rep: PublicKey, bal: Amount) {
+        if bal.is_zero() {
+            return;
+        }
+        if let Some(sums) = self.rep_sums.as_mut() {
+            let entry = sums.entry(rep).or_default();
+            *entry = Amount::raw(entry.number().saturating_add(bal.number()));
+        }
     }
 
     #[inline]

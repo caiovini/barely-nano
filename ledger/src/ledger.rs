@@ -4404,12 +4404,44 @@ impl Ledger {
             if now_a != accounts {
                 cache.account_count.store(accounts, Ordering::SeqCst);
             }
+            if let Some(mut rep_sums) = rc.rep_sums.take() {
+                // Reconcile `TABLE_REP_WEIGHTS` and `RepWeightCache` against the exact per-rep
+                // balance sums collected during the full `TABLE_ACCOUNTS` pass. Only changed
+                // entries are written to NVMe to minimize write amplification.
+                let mut existing = alloc::vec::Vec::new();
+                self.store.rep_weight.for_each(|rep, weight| {
+                    existing.push((rep, weight));
+                });
+                let mut repaired = 0u64;
+                for (idx, (rep, old_weight)) in existing.into_iter().enumerate() {
+                    if idx & 0x3ff == 0x3ff {
+                        kernel_common::watchdog::kick();
+                    }
+                    let new_weight = rep_sums.remove(&rep).unwrap_or_default();
+                    if old_weight != new_weight {
+                        self.store.rep_weight.put(rep, new_weight);
+                        self.rep_weights_updater.representation_put(rep, new_weight);
+                        repaired += 1;
+                    }
+                }
+                for (idx, (rep, new_weight)) in rep_sums.into_iter().enumerate() {
+                    if idx & 0x3ff == 0x3ff {
+                        kernel_common::watchdog::kick();
+                    }
+                    if !new_weight.is_zero() {
+                        self.store.rep_weight.put(rep, new_weight);
+                        self.rep_weights_updater.representation_put(rep, new_weight);
+                        repaired += 1;
+                    }
+                }
+                rc.repaired_rep_weights = repaired;
+            }
             rc.counters_applied = true;
             rc.applied_block_count = blocks;
             rc.applied_confirmed_count = confirmed;
             rc.applied_account_count = accounts;
             tracing::info!(
-                "[recount] repair applied: repaired_accounts={} repaired_blocks={} removed_blocks={} repaired_conf_accounts={} repaired_conf_blocks={} removed_orphans={} seeded_bootstrap={} failed={} | block_count {} -> {} | confirmed_count {} -> {} | account_count {} -> {}",
+                "[recount] repair applied: repaired_accounts={} repaired_blocks={} removed_blocks={} repaired_conf_accounts={} repaired_conf_blocks={} removed_orphans={} seeded_bootstrap={} failed={} repaired_rep_weights={} | block_count {} -> {} | confirmed_count {} -> {} | account_count {} -> {}",
                 rc.repaired_accounts,
                 rc.repaired_blocks,
                 rc.removed_blocks,
@@ -4418,6 +4450,7 @@ impl Ledger {
                 rc.removed_orphan_conf_entries,
                 rc.bootstrap_seeded,
                 rc.repair_failed,
+                rc.repaired_rep_weights,
                 now_b,
                 blocks,
                 now_c,
@@ -4943,6 +4976,71 @@ pub(crate) mod slotted_btree_tests {
         assert_eq!(ledger.confirmed_count() as u64, 5 + 4 + block.height());
         // new_null seeds account_count=1; the scan saw 2 accounts (`other`, `co_acc`) and repair added 1 (`account`).
         assert_eq!(ledger.account_count(), 3);
+
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            *kernel_common::storage::SHARDS[i].lock() = None;
+        }
+    }
+
+    #[test]
+    fn ledger_recount_repair_rebuilds_underflowed_rep_weights() {
+        use crate::Ledger;
+        use rsnano_core::{Account, AccountInfo, Amount};
+        let _guard = SHARD_TEST_LOCK.lock();
+        let storage = Arc::new(Mutex::new(StorageContext::new_ramdisk(64)));
+        for i in 0..kernel_common::storage::SHARD_COUNT {
+            let bpm = BufferPool::new(storage.clone(), 64, 1 + i * 128);
+            *kernel_common::storage::SHARDS[i].lock() = Some(BTree::new(bpm));
+        }
+
+        let ledger = Ledger::new_null();
+        let rep_a = rsnano_core::PublicKey::from(101);
+        let rep_b = rsnano_core::PublicKey::from(202);
+        let acc1 = Account::from(1);
+        let acc2 = Account::from(2);
+        let info1 = AccountInfo {
+            head: BlockHash::from(10),
+            representative: rep_a,
+            open_block: BlockHash::from(10),
+            balance: Amount::nano(500),
+            block_count: 1,
+            ..Default::default()
+        };
+        let info2 = AccountInfo {
+            head: BlockHash::from(20),
+            representative: rep_a,
+            open_block: BlockHash::from(20),
+            balance: Amount::nano(250),
+            block_count: 1,
+            ..Default::default()
+        };
+        ledger.store.account.put(&acc1, &info1);
+        ledger.store.account.put(&acc2, &info2);
+
+        let underflowed = Amount::raw(u128::MAX - 100);
+        ledger.store.rep_weight.put(rep_a, underflowed);
+        ledger.rep_weights_updater.representation_put(rep_a, underflowed);
+        ledger.store.rep_weight.put(rep_b, Amount::raw(u128::MAX - 50));
+        ledger
+            .rep_weights_updater
+            .representation_put(rep_b, Amount::raw(u128::MAX - 50));
+
+        let mut rc = crate::LedgerRecount::new();
+        rc.start_repair(&ledger.store, 0);
+        while ledger.recount_step(&mut rc, 16, 0) {}
+
+        assert!(rc.counters_applied);
+        assert!(rc.repaired_rep_weights >= 2);
+        assert_eq!(ledger.weight(&rep_a), Amount::nano(750));
+        assert_eq!(ledger.weight(&rep_b), Amount::zero());
+        assert_eq!(
+            ledger.store.rep_weight.get(&(), &rep_a),
+            Some(Amount::nano(750))
+        );
+        assert_eq!(
+            ledger.store.rep_weight.get(&(), &rep_b),
+            Some(Amount::zero())
+        );
 
         for i in 0..kernel_common::storage::SHARD_COUNT {
             *kernel_common::storage::SHARDS[i].lock() = None;
