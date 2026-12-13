@@ -283,13 +283,32 @@ impl BlockAckProcessor {
                         let forward_start = self
                             .ledger
                             .find_forward_gap_start(&account, true);
+                        let fallback_head = if forward_start.is_zero() {
+                            self.ledger
+                                .store
+                                .account
+                                .get(&account)
+                                .map(|i| i.head)
+                                .filter(|h| !h.is_zero() && self.ledger.store.block.exists(h))
+                                .unwrap_or_default()
+                        } else {
+                            rsnano_core::BlockHash::zero()
+                        };
                         let mut guard = self.state.lock();
                         if !forward_start.is_zero() {
                             guard
                                 .candidate_accounts
                                 .set_forward_gap_target(account, forward_start);
+                        } else if !fallback_head.is_zero() {
+                            // No internal gap: `dep_hash` is simply ahead of `head`. Pin
+                            // `gap_target = head` so `PriorityRequester` pulls forward from
+                            // `head` instead of re-entering `next.fails > 0 => target = dep_hash`.
+                            guard
+                                .candidate_accounts
+                                .set_forward_gap_target(account, fallback_head);
                         } else {
                             guard.candidate_accounts.clear_gap_target(&account);
+                            guard.candidate_accounts.priority_down(&account);
                         }
                         guard.candidate_accounts.reset_last_request(&account);
                         guard.candidate_accounts.priority_set_safe(&account);
