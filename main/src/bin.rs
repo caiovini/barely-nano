@@ -1148,7 +1148,15 @@ fn run_consensus_and_elections_loop(
             let aec_limit = if catching_up { 512 } else { 4096 };
             let scan_due = !catching_up || (mtime - last_scheduler_tick > millis(500));
             if scan_due {
-                if node_arc.active.read().len() < aec_limit
+                let non_hinted_active = {
+                    let active = node_arc.active.read();
+                    active.len().saturating_sub(
+                        active.count_by_behavior(
+                            rsnano_node::consensus::election::ElectionBehavior::Hinted,
+                        ),
+                    )
+                };
+                if non_hinted_active < aec_limit
                     && node_arc.election_schedulers.priority.len() < 512
                     && node_arc.ledger.has_unconfirmed_backlog_work()
                 {
