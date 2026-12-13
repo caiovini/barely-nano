@@ -2,6 +2,7 @@ mod block_inspector;
 mod bootstrap_server;
 mod bootstrapper;
 mod cleanup;
+pub mod reply_diag;
 mod requesters;
 mod response_processor;
 

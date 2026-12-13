@@ -66,6 +66,9 @@ pub struct CandidateAccounts {
     pull_type_decider: PullTypeDecider,
     sync_dep_cursor: Account,
     gap_targets: alloc::collections::BTreeMap<Account, (BlockHash, u16)>,
+    /// Diagnostics only: last `block()` rejections as `(account, dependency, reason)`.
+    /// reason: 1 = dead dependency, 2 = blocking insert refused, 3 = already blocked
+    block_failures: alloc::collections::VecDeque<(Account, BlockHash, u8)>,
 }
 
 impl CandidateAccounts {
@@ -92,7 +95,25 @@ impl CandidateAccounts {
             pull_type_decider: Default::default(),
             sync_dep_cursor: Account::from(1),
             gap_targets: Default::default(),
+            block_failures: Default::default(),
         }
+    }
+
+    fn record_block_failure(&mut self, account: Account, dependency: BlockHash, reason: u8) {
+        if self.block_failures.len() >= 8 {
+            self.block_failures.pop_front();
+        }
+        self.block_failures.push_back((account, dependency, reason));
+    }
+
+    /// Diagnostics only: recent `block()` rejections, oldest first.
+    pub fn recent_block_failures(&self) -> alloc::vec::Vec<(Account, BlockHash, u8)> {
+        self.block_failures.iter().copied().collect()
+    }
+
+    /// Diagnostics only: `(dead dependency hashes, dead dependency accounts)`.
+    pub fn dead_marker_counts(&self) -> (usize, usize) {
+        self.blocking.dead_marker_counts()
     }
 
     pub fn priority_up(&mut self, account: &Account) -> PriorityUpResult {
@@ -247,6 +268,7 @@ impl CandidateAccounts {
         let removed = self.priorities.remove(&account);
         if self.blocking.is_dead_dependency(&dependency) {
             self.blocking.remove(&account);
+            self.record_block_failure(account, dependency, 1);
             return false;
         }
         #[cfg(not(test))]
@@ -269,6 +291,7 @@ impl CandidateAccounts {
                 dependency_account: Account::zero(),
                 added: now,
             }) {
+                self.record_block_failure(account, dependency, 2);
                 return false;
             }
             #[cfg(not(test))]
@@ -277,16 +300,31 @@ impl CandidateAccounts {
                 if !dep_acc.is_zero() {
                     let (ancestor, cycle_acc) = self.blocking.resolve_ancestor_or_cycle(&dep_acc);
                     if let Some(cycle_acc) = cycle_acc {
-                        self.unblock(cycle_acc, None);
+                        // Never immediately re-unblock `account` (which just failed with GapSource)
+                        // without advancing around the cycle; prefer `dep_acc` targeted directly at
+                        // `dependency` so `BlocksByHash(dependency)` heals internal gaps/forks.
+                        let break_acc = if cycle_acc == account && dep_acc != account {
+                            dep_acc
+                        } else {
+                            cycle_acc
+                        };
+                        let target_dep = if break_acc == dep_acc {
+                            Some(dependency)
+                        } else {
+                            None
+                        };
+                        self.unblock_cycle_member(break_acc, target_dep);
+                        self.priority_set_safe(&break_acc);
+                    } else if let Some(target) = ancestor {
+                        self.priority_set_safe(&target);
                     }
-                    let target = ancestor.or(cycle_acc).unwrap_or(dep_acc);
-                    self.priority_set_safe(&target);
                 }
             }
 
             self.trim_overflow();
             true
         } else {
+            self.record_block_failure(account, dependency, 3);
             false
         }
     }
@@ -306,6 +344,27 @@ impl CandidateAccounts {
 
     pub fn mark_dead_dependency(&mut self, hash: &BlockHash) -> usize {
         self.blocking.mark_dead_dependency(hash)
+    }
+
+    /// Unblocks a cycle member and targets it at the exact missing send hash waited on by its
+    /// dependent(s), so `PriorityRequester` issues `BlocksByHash(dep)` instead of re-pulling
+    /// `head` into the same `GapSource` loop.
+    pub fn unblock_cycle_member(
+        &mut self,
+        account: Account,
+        target_hash: Option<BlockHash>,
+    ) -> bool {
+        let dep = target_hash
+            .filter(|h| !h.is_zero())
+            .or_else(|| self.blocking.next_dependency_for_account(&account));
+        if self.unblock(account, None) {
+            if let Some(dep_hash) = dep {
+                self.set_gap_target(account, dep_hash);
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn unblock(&mut self, account: Account, hash: Option<BlockHash>) -> bool {
@@ -446,6 +505,61 @@ impl CandidateAccounts {
 
     pub fn count_by_dependency_account(&self, account: &Account) -> usize {
         self.blocking.count_by_dependency_account(account)
+    }
+
+    /// Diagnostics only: top `n` dependency accounts by blocked-waiter count, including what
+    /// each one is itself blocked on and the root its dependency chain resolves to.
+    pub fn top_blockers(&self, n: usize) -> alloc::vec::Vec<BlockerInfo> {
+        self.blocking
+            .top_dependency_accounts(n)
+            .into_iter()
+            .map(|(acc, waiters)| {
+                let own = self.blocking.get(&acc);
+                let (root, cycle) = if own.is_some() {
+                    self.blocking.resolve_ancestor_or_cycle(&acc)
+                } else {
+                    (None, None)
+                };
+                BlockerInfo {
+                    account: acc,
+                    waiters,
+                    prioritized: self.priorities.contains(&acc),
+                    blocked: own.is_some(),
+                    dead: self.blocking.is_dead_account(&acc),
+                    own_dependency: own.map(|e| e.dependency).unwrap_or_default(),
+                    own_dependency_account: own.map(|e| e.dependency_account).unwrap_or_default(),
+                    root,
+                    cycle,
+                }
+            })
+            .collect()
+    }
+
+    /// Diagnostics only: up to `n` prioritized accounts as
+    /// `(account, priority, fails, is_safe_pull, gap_target)`.
+    pub fn priority_snapshot(
+        &self,
+        n: usize,
+    ) -> alloc::vec::Vec<(Account, f64, usize, bool, Option<BlockHash>)> {
+        self.priorities
+            .iter()
+            .take(n)
+            .filter_map(|(_, acc)| self.priorities.get(acc))
+            .map(|e| {
+                (
+                    e.account,
+                    e.priority.as_f64(),
+                    e.fails,
+                    e.pull_type == PullType::Safe,
+                    self.gap_target(&e.account),
+                )
+            })
+            .collect()
+    }
+
+    /// Diagnostics only: up to `n` blocked accounts whose dependency account is unknown.
+    pub fn unknown_blockers(&self, n: usize) -> alloc::vec::Vec<(Account, BlockHash)> {
+        self.blocking.unknown_dependencies(n)
     }
 
     pub fn blocking_unknown_len(&self) -> usize {
@@ -619,7 +733,7 @@ impl CandidateAccounts {
         }
         #[cfg(not(test))]
         for cycle_acc in cycle_accounts {
-            if self.unblock(cycle_acc, None) {
+            if self.unblock_cycle_member(cycle_acc, None) {
                 inserted += 1;
             }
         }
@@ -726,6 +840,24 @@ impl Default for CandidateAccounts {
 }
 
 use super::pull_type_decider::PullType;
+
+/// Diagnostics snapshot of one bootstrap dependency account (see `top_blockers`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockerInfo {
+    pub account: Account,
+    pub waiters: usize,
+    pub prioritized: bool,
+    pub blocked: bool,
+    pub dead: bool,
+    /// Block hash this account is itself waiting for (zero if not blocked).
+    pub own_dependency: BlockHash,
+    /// Account owning `own_dependency` (zero if unknown or not blocked).
+    pub own_dependency_account: Account,
+    /// First unblocked account on the dependency chain, if any.
+    pub root: Option<Account>,
+    /// Account where a dependency cycle was detected, if any.
+    pub cycle: Option<Account>,
+}
 
 #[derive(Default, Debug, PartialEq)]
 pub struct PriorityResult {
@@ -1375,6 +1507,71 @@ mod tests {
         candidates.decay_blocking(now);
         candidates.decay_blocking(now + Duration::from_secs(60 * 11));
         assert!(candidates.priority_set_initial(&middle));
+    }
+
+    #[test]
+    fn unblock_cycle_member_sets_gap_target_and_deep_chain_resolves_root() {
+        let mut candidates = CandidateAccounts::default();
+        let now = Timestamp::new_test_instance();
+
+        // 2-account cycle: acc_a waits on dep_b (owned by acc_b), acc_b waits on dep_a (owned by acc_a)
+        let acc_a = Account::from(10);
+        let acc_b = Account::from(20);
+        let dep_a = BlockHash::from(100);
+        let dep_b = BlockHash::from(200);
+        candidates.priority_set_initial(&acc_a);
+        candidates.block(acc_a, dep_b, now);
+        candidates.dependency_update(&dep_b, acc_b);
+        candidates.priority_set_initial(&acc_b);
+        candidates.block(acc_b, dep_a, now);
+        candidates.dependency_update(&dep_a, acc_a);
+
+        assert!(candidates.unblock_cycle_member(acc_b, Some(dep_b)));
+        assert!(!candidates.blocked(&acc_b));
+        assert!(candidates.prioritized(&acc_b));
+        assert_eq!(candidates.gap_target(&acc_b), Some(dep_b));
+
+        // Deep acyclic chain (> 256 hops) must resolve to the unblocked root without false cycle
+        let root = Account::from(10_000);
+        let mut prev = root;
+        for i in 1..=300u64 {
+            let cur = Account::from(10_000 + i);
+            let h = BlockHash::from(20_000 + i);
+            candidates.priority_set_initial(&cur);
+            candidates.block(cur, h, now);
+            candidates.dependency_update(&h, prev);
+            prev = cur;
+        }
+        assert_eq!(candidates.resolve_ancestor_or_cycle(&prev), (Some(root), None));
+    }
+
+    #[test]
+    fn top_blockers_sorted_by_waiters() {
+        let mut candidates = CandidateAccounts::default();
+        let now = Timestamp::new_test_instance();
+        let dep_a = Account::from(100);
+        let dep_b = Account::from(200);
+        // 3 waiters on dep_a, 1 waiter on dep_b, 1 waiter with unknown dependency account
+        for i in 0..5u64 {
+            let waiter = Account::from(10 + i);
+            let hash = BlockHash::from(1000 + i);
+            candidates.priority_set_initial(&waiter);
+            candidates.block(waiter, hash, now);
+            if i < 3 {
+                candidates.dependency_update(&hash, dep_a);
+            } else if i == 3 {
+                candidates.dependency_update(&hash, dep_b);
+            }
+        }
+        let top = candidates.top_blockers(8);
+        assert_eq!(top.len(), 2);
+        assert_eq!((top[0].account, top[0].waiters), (dep_a, 3));
+        assert_eq!((top[1].account, top[1].waiters), (dep_b, 1));
+        assert!(!top[0].blocked);
+        assert_eq!(top[0].root, None);
+        assert_eq!(candidates.top_blockers(1).len(), 1);
+        let unknown = candidates.unknown_blockers(8);
+        assert_eq!(unknown, alloc::vec![(Account::from(14), BlockHash::from(1004))]);
     }
 
     #[test]

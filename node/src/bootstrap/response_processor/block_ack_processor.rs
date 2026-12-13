@@ -58,6 +58,43 @@ impl BlockAckProcessor {
         }
         #[cfg(not(test))]
         Self::diag_log(query, &response, &result);
+        #[cfg(not(test))]
+        if !query.account.is_zero()
+            && matches!(
+                query.query_type,
+                crate::bootstrap::state::QueryType::BlocksByHash
+                    | crate::bootstrap::state::QueryType::BlocksByAccount
+            )
+            && self
+                .state
+                .lock()
+                .candidate_accounts
+                .count_by_dependency_account(&query.account)
+                > 0
+        {
+            let first = response.blocks().front();
+            let first_hash = first.map(|b| b.hash()).unwrap_or_default();
+            crate::bootstrap::reply_diag::record_reply(crate::bootstrap::reply_diag::RootReply {
+                account: query.account,
+                query_type: if query.query_type == crate::bootstrap::state::QueryType::BlocksByHash {
+                    1
+                } else {
+                    2
+                },
+                start: query.hash,
+                requested: query.count.min(0xFFFF) as u16,
+                resp_len: response.blocks().len().min(0xFFFF) as u16,
+                verify: match result {
+                    VerifyResult::Ok => 0,
+                    VerifyResult::NothingNew => 1,
+                    VerifyResult::Invalid => 2,
+                },
+                first_hash,
+                first_prev: first.map(|b| b.previous()).unwrap_or_default(),
+                first_exists: !first_hash.is_zero() && self.ledger.store.block.exists(&first_hash),
+                submitted: 0xFFFF,
+            });
+        }
         let ret = match result {
             VerifyResult::Ok => {
                 self.process_valid_blocks(query, response, channel_id);
@@ -237,7 +274,15 @@ impl BlockAckProcessor {
                         false
                     };
                     if !stepped_back {
-                        let forward_start = self.ledger.find_forward_gap_start(&account, false);
+                        // Always exclude `head` here: if `account` has an internal chain gap
+                        // wider than 32/64 blocks (`has_existing_after` becomes false once the
+                        // 64-block reply no longer reaches the upper edge), walking from
+                        // `open_block` locates the exact lower edge of the gap; if no internal
+                        // gap exists, `find_forward_gap_start(..., true)` returns zero and we
+                        // clear `gap_target` to pull normally from `head`.
+                        let forward_start = self
+                            .ledger
+                            .find_forward_gap_start(&account, true);
                         let mut guard = self.state.lock();
                         if !forward_start.is_zero() {
                             guard
@@ -450,6 +495,8 @@ impl BlockAckProcessor {
         }
 
         let mut batch = alloc::vec::Vec::with_capacity(blocks.len());
+        #[cfg(not(test))]
+        crate::bootstrap::reply_diag::set_submitted(account, blocks.len());
         while let Some(block) = blocks.pop_front() {
             if blocks.is_empty() {
                 // It's the last block submitted for this account chain, reset timestamp to allow more requests
@@ -457,6 +504,8 @@ impl BlockAckProcessor {
                 let state = self.state.clone();
                 #[cfg(not(test))]
                 let ledger = self.ledger.clone();
+                #[cfg(not(test))]
+                let last_hash = block.hash();
                 batch.push(
                     BlockContext::new_with_callback(
                         block,
@@ -464,6 +513,33 @@ impl BlockAckProcessor {
                         channel_id,
                         Box::new(move |res| {
                             stats.inc(StatType::Bootstrap, DetailType::TimestampReset);
+                            #[cfg(not(test))]
+                            {
+                                let is_root = state
+                                    .lock()
+                                    .candidate_accounts
+                                    .count_by_dependency_account(&account)
+                                    > 0;
+                                if is_root {
+                                    use rsnano_ledger::BlockError as E;
+                                    let code = match &res {
+                                        Ok(()) => 0,
+                                        Err(E::GapPrevious) => 1,
+                                        Err(E::Old) => 2,
+                                        Err(E::GapSource) => 3,
+                                        Err(E::GapEpochOpenPending) => 4,
+                                        Err(E::Unreceivable) => 5,
+                                        Err(_) => 9,
+                                    };
+                                    crate::bootstrap::reply_diag::record_outcome(
+                                        crate::bootstrap::reply_diag::RootOutcome {
+                                            account,
+                                            hash: last_hash,
+                                            result: code,
+                                        },
+                                    );
+                                }
+                            }
                             #[cfg(test)]
                             {
                                 let _ = (res, is_full_batch);

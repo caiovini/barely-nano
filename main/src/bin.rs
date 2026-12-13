@@ -1960,6 +1960,137 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         None => alloc::string::String::from("null"),
     };
 
+    // Read-only bootstrap root-blocker diagnostics. The bootstrapper holds this lock almost
+    // continuously during frontier scans, so retry `try_lock` a bounded number of times
+    // (never blocks indefinitely; falls back to `null`).
+    let bootstrap_blockers_json = {
+        let state_arc = node.bootstrapper.get_state();
+        let mut guard = None;
+        for _ in 0..200_000 {
+            if let Some(g) = state_arc.try_lock() {
+                guard = Some(g);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        match guard {
+            Some(state) => {
+                let ca = &state.candidate_accounts;
+                let mut out = alloc::format!(
+                    "{{\"blocking\":{},\"blocking_unknown\":{},\"priorities\":{},\"top\":[",
+                    ca.blocked_len(),
+                    ca.blocking_unknown_len(),
+                    ca.priority_len()
+                );
+                for (k, b) in ca.top_blockers(8).iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    let opt_acc = |a: Option<rsnano_core::Account>| match a {
+                        Some(a) => alloc::format!("\"{}\"", a.encode_account()),
+                        None => alloc::string::String::from("null"),
+                    };
+                    out.push_str(&alloc::format!(
+                        "{{\"account\":\"{}\",\"waiters\":{},\"prioritized\":{},\"blocked\":{},\"dead\":{},\"own_dependency\":\"{}\",\"own_dependency_account\":\"{}\",\"root\":{},\"cycle\":{}}}",
+                        b.account.encode_account(),
+                        b.waiters,
+                        b.prioritized,
+                        b.blocked,
+                        b.dead,
+                        b.own_dependency,
+                        b.own_dependency_account.encode_account(),
+                        opt_acc(b.root),
+                        opt_acc(b.cycle)
+                    ));
+                }
+                out.push_str("],\"priorities_list\":[");
+                for (k, (acc, prio, fails, safe, gap)) in ca.priority_snapshot(16).iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&alloc::format!(
+                        "{{\"account\":\"{}\",\"priority\":{:.3},\"fails\":{},\"safe\":{},\"gap_target\":{}}}",
+                        acc.encode_account(),
+                        prio,
+                        fails,
+                        safe,
+                        match gap {
+                            Some(h) => alloc::format!("\"{}\"", h),
+                            None => alloc::string::String::from("null"),
+                        }
+                    ));
+                }
+                out.push_str("],\"block_failures\":[");
+                for (k, (acc, dep, reason)) in ca.recent_block_failures().iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&alloc::format!(
+                        "{{\"account\":\"{}\",\"dependency\":\"{}\",\"reason\":{}}}",
+                        acc.encode_account(),
+                        dep,
+                        reason
+                    ));
+                }
+                let (dead_deps, dead_accs) = ca.dead_marker_counts();
+                out.push_str(&alloc::format!(
+                    "],\"dead_dependencies\":{},\"dead_accounts\":{}",
+                    dead_deps, dead_accs
+                ));
+                out.push_str(",\"unknown\":[");
+                for (k, (acc, dep)) in ca.unknown_blockers(8).iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&alloc::format!(
+                        "{{\"account\":\"{}\",\"dependency\":\"{}\"}}",
+                        acc.encode_account(),
+                        dep
+                    ));
+                }
+                out.push_str("]}");
+                out
+            }
+            None => alloc::string::String::from("null"),
+        }
+    };
+    // Read-only pull-reply trace for dependency ("root") accounts.
+    let root_trace_json = {
+        let mut out = alloc::string::String::from("{\"replies\":[");
+        for (k, r) in rsnano_node::bootstrap::reply_diag::replies().iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            out.push_str(&alloc::format!(
+                "{{\"account\":\"{}\",\"type\":{},\"start\":\"{}\",\"req\":{},\"len\":{},\"verify\":{},\"first\":\"{}\",\"first_prev\":\"{}\",\"first_exists\":{},\"submitted\":{}}}",
+                r.account.encode_account(),
+                r.query_type,
+                r.start,
+                r.requested,
+                r.resp_len,
+                r.verify,
+                r.first_hash,
+                r.first_prev,
+                r.first_exists,
+                if r.submitted == 0xFFFF { -1i32 } else { r.submitted as i32 }
+            ));
+        }
+        out.push_str("],\"outcomes\":[");
+        for (k, o) in rsnano_node::bootstrap::reply_diag::outcomes().iter().enumerate() {
+            if k > 0 {
+                out.push(',');
+            }
+            out.push_str(&alloc::format!(
+                "{{\"account\":\"{}\",\"hash\":\"{}\",\"result\":{}}}",
+                o.account.encode_account(),
+                o.hash,
+                o.result
+            ));
+        }
+        out.push_str("]}");
+        out
+    };
+
     let net_cfg = kernel_common::net::get_net_config();
     let mut h0_task_buf = [0u8; 24];
     let h0_task = kernel_common::watchdog::hart0_task_name(&mut h0_task_buf);
@@ -1973,7 +2104,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         None => alloc::string::String::new(),
     };
     let body = alloc::format!(
-        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"h0_age_ms\":{},\"h6_age_ms\":{},\"h0_stage\":{},\"h0_task\":\"{}\",\"h5_stage\":{},\"h6_stage\":{},\"fatal_stall\":{},\"panic_info\":\"{}\",\"trap_info\":\"{}\",\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"msgprof_n\":{},\"msgprof_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{}}}",
+        "{{\"network\":\"{}\",\"dashboard_wallet_enabled\":{},\"dashboard_pos_enable\":{},\"uptime_sec\":{},\"unix_time_sec\":{},\"h0_age_ms\":{},\"h6_age_ms\":{},\"h0_stage\":{},\"h0_task\":\"{}\",\"h5_stage\":{},\"h6_stage\":{},\"fatal_stall\":{},\"panic_info\":\"{}\",\"trap_info\":\"{}\",\"blocks_stored\":{},\"blocks_full\":{},\"blocks_pruned\":{},\"blocks_confirmed\":{},\"unchecked\":{},\"bpq_len\":{},\"confirming_set_len\":{},\"active_elections\":{},\"bps\":{},\"cps\":{},\"peers_total\":{},\"peers_outbound\":{},\"online_stake_nano\":{},\"heap_used_mb\":{},\"heap_free_mb\":{},\"slab_cached_mb\":{},\"db_kb\":{},\"db_cache_mb\":{},\"db_free_pages\":{},\"wal_checkpoints\":{},\"wal_pages\":{},\"wal_applied_pages\":{},\"wal_ckpt_ms\":{},\"prof_sig_ms\":{},\"prof_sig_wait_ms\":{},\"prof_sig_help_ms\":{},\"prof_sig_wait_blocks\":{},\"prof_ledger_ms\":{},\"prof_post_ms\":{},\"prof_batches\":{},\"prof_blocks\":{},\"prof_verified\":{},\"ledger_b_jobs\":{},\"ledger_c_jobs\":{},\"hart1_net_ms\":{},\"hart1_msgproc_ms\":{},\"hart1_sig_ms\":{},\"hart1_exec_ms\":{},\"msgprof_n\":{},\"msgprof_ms\":{},\"io_read_n\":{},\"io_read_sectors\":{},\"io_read_wait_ms\":{},\"io_read_dev_ms\":{},\"io_write_n\":{},\"io_write_sectors\":{},\"io_write_wait_ms\":{},\"io_write_dev_ms\":{},\"bpm_miss_n\":{},\"bpm_miss_ms\":{},\"shard_wait_ms_h5\":{},\"shard_hold_ms_h5\":{},\"shard_wait_ms_h6\":{},\"shard_hold_ms_h6\":{},\"lprof_validate_ms\":{},\"lprof_insert_ms\":{},\"miss_n_hart\":{},\"miss_ms_hart\":{},\"shard_hold_ms_hart\":{},\"recount\":{},\"bootstrap_blockers\":{},\"root_trace\":{}}}",
         node.network_params.network.current_network.as_str(),
         net_cfg.dashboard_wallet_enabled,
         net_cfg.dashboard_pos_enable,
@@ -2048,6 +2179,8 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
         miss_ms_hart,
         shard_hold_ms_hart,
         recount_json,
+        bootstrap_blockers_json,
+        root_trace_json,
     );
 
     alloc::format!(
