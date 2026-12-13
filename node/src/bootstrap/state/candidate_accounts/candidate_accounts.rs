@@ -166,8 +166,10 @@ impl CandidateAccounts {
     fn dep_sync_priority(&self, account: &Account) -> Priority {
         match self.blocking.dep_erase_count(account) {
             0 => Self::PRIORITY_INITIAL,
-            1 => Priority::new(0.5),
-            _ => Priority::new(0.25),
+            // Floor at 0.5 (> 2 * PRIORITY_CUTOFF) so a failed optimistic head pull
+            // (`fails == 0`) survives `priority_down` to `fails == 1` and escalates to
+            // targeted `dep_hash` / `PullType::Safe` healing before being erased.
+            _ => Priority::new(0.5),
         }
     }
 
@@ -1398,10 +1400,18 @@ mod tests {
         assert!(candidates.priority_set_safe(&dep_acc));
         assert_eq!(candidates.priority(&dep_acc), Priority::new(0.5));
 
-        // Exhaust again -> 2nd dep erase backs off to 0.25
+        // Exhaust again -> 2nd dep erase keeps floor at 0.5 so 1st fail survives to fails == 1
         while candidates.priority_down(&dep_acc) != PriorityDownResult::Erased {}
         assert!(candidates.priority_set_safe(&dep_acc));
-        assert_eq!(candidates.priority(&dep_acc), Priority::new(0.25));
+        assert_eq!(candidates.priority(&dep_acc), Priority::new(0.5));
+        assert_eq!(
+            candidates.priority_down(&dep_acc),
+            PriorityDownResult::Deprioritized
+        );
+        assert_eq!(
+            candidates.priority_down(&dep_acc),
+            PriorityDownResult::Erased
+        );
 
         // Progress resets backoff to PRIORITY_INITIAL
         candidates.priority_erase(&dep_acc);
