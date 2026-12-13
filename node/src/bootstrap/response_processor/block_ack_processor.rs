@@ -283,14 +283,23 @@ impl BlockAckProcessor {
                         let forward_start = self
                             .ledger
                             .find_forward_gap_start(&account, true);
-                        let fallback_head = if forward_start.is_zero() {
-                            self.ledger
+                        let fallback_anchor = if forward_start.is_zero() {
+                            let conf = self
+                                .ledger
                                 .store
-                                .account
+                                .confirmation_height
                                 .get(&account)
-                                .map(|i| i.head)
-                                .filter(|h| !h.is_zero() && self.ledger.store.block.exists(h))
-                                .unwrap_or_default()
+                                .map(|c| c.frontier)
+                                .filter(|h| !h.is_zero() && self.ledger.store.block.exists(h));
+                            conf.or_else(|| {
+                                self.ledger
+                                    .store
+                                    .account
+                                    .get(&account)
+                                    .map(|i| i.head)
+                                    .filter(|h| !h.is_zero() && self.ledger.store.block.exists(h))
+                            })
+                            .unwrap_or_default()
                         } else {
                             rsnano_core::BlockHash::zero()
                         };
@@ -299,13 +308,15 @@ impl BlockAckProcessor {
                             guard
                                 .candidate_accounts
                                 .set_forward_gap_target(account, forward_start);
-                        } else if !fallback_head.is_zero() {
-                            // No internal gap: `dep_hash` is simply ahead of `head`. Pin
-                            // `gap_target = head` so `PriorityRequester` pulls forward from
-                            // `head` instead of re-entering `next.fails > 0 => target = dep_hash`.
+                        } else if !fallback_anchor.is_zero() {
+                            // No internal gap: `dep_hash` is ahead of `confirmed_frontier` (or on
+                            // the canonical branch past an unconfirmed fork at `head`). Pin
+                            // `gap_target = confirmed_frontier` (falling back to `head`) so
+                            // `PriorityRequester` pulls forward instead of looping on `dep_hash`
+                            // or re-pulling a losing unconfirmed fork.
                             guard
                                 .candidate_accounts
-                                .set_forward_gap_target(account, fallback_head);
+                                .set_forward_gap_target(account, fallback_anchor);
                         } else {
                             guard.candidate_accounts.clear_gap_target(&account);
                             guard.candidate_accounts.priority_down(&account);
