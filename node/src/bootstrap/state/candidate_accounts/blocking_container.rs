@@ -72,6 +72,35 @@ impl BlockingContainer {
         self.len() == 0
     }
 
+    /// Diagnostics only: the `n` known dependency accounts with the most blocked waiters
+    /// (unknown dependency account `0` excluded), sorted descending by waiter count.
+    /// O(unique dependency accounts) with an `n`-sized insertion buffer; no allocation per entry.
+    pub(crate) fn top_dependency_accounts(&self, n: usize) -> Vec<(Account, usize)> {
+        let mut top: Vec<(Account, usize)> = Vec::with_capacity(n + 1);
+        if n == 0 {
+            return top;
+        }
+        for (acc, waiters) in self.by_dependency_account.range(Account::from(1)..) {
+            let count = waiters.len();
+            if top.len() == n && top[n - 1].1 >= count {
+                continue;
+            }
+            let pos = top.partition_point(|(_, c)| *c >= count);
+            top.insert(pos, (*acc, count));
+            top.truncate(n);
+        }
+        top
+    }
+
+    /// Diagnostics only: up to `n` `(blocked account, dependency hash)` pairs whose
+    /// dependency account is still unknown.
+    pub(crate) fn unknown_dependencies(&self, n: usize) -> Vec<(Account, BlockHash)> {
+        self.by_dependency_account
+            .get(&Account::zero())
+            .map(|s| s.iter().take(n).map(|(_, acc, dep)| (*acc, *dep)).collect())
+            .unwrap_or_default()
+    }
+
     #[allow(unused_mut)]
     pub fn insert(&mut self, mut entry: BlockingEntry) -> bool {
         let account = entry.account;
@@ -214,7 +243,7 @@ impl BlockingContainer {
         }
         let mut slow = *start;
         let mut fast = *start;
-        for step in 0..128 {
+        for _step in 0..2048 {
             let Some(fast_entry1) = self.get(&fast) else {
                 return (Some(fast), None);
             };
@@ -241,9 +270,6 @@ impl BlockingContainer {
             }
             if slow == fast {
                 return (None, Some(slow));
-            }
-            if step == 127 {
-                return (None, Some(fast));
             }
         }
         (None, None)
@@ -469,6 +495,11 @@ impl BlockingContainer {
 
     pub fn is_dead_account(&self, account: &Account) -> bool {
         !account.is_zero() && self.dead_dep_accounts.contains(account)
+    }
+
+    /// Diagnostics only: `(dead dependency hashes, dead dependency accounts)`.
+    pub(crate) fn dead_marker_counts(&self) -> (usize, usize) {
+        (self.dead_dependencies.len(), self.dead_dep_accounts.len())
     }
 
     pub fn is_dead_dependency(&self, hash: &BlockHash) -> bool {
