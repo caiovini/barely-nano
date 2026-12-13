@@ -4314,7 +4314,10 @@ impl Ledger {
             return BlockHash::zero();
         }
         let mut curr = start;
-        for _ in 0..max_steps {
+        for step in 0..max_steps {
+            if step & 0xfff == 0xfff {
+                kernel_common::watchdog::kick();
+            }
             if let Some(succ) = self.store.successors.get(&curr) {
                 if !succ.is_zero() && succ != curr && self.store.block.exists(&succ) {
                     curr = succ;
@@ -4361,14 +4364,22 @@ impl Ledger {
                 return walked;
             }
         }
-        let open_block = self
-            .store
-            .account
-            .get(account)
+        let acc_info = self.store.account.get(account);
+        let open_block = acc_info
+            .as_ref()
             .map(|i| i.open_block)
             .unwrap_or_default();
         if !open_block.is_zero() && self.store.block.exists(&open_block) {
-            let walked = self.advance_existing_chain(open_block, 16384);
+            let max_walk = if exclude_head {
+                acc_info
+                    .as_ref()
+                    .map(|i| (i.block_count as usize).saturating_add(16))
+                    .unwrap_or(16384)
+                    .clamp(16384, 2_000_000)
+            } else {
+                16384
+            };
+            let walked = self.advance_existing_chain(open_block, max_walk);
             if !exclude_head || (walked != head && self.is_chain_break(&walked)) {
                 return walked;
             }

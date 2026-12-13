@@ -80,7 +80,7 @@ impl AccountAckProcessor {
         {
             let (ancestor, cycle_acc) = state.candidate_accounts.resolve_ancestor_or_cycle(account);
             if let Some(cycle_acc) = cycle_acc {
-                if state.candidate_accounts.unblock(cycle_acc, None) {
+                if state.candidate_accounts.unblock_cycle_member(cycle_acc, None) {
                     self.stats.inc(
                         StatType::BootstrapAccountSets,
                         DetailType::PriorityUnblocked,
