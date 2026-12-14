@@ -34,7 +34,7 @@ for ((i=0; i<${#ARGS[@]}; i++)); do
         NVME_DEV="${ARGS[$((i+1))]}"
     elif [[ $i -eq 1 && "${arg}" != -* && ( "${MODE}" == "dump" || "${MODE}" == "backup" || "${MODE}" == "read" ) ]]; then
         NVME_DEV="${arg}"
-    elif [[ $i -eq 2 && "${arg}" != -* && ( "${MODE}" == "restore" || "${MODE}" == "write" ) ]]; then
+    elif [[ $i -eq 2 && "${arg}" != -* && ( "${MODE}" == "restore" || "${MODE}" == "write" || "${MODE}" == "convert-16-to-64" || "${MODE}" == "convert" ) ]]; then
         NVME_DEV="${arg}"
     fi
 done
@@ -45,7 +45,7 @@ elif [[ "${MODE}" == "dump" || "${MODE}" == "backup" || "${MODE}" == "read" ]]; 
     if [[ ! -r "${NVME_DEV}" ]]; then
         NEEDS_SUDO=1
     fi
-elif [[ "${MODE}" == "restore" || "${MODE}" == "write" ]]; then
+elif [[ "${MODE}" == "restore" || "${MODE}" == "write" || "${MODE}" == "convert-16-to-64" || "${MODE}" == "convert" ]]; then
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         if [[ -e "${NVME_DEV}" && ! -r "${NVME_DEV}" ]]; then
             NEEDS_SUDO=1

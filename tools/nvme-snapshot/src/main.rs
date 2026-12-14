@@ -26,6 +26,8 @@
 //!    committing `STORAGE_MAGIC` (`"SHARDSH4"`). By default, restoring a ledger snapshot never
 //!    touches `WALLET_STORAGE_LBA` (`384 MB` mark), preserving the node's eFuse-bound wallet keys.
 
+mod convert;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs::{File, OpenOptions};
@@ -36,21 +38,21 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // ── Bare-Metal NVMe Layout Constants (from `common/src/storage/mod.rs`) ──────
-const SECTOR_SIZE: u64 = 512;
-const BLOCK_SIZE: usize = 4096;
-const SHARD_COUNT: usize = 64;
+pub(crate) const SECTOR_SIZE: u64 = 512;
+pub(crate) const BLOCK_SIZE: usize = 4096;
+pub(crate) const SHARD_COUNT: usize = 64;
 
-const BLOOM_HEADER_LBA: u64 = 524_288; // 256 MB mark (1 page = 4 KB)
-const BLOOM_DATA_LBA: u64 = 524_296; // 64 MB = 16,384 pages = 131,072 sectors
-const BLOOM_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const BLOOM_HEADER_LBA: u64 = 524_288; // 256 MB mark (1 page = 4 KB)
+pub(crate) const BLOOM_DATA_LBA: u64 = 524_296; // 64 MB = 16,384 pages = 131,072 sectors
+pub(crate) const BLOOM_BYTES: usize = 64 * 1024 * 1024;
 const BLOOM_MAGIC: u64 = 0x424C_4F4D_5632_0006; // "BLOMV2\x00\x06"
 
-const WALLET_STORAGE_LBA: u64 = 786_432; // 384 MB mark
-const WALLET_TOTAL_PAGES: usize = 4096 + 1 + 64; // 4096 B-Tree pages + 1 header + 64 journal pages (16.25 MB)
+pub(crate) const WALLET_STORAGE_LBA: u64 = 786_432; // 384 MB mark
+pub(crate) const WALLET_TOTAL_PAGES: usize = 4096 + 1 + 64; // 4096 B-Tree pages + 1 header + 64 journal pages (16.25 MB)
 
-const STORAGE_BASE_LBA: u64 = 1_048_576; // 512 MB mark
+pub(crate) const STORAGE_BASE_LBA: u64 = 1_048_576; // 512 MB mark
 const STORAGE_MAGIC: u64 = 0x5348_4152_4453_4834; // "SHARDSH4"
-const BTREE_META_MAGIC: u32 = 0xBEEF_CB03;
+pub(crate) const BTREE_META_MAGIC: u32 = 0xBEEF_CB03;
 
 // ── WAL Constants (from `common/src/storage/wal.rs`) ─────────────────────────
 const WAL_PAGES_DEFAULT: usize = 65_536;
@@ -58,7 +60,7 @@ const DESC_MAGIC: u64 = 0x5741_4C5F_4445_5343; // "WAL_DESC"
 const COMMIT_MAGIC: u64 = 0x5741_4C5F_434D_4954; // "WAL_CMIT"
 const DESC_HDR: usize = 32;
 const ENTRIES_PER_DESC: usize = (BLOCK_SIZE - DESC_HDR) / 8; // 508 entries per 4 KB descriptor page
-const CHECKSUM_SEED: u64 = 0x243F_6A88_85A3_08D3;
+pub(crate) const CHECKSUM_SEED: u64 = 0x243F_6A88_85A3_08D3;
 
 // ── Snapshot File Format (`BNSNAPV1`) ────────────────────────────────────────
 /// 4 KB header at byte offset `0` of the snapshot file:
@@ -88,37 +90,37 @@ const CHECKSUM_SEED: u64 = 0x243F_6A88_85A3_08D3;
 /// - `[4088..4096]`: `header_checksum: u64` (checksum over bytes `0..4088`)
 const SNAPSHOT_MAGIC: u64 = 0x424E_534E_4150_5631; // "BNSNAPV1"
 const SNAPSHOT_VERSION: u32 = 1;
-const FLAG_HAS_BLOOM: u32 = 1 << 0;
-const FLAG_HAS_WALLETS: u32 = 1 << 1;
+pub(crate) const FLAG_HAS_BLOOM: u32 = 1 << 0;
+pub(crate) const FLAG_HAS_WALLETS: u32 = 1 << 1;
 
-const IO_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MB sequential I/O buffer
+pub(crate) const IO_CHUNK_BYTES: usize = 16 * 1024 * 1024; // 16 MB sequential I/O buffer
 
 #[derive(Clone, Copy, Debug, Default)]
-struct ShardSnapEntry {
-    file_offset: u64,
-    next_free_page: u32,
-    root_page_id: u32,
-    first_free_page: u32,
-    checksum: u64,
+pub(crate) struct ShardSnapEntry {
+    pub(crate) file_offset: u64,
+    pub(crate) next_free_page: u32,
+    pub(crate) root_page_id: u32,
+    pub(crate) first_free_page: u32,
+    pub(crate) checksum: u64,
 }
 
 #[derive(Clone, Debug)]
-struct SnapshotHeader {
-    version: u32,
-    flags: u32,
-    created_unix_secs: u64,
-    source_shard_size_pages: u64,
-    cached_accounts: u64,
-    cached_blocks: u64,
-    cached_confirmed: u64,
-    cached_pruned: u64,
-    bloom_offset: u64,
-    bloom_len: u64,
-    bloom_checksum: u64,
-    wallet_offset: u64,
-    wallet_len: u64,
-    wallet_checksum: u64,
-    shards: [ShardSnapEntry; SHARD_COUNT],
+pub(crate) struct SnapshotHeader {
+    pub(crate) version: u32,
+    pub(crate) flags: u32,
+    pub(crate) created_unix_secs: u64,
+    pub(crate) source_shard_size_pages: u64,
+    pub(crate) cached_accounts: u64,
+    pub(crate) cached_blocks: u64,
+    pub(crate) cached_confirmed: u64,
+    pub(crate) cached_pruned: u64,
+    pub(crate) bloom_offset: u64,
+    pub(crate) bloom_len: u64,
+    pub(crate) bloom_checksum: u64,
+    pub(crate) wallet_offset: u64,
+    pub(crate) wallet_len: u64,
+    pub(crate) wallet_checksum: u64,
+    pub(crate) shards: [ShardSnapEntry; SHARD_COUNT],
 }
 
 impl SnapshotHeader {
@@ -228,7 +230,7 @@ fn rd_u32(b: &[u8], off: usize) -> u32 {
 
 /// Fast 64-bit word-mixing hash matching `common/src/storage/wal.rs::checksum`.
 #[inline]
-fn hash_bytes(bytes: &[u8], mut h: u64) -> u64 {
+pub(crate) fn hash_bytes(bytes: &[u8], mut h: u64) -> u64 {
     for w in bytes.chunks_exact(8) {
         let v = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
         h = (h ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -237,7 +239,7 @@ fn hash_bytes(bytes: &[u8], mut h: u64) -> u64 {
     h
 }
 
-fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
+pub(crate) fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         let n = file.read_at(buf, offset)?;
         if n == 0 {
@@ -252,7 +254,7 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
     Ok(())
 }
 
-fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+pub(crate) fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
     while !buf.is_empty() {
         let n = file.write_at(buf, offset)?;
         if n == 0 {
@@ -272,7 +274,7 @@ extern "C" {
 }
 
 /// Queries the size in bytes of a block device or regular file.
-fn query_device_or_file_bytes(file: &File) -> io::Result<u64> {
+pub(crate) fn query_device_or_file_bytes(file: &File) -> io::Result<u64> {
     let meta = file.metadata()?;
     if meta.file_type().is_block_device() {
         // BLKGETSIZE64 on Linux x86_64 = _IOR(0x12, 114, size_t) = 0x80081272
@@ -291,7 +293,7 @@ fn query_device_or_file_bytes(file: &File) -> io::Result<u64> {
 }
 
 /// Ensures a target device path is not mounted or backing `/`.
-fn verify_target_not_mounted(target_path: &Path) -> io::Result<()> {
+pub(crate) fn verify_target_not_mounted(target_path: &Path) -> io::Result<()> {
     let canon = std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
     let canon_str = canon.to_string_lossy();
     let f = File::open("/proc/mounts")?;
@@ -850,8 +852,27 @@ fn run_restore(
     snap_path: &Path,
     nvme_path: &Path,
     include_wallets: bool,
+    no_vlog: bool,
     dry_run: bool,
 ) -> io::Result<()> {
+    let snap_file = File::open(snap_path)?;
+    let snap_len = snap_file.metadata()?.len();
+    let mut hdr_buf = [0u8; BLOCK_SIZE];
+    read_exact_at(&snap_file, &mut hdr_buf, 0)?;
+    let hdr = SnapshotHeader::from_page(&hdr_buf)?;
+
+    if convert::is_16_shard_snapshot(&hdr) {
+        return convert::run_convert_16_to_64(
+            snap_path,
+            nvme_path,
+            &hdr,
+            &snap_file,
+            include_wallets,
+            no_vlog,
+            dry_run,
+        );
+    }
+
     let t0 = Instant::now();
     println!("==================================================================");
     println!(" Barely-Nano Raw Ledger Snapshot -> NVMe Tool (RESTORE)");
@@ -861,12 +882,6 @@ fn run_restore(
     println!("  Wallets      : {}", if include_wallets { "RESTORE (if present in snapshot)" } else { "PRESERVE target NVMe wallets" });
     println!("  Mode         : {}", if dry_run { "DRY RUN (verify checksums only)" } else { "LIVE RESTORE" });
     println!("------------------------------------------------------------------");
-
-    let snap_file = File::open(snap_path)?;
-    let snap_len = snap_file.metadata()?.len();
-    let mut hdr_buf = [0u8; BLOCK_SIZE];
-    read_exact_at(&snap_file, &mut hdr_buf, 0)?;
-    let hdr = SnapshotHeader::from_page(&hdr_buf)?;
 
     let mut total_snap_pages = 0u64;
     for s in &hdr.shards {
@@ -1114,7 +1129,9 @@ fn run_info(path: &Path) -> io::Result<()> {
         println!(" Barely-Nano Snapshot File Info ({})", path.display());
         println!("==================================================================");
         println!("  File Size       : {:.2} GiB ({} bytes)", size_bytes as f64 / (1024.0 * 1024.0 * 1024.0), size_bytes);
-        println!("  Format Version  : BNSNAPV1 (v{})", hdr.version);
+        let is_16 = convert::is_16_shard_snapshot(&hdr);
+        let shard_n = if is_16 { 16 } else { SHARD_COUNT };
+        println!("  Format Version  : BNSNAPV1 (v{}, {} shards{})", hdr.version, shard_n, if is_16 { " — RV2; auto-converts to K3 64-shard SHARDSH5 on restore" } else { "" });
         println!("  Created (Unix)  : {}", hdr.created_unix_secs);
         println!("  Accounts        : {}", hdr.cached_accounts);
         println!("  Blocks          : {}", hdr.cached_blocks);
@@ -1124,7 +1141,7 @@ fn run_info(path: &Path) -> io::Result<()> {
         println!("  Wallets Region  : {}", if (hdr.flags & FLAG_HAS_WALLETS) != 0 { "Included (16.25 MB)" } else { "Not included" });
         println!("  Total B-Tree    : {} pages ({:.2} GiB)", total_pages, (total_pages as f64 * 4096.0) / (1024.0 * 1024.0 * 1024.0));
         println!("------------------------------------------------------------------");
-        for (i, s) in hdr.shards.iter().enumerate() {
+        for (i, s) in hdr.shards[..shard_n].iter().enumerate() {
             println!(
                 "  Shard {:2}: {:8} pages ({:6.2} GiB) | root={:7} | free_head={:7} | off=0x{:010X} | csum=0x{:016X}",
                 i,
@@ -1147,7 +1164,8 @@ fn run_info(path: &Path) -> io::Result<()> {
 fn print_usage(prog: &str) {
     eprintln!("Usage:");
     eprintln!("  {prog} dump <nvme_device> <output_snapshot_file> [--include-wallets] [--dry-run]");
-    eprintln!("  {prog} restore <input_snapshot_file> <nvme_device> [--include-wallets] [--dry-run]");
+    eprintln!("  {prog} restore <input_snapshot_file> <nvme_device> [--include-wallets] [--no-vlog] [--dry-run]");
+    eprintln!("  {prog} convert-16-to-64 <rv2_16shard_snap> <k3_nvme_device> [--include-wallets] [--no-vlog] [--dry-run]");
     eprintln!("  {prog} info <nvme_device_or_snapshot_file>");
     eprintln!();
     eprintln!("Examples:");
@@ -1157,8 +1175,8 @@ fn print_usage(prog: &str) {
     eprintln!("  # 2. Inspect a snapshot file or NVMe drive:");
     eprintln!("  ./tools/nvme_snapshot.sh info database/nano_ledger.snap");
     eprintln!();
-    eprintln!("  # 3. Restore a snapshot file back onto an NVMe drive on /dev/sda:");
-    eprintln!("  ./tools/nvme_snapshot.sh restore database/nano_ledger.snap /dev/sda");
+    eprintln!("  # 3. Restore a 64-shard snapshot (or auto-convert a 16-shard RV2 snapshot -> K3 64-shard SHARDSH5 + VLog):");
+    eprintln!("  ./tools/nvme_snapshot.sh restore database/nano_ledger_orpi.snap /dev/sda");
 }
 
 fn main() {
@@ -1169,6 +1187,7 @@ fn main() {
     }
 
     let mut include_wallets = false;
+    let mut no_vlog = false;
     let mut dry_run = false;
     let mut positional: Vec<&str> = Vec::new();
 
@@ -1179,6 +1198,7 @@ fn main() {
                 return;
             }
             "--include-wallets" | "--wallets" => include_wallets = true,
+            "--no-vlog" | "--inline" => no_vlog = true,
             "--dry-run" | "--verify-only" | "-n" => dry_run = true,
             _ if arg.starts_with('-') && arg != "--dump" && arg != "--restore" && arg != "--info" => {
                 eprintln!("Unknown option: {}", arg);
@@ -1207,7 +1227,7 @@ fn main() {
                 dry_run,
             )
         }
-        "restore" | "write" | "--restore" => {
+        "restore" | "write" | "--restore" | "convert-16-to-64" | "convert" => {
             if positional.len() != 3 {
                 print_usage(&args[0]);
                 std::process::exit(1);
@@ -1216,6 +1236,7 @@ fn main() {
                 Path::new(positional[1]),
                 Path::new(positional[2]),
                 include_wallets,
+                no_vlog,
                 dry_run,
             )
         }
