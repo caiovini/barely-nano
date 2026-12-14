@@ -203,8 +203,8 @@ impl<'a> NetworkContext<'a> {
             let established_socket = self.sockets.remove(self.peering_handle);
             let peering_port = NET_CONFIG.lock().peering_port;
             
-            let tcp_rx_buffer = TcpSocketBuffer::new(alloc::vec![0; 16777216]);
-            let tcp_tx_buffer = TcpSocketBuffer::new(alloc::vec![0; 131072]);
+            let tcp_rx_buffer = TcpSocketBuffer::new(alloc::vec![0; 262144]);
+            let tcp_tx_buffer = TcpSocketBuffer::new(alloc::vec![0; 65535]);
             let mut new_listener = TcpSocket::new(tcp_rx_buffer, tcp_tx_buffer);
             let _ = new_listener.listen(peering_port);
             self.peering_handle = self.sockets.add(new_listener);
@@ -212,7 +212,10 @@ impl<'a> NetworkContext<'a> {
             Some(self.sockets.add(established_socket))
         } else {
             let socket = self.sockets.get_mut::<TcpSocket>(self.peering_handle);
-            if !socket.is_open() {
+            if !matches!(socket.state(), TcpState::Listen | TcpState::SynReceived) {
+                // Recover from CloseWait / FinWait* / TimeWait / Closed so a fast-closing
+                // peer can never wedge the peering listener permanently.
+                socket.abort();
                 let peering_port = NET_CONFIG.lock().peering_port;
                 let _ = socket.listen(peering_port);
             }
@@ -564,8 +567,8 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
         let tcp_socket = TcpSocket::new(tcp_rx_buffer, tcp_tx_buffer);
         let tcp_handle = sockets.add(tcp_socket);
 
-        let tcp_rx_buffer_2 = TcpSocketBuffer::new(vec![0; 16777216]);
-        let tcp_tx_buffer_2 = TcpSocketBuffer::new(vec![0; 131072]);
+        let tcp_rx_buffer_2 = TcpSocketBuffer::new(vec![0; 262144]);
+        let tcp_tx_buffer_2 = TcpSocketBuffer::new(vec![0; 65535]);
         let mut tcp_peering = TcpSocket::new(tcp_rx_buffer_2, tcp_tx_buffer_2);
         let _ = tcp_peering.listen(net_cfg.peering_port);
         let peering_handle = sockets.add(tcp_peering);
