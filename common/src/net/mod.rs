@@ -212,7 +212,10 @@ impl<'a> NetworkContext<'a> {
             Some(self.sockets.add(established_socket))
         } else {
             let socket = self.sockets.get_mut::<TcpSocket>(self.peering_handle);
-            if !socket.is_open() {
+            if !matches!(socket.state(), TcpState::Listen | TcpState::SynReceived) {
+                // Recover from CloseWait / FinWait* / TimeWait / Closed so a fast-closing
+                // peer can never wedge the peering listener permanently.
+                socket.abort();
                 let peering_port = NET_CONFIG.lock().peering_port;
                 let _ = socket.listen(peering_port);
             }
