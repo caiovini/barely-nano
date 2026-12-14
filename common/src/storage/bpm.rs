@@ -140,15 +140,16 @@ pub static NEED_CHECKPOINT: core::sync::atomic::AtomicBool = core::sync::atomic:
 pub static NEED_URGENT_CHECKPOINT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Soft dirty-page watermark per 8-shard WAL half (`~8 MB` per half = `~16 MB` across 16 shards).
+/// Soft dirty-page watermark per 8-shard WAL half (`32 MB` per half = `64 MB` across 16 shards).
 /// Triggers a non-blocking RAM snapshot handoff to Hart 7 (`Queue 3`) well below `HALF_CHECKPOINT_PAGES`
-/// (`4,096` pages / half) so every background checkpoint captures 100% of dirty pages atomically.
-pub const HALF_DIRTY_SOFT_WATERMARK: usize = 2048;
+/// (`12,288` pages / half) so every background checkpoint captures 100% of dirty pages atomically
+/// while giving hot B-Tree pages `4×` more coalescing time in the 5.00 GiB Buffer Pool.
+pub const HALF_DIRTY_SOFT_WATERMARK: usize = 8192;
 
-/// Hard dirty-page ceiling per 8-shard WAL half (`4,096 - 512 = 3,584` pages), leaving 512 pages of
-/// headroom for the active block batch + `PRE_SNAPSHOT_HOOK` so one atomic `8,192`-page WAL batch
+/// Hard dirty-page ceiling per 8-shard WAL half (`12,288 - 1,024 = 11,264` pages), leaving 1,024 pages
+/// of headroom for the active block batch + `PRE_SNAPSHOT_HOOK` so one atomic `24,576`-page WAL batch
 /// always fits every dirty page across all 16 shards without partial/torn commits.
-pub const HALF_DIRTY_HARD_LIMIT: usize = 3584;
+pub const HALF_DIRTY_HARD_LIMIT: usize = 11264;
 
 /// Lock-free per-shard dirty frame count published by each `BufferPool`, used by `wal.rs` and
 /// `BufferPool` watermarks without extra shard lock acquisitions.

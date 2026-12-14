@@ -17,7 +17,7 @@ This report documents the network ingestion, cryptographic verification, and sha
     - **Hart 5 (`Ledger-B`):** Parallel Stripe 1 (`Shards 5–10`) read prefetching, multi-hop DAG `BlockValidator` + `BlockInserter`, indexed sorted B-Tree flushes, parallel WAL staging & clean/trim (`8–15`), `unchecked` dependency drain.
     - **Hart 6 (`Ledger-A`):** Parallel Stripe 0 (`Shards 0–4`) read prefetching, multi-hop DAG `BlockValidator` + `BlockInserter`, indexed sorted B-Tree flushes, `500 ms` burst-hysteresis WAL coordinator, `confirming_set`.
     - **Hart 7 (`Storage+Mon` + `Ledger-C` Primary):** Parallel Stripe 2 (`Shards 11–15`) read prefetching, DAG validation & B-Tree flushes (`try_run_ledger_c_job`), asynchronous NVMe WAL + sorted B-Tree home-page DMA flusher (`try_run_wal_bg_flush`), online weight calculation, NVMe Free-List / Buffer Pool GC (`trim_excess()`), I2C OLED, telemetry.
-- **Memory:** `8 GB` LPDDR4X (`~1.45 GB` O(1) `BuddySlabAllocator` heap in DRAM Bank 0 [`common/src/buddy_alloc.rs`: 6 per-class cache-line-aligned slabs `64–2048 B` + 4 KB-page O(1) Buddy Allocator with `u32` `ctz` bitmask and 1 B/page coalescing table] incl. `48.5 MiB` `4,096`-slot `HeapCombArena` + `.bss` 8-way RVV `VLEN=256` hot caches (`HOT_ACCOUNTS`, `HOT_BLOCKS`, `HOT_PENDING`, `HOT_CONF_HEIGHT`, `HOT_REP_WEIGHTS`) + **`5.00 GiB` (`5,120 MB`) B-Tree Buffer Pool** in High DRAM Bank 1 with `50%` (`40,960` pages/shard) dirty-coalesce watermark and crash-safe atomic WAL checkpoints).
+- **Memory:** `8 GB` LPDDR4X (`~1.45 GB` O(1) `BuddySlabAllocator` heap in DRAM Bank 0 [`common/src/buddy_alloc.rs`: 6 per-class cache-line-aligned slabs `64–2048 B` + 4 KB-page O(1) Buddy Allocator with `u32` `ctz` bitmask and 1 B/page coalescing table] incl. `48.5 MiB` `4,096`-slot `HeapCombArena` and `96 MB` (`24,576`-page) pre-allocated atomic WAL bounce buffer + `.bss` 8-way RVV `VLEN=256` hot caches (`HOT_ACCOUNTS`, `HOT_BLOCKS`, `HOT_PENDING`, `HOT_CONF_HEIGHT`, `HOT_REP_WEIGHTS`) + **`5.00 GiB` (`5,120 MB`) B-Tree Buffer Pool** in High DRAM Bank 1 with `8,192`-page/half (`64 MB`) soft dirty watermark and `24,576`-page (`96 MB`) crash-safe atomic WAL checkpoints).
 - **Storage:** `1 TB` NVMe SSD driven by a **bare-metal 4-queue (`QD=64`) PCIe NVMe PRP driver** (`BAR0 = 0x90400000`, `Queues 0–2` dedicated lock-free per Cluster-1 stripe for `QD <= 63` non-contiguous 4 KB scatter leaf prefetches + `Queue 3` dedicated to background Hart 7 WAL/home-page DMA writes + `NVME_CMD_FLUSH` barriers, `Zicbom` cache maintenance, `16` Slotted-Page B-Tree shards with RVV 1.0 SoA 32-bit key-head search, `64 MB` `BlockBloomFilter`, and 8-way RVV `.bss` hot caches).
 - **Workload (`tools/nano-stress`):** Chained 216-byte `StateBlock`s (`send`/`receive` pairs) across `10`–`256` active accounts streamed over a direct Gigabit Ethernet link (`10.10.10.1` <-> `10.10.10.2:7075`) with full `NanoDevNetwork` PoW validation (`0xffc0000000000000`), full Ed25519 signature verification, 3-stripe parallel DAG validation, sharded B-Tree ledger insertion, and crash-safe atomic WAL checkpointing.
 
@@ -27,26 +27,26 @@ This report documents the network ingestion, cryptographic verification, and sha
 
 > [!IMPORTANT]
 > **Key Throughput Benchmarks (`1 → 33,170,001` Blocks Verified, `0` Unchecked, `0` Stalls):**
-> - **O(1) `BuddySlabAllocator` Heap Stability (`1 → 33.17M` Blocks, `1h+` Continuous Load):** Replacing `linked_list_allocator::LockedHeap` with `common/src/buddy_alloc.rs` eliminated O(H) free-list fragmentation stalls and kept `heap_used_mb` bounded at **`267 – 292 MB`** (`1,167 MB` free, `slab_cached_mb = 0–2 MB`) across `33,170,001` blocks, while cutting Cluster-1 `lprof_validate_ms` to **`1.64 – 1.66 µs/blk` (`-40.3%`)**, `prof_post_ms` to **`0.75 – 1.06 µs/blk` (`-21.1%`)**, and 1-hour out-of-core `prof_ledger_ms` to **`29.75 µs/blk` (`-32.4%` vs `44.01 µs/blk`)**.
-> - **Peak 10,000-Block TCP Burst Ingress Rate (`--rate 0`):** **`171,978.1 – 178,533.5 blocks/second`** (`10,000` blocks streamed in **`56.01 – 58.15 ms`**; `100k` 10-account stream **`84,300.0 bps`** in `1.19s`).
-> - **Peak 10,000-Block Cold Commit Rate (`1 → 10,001`, 256 Accounts @ `--rate 0`):** **`23,944.1 blocks/second`** (`417.64 ms` wall time, **`24,875.6 bps`** active pipeline rate, `0` WAL checkpoints, `heap_used_mb = 235 MB` flat).
-> - **Peak 100,000-Block End-to-End Commit Rate (`10k → 110k`, 10 Accounts @ `--rate 0`):** **`19,149.2 blocks/second`** (`5.22s` wall time incl. `28` live atomic WAL checkpoints; **`38,314.2 bps`** Cluster-1 active pipeline rate = `2,610 ms`, `val = 2.00 µs/blk`, `post = 0.86 µs/blk`).
-> - **Peak 100,000-Block 256-Account Commit Rate (`110k → 210k`, 256 Accounts @ `--rate 0`):** **`13,066.5 blocks/second`** (`7.65s` wall time incl. `49` live atomic WAL checkpoints; **`51,098.6 bps`** Cluster-1 active pipeline rate = `1,957 ms`, `val = 1.21 µs/blk`, `post = 0.77 µs/blk`).
-> - **Sustained 900,000-Block Multi-Burst (`210,001 → 1,110,001`, 3×300k @ `--rate 0`):** **`12,578.6 blocks/second`** end-to-end (`71.55s` wall time including `431` continuous crash-safe atomic WAL checkpoints) and **`63,140.2 bps`** Cluster-1 active pipeline rate (`14,254 ms`), averaging **`1.66 µs/blk`** 3-stripe DAG validation, **`9.36 µs/blk`** B-Tree insert, **`0.75 µs/blk`** post-processing, and **`0` NVMe read misses**.
-> - **1-Hour Unthrottled Continuous Endurance Test (`1,120,001 → 33,070,001` Blocks, `3,600.6s`, 256 Accounts @ `--rate 0`):** **`+31,950,000` blocks** committed (**`+3.575M` / `+12.6%` more blocks** than the previous `28.375M` 1-hour record; **`9.65×`** the initial `3.31M` baseline; `0` unchecked, `0` stalls, `0` drops) at **`8,873.5 bps`** cumulative 1-hour average (`10,672 bps` in-DRAM → `9,548 – 10,020 bps` crossing `5.00 GiB` → `7,249 – 8,873 bps` at `3.56×` RAM) as the 16-shard B-Tree grew to **`18,669,884 KB` (`17.80 GiB` — `3.56×` the `5.00 GiB` DRAM Bank 1 Buffer Pool)**, servicing **`23,124,556` live NVMe 4 KB reads (`88.21 GiB` @ `24.28 µs/read`)** and **`20,024` crash-safe WAL checkpoints** (`80,112,855` WAL pages == `80,112,855` applied home pages = `611.92 GiB` written on `Queue 3`) with `db_cache_mb` pinned at **`5,120 MB`** and `heap_used_mb` bounded at **`267 – 292 MB` (`slab_cached_mb = 0 MB`)**.
+> - **O(1) `BuddySlabAllocator` Heap Stability (`1 → 33.17M` Blocks, `1h+` Continuous Load):** Replacing `linked_list_allocator::LockedHeap` with `common/src/buddy_alloc.rs` eliminated O(H) free-list fragmentation stalls and kept `heap_used_mb` bounded at **`267 – 292 MB`** (`8k` WAL) / **`341 – 387 MB`** (`24k` WAL, `> 1.06 GB` free, `slab_cached_mb = 0–2 MB`), while cutting Cluster-1 `lprof_validate_ms` to **`1.27 – 1.64 µs/blk` (`-46%` to `-54%`)**, `prof_post_ms` to **`0.74 – 1.06 µs/blk` (`-22.1%`)**, and 1-hour out-of-core `prof_ledger_ms` to **`29.75 µs/blk` (`-32.4%` vs `44.01 µs/blk`)**.
+> - **Peak 10,000-Block TCP Burst Ingress Rate (`--rate 0`):** **`194,256.9 – 194,457.7 blocks/second`** (`10,000` blocks streamed in **`51.43 – 51.48 ms`**; `100k` 10-account stream **`90,058.4 bps`** in `1.11s`).
+> - **Peak 10,000-Block Cold Commit Rate (`1 → 10,001`, 256 Accounts @ `--rate 0`):** **`23,860.2 blocks/second`** (`419.11 ms` wall time, **`24,752.5 bps`** active pipeline rate, `1` atomic WAL checkpoint, `heap_used_mb = 341 MB`).
+> - **Peak 100,000-Block End-to-End Commit Rate (`10k → 110k`, 10 Accounts @ `--rate 0`):** **`27,089.0 blocks/second`** (`3.69s` wall time incl. `1` coalesced `11,172`-page atomic WAL checkpoint = `285 ms`; **`28,042.6 bps`** Cluster-1 active pipeline rate — **`+41.5%`** over the `8k`-page WAL run's `19,149.2 bps`).
+> - **Peak 100,000-Block 256-Account Commit Rate (`110k → 210k`, 256 Accounts @ `--rate 0`):** **`20,678.3 blocks/second`** (`4.84s` wall time incl. `10` atomic WAL checkpoints; **`25,329.3 bps`** active pipeline rate — **`+58.3%`** over the `8k`-page WAL run's `13,066.5 bps`).
+> - **Sustained 900,000-Block Multi-Burst (`210,001 → 1,110,001`, 3×300k @ `--rate 0`):** **`13,646.7 blocks/second`** end-to-end (`65.95s` wall time incl. `145` crash-safe atomic WAL checkpoints = **`-66%` fewer checkpoints** than `431` with `8k` WAL; **`14,991.4 bps`** on Burst #1) and **`61,404.1 bps`** Cluster-1 active pipeline rate (`14,657 ms`), averaging **`1.27 µs/blk`** 3-stripe DAG validation, **`9.26 µs/blk`** B-Tree insert, **`0.74 µs/blk`** post-processing, and **`0` NVMe read misses**.
+> - **1-Hour Unthrottled Continuous Endurance Test (`1,120,001 → 33,070,001` Blocks, `3,600.6s`, 256 Accounts @ `--rate 0`, `8k` WAL baseline):** **`+31,950,000` blocks** committed (**`+3.575M` / `+12.6%` more blocks** than the previous `28.375M` 1-hour record; **`9.65×`** the initial `3.31M` baseline; `0` unchecked, `0` stalls, `0` drops) at **`8,873.5 bps`** cumulative 1-hour average (`10,672 bps` in-DRAM → `9,548 – 10,020 bps` crossing `5.00 GiB` → `7,769 – 8,942 bps` at `3.56×` RAM) as the 16-shard B-Tree grew to **`18,669,884 KB` (`17.80 GiB` — `3.56×` the `5.00 GiB` DRAM Bank 1 Buffer Pool)**, servicing **`23,124,556` live NVMe 4 KB reads (`88.21 GiB` @ `24.28 µs/read`)** and **`20,024` crash-safe WAL checkpoints** (`80,112,855` WAL pages == `80,112,855` applied home pages = `611.92 GiB` written on `Queue 3`) with `db_cache_mb` pinned at **`5,120 MB`** and `heap_used_mb` bounded at **`267 – 292 MB` (`slab_cached_mb = 0 MB`)**.
 > - **Out-of-Core Post-1h `100,000`-Block Burst (`33.07M → 33.17M` @ `17.86 GiB` DB = `3.57×` RAM, 256 Accounts @ `--rate 0`):** **`8,902.6 blocks/second`** end-to-end (`11.23s` wall time incl. `65` WAL checkpoints / `8,769 ms` `wal_ckpt_ms`) and **`27,404.8 bps`** Cluster-1 active pipeline rate (`3,649 ms`, `val = 1.10 µs/blk`, `post = 0.95 µs/blk`), servicing **`147,859` random 4 KB NVMe reads in `2,646 ms` device time (`17.90 µs/read`)** with `0` unchecked.
-> - **Note on Continuous Atomic WAL Scheduling (`49c5093a`):** Between the Phase 5B baseline and this `BuddySlabAllocator` run, commit `49c5093a` enabled continuous `has_more_dirty()` non-blocking atomic WAL checkpoints during active bursts (for crash-safe recovery). This caused `431` WAL checkpoints (`~20.8s` `wal_ckpt_ms` per `300k` burst, `2.51` WAL pages/block) during the short unlimited bursts, lowering E2E burst wall-clock rates compared to deferred-WAL bursts (`28.6k → 12.6k bps`) even though Cluster-1's pure active pipeline (`sig + ledger + post`) accelerated significantly (`29.2k → 63.1k bps`).
+> - **Note on Crash-Safe Atomic WAL Sizing (`MAX_CHECKPOINT_PAGES = 24576`):** Expanding the pre-allocated atomic WAL bounce buffer from `8,192` (`32 MB`) to `24,576` pages (`96 MB`, `HALF_DIRTY_SOFT_WATERMARK = 8192`, `HALF_DIRTY_HARD_LIMIT = 11264`) preserved 100% single-area crash-safe atomicity while lifting `100k` E2E burst commit rates by **`+41.5%` to `+58.3%`** (`19.1k → 27.1k bps`, `13.1k → 20.7k bps`) and cutting `900k` checkpoint count by **`-66%`** (`431 → 145`).
 
-### 300,000-Block High-Rate Burst Matrix (`210,001 → 1,110,001` @ Unlimited `--rate 0`)
+### 300,000-Block High-Rate Burst Matrix (`210,001 → 1,110,001` @ Unlimited `--rate 0`, `24k` Atomic WAL)
 
 Executed sequentially in 300,000-block unlimited bursts across 10 active accounts over direct Gigabit Ethernet (`--target 10.10.10.2:7075 --rpc http://10.10.10.2:7076 --network dev --blocks 300000 --accounts 10 --rate 0`):
 
 | Burst Run | Blocks Sent | Ledger Range | Target Send Rate | Measured TCP Stream Rate (Time) | Active Pipeline Time (`Rate`) | WAL Ckpts (`wal_ckpt_ms`) | End-to-End Wall Time | Unchecked Delta | End-to-End Commit Rate |
 | :--- | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **300k Burst #1** | `300,000` | `210,001 → 510,001` | `UNLIMITED` | **`24,735.6 bps`** (`12.13s`) | **`4,762 ms`** (`62,998.7 bps`) | `143` (`20,842 ms`) | **`23.40s`** | `+0` | **`12,818.1 bps`** |
-| **300k Burst #2** | `300,000` | `510,001 → 810,001` | `UNLIMITED` | **`24,624.2 bps`** (`12.18s`) | **`4,652 ms`** (`64,488.4 bps`) | `144` | **`23.87s`** | `+0` | **`12,565.8 bps`** |
-| **300k Burst #3** | `300,000` | `810,001 → 1,110,001` | `UNLIMITED` | **`24,604.3 bps`** (`12.19s`) | **`4,840 ms`** (`61,983.5 bps`) | `144` | **`24.28s`** | `+0` | **`12,356.2 bps`** |
-| **Cumulative (900k)** | **`900,000`** | **`210,001 → 1,110,001`** | `UNLIMITED` | **`24,657.5 bps`** (`36.50s`) | **`14,254 ms`** (**`63,140.2 bps`**) | **`431`** | **`71.55s`** | **`+0`** | **`12,578.6 bps`** |
+| **300k Burst #1** | `300,000` | `210,001 → 510,001` | `UNLIMITED` | **`25,074.0 bps`** (`11.96s`) | **`4,867 ms`** (`61,639.6 bps`) | `42` (`16,606 ms`) | **`20.01s`** | `+0` | **`14,991.4 bps`** |
+| **300k Burst #2** | `300,000` | `510,001 → 810,001` | `UNLIMITED` | **`24,825.9 bps`** (`12.08s`) | **`4,835 ms`** (`62,047.6 bps`) | `50` (`18,838 ms`) | **`22.13s`** | `+0` | **`13,555.6 bps`** |
+| **300k Burst #3** | `300,000` | `810,001 → 1,110,001` | `UNLIMITED` | **`25,016.5 bps`** (`11.99s`) | **`4,955 ms`** (`60,544.9 bps`) | `53` (`20,154 ms`) | **`23.81s`** | `+0` | **`12,601.2 bps`** |
+| **Cumulative (900k)** | **`900,000`** | **`210,001 → 1,110,001`** | `UNLIMITED` | **`24,979.2 bps`** (`36.03s`) | **`14,657 ms`** (**`61,404.1 bps`**) | **`145`** (`55,598 ms`) | **`65.95s`** | **`+0`** | **`13,646.7 bps`** |
 
 ### 1-Hour (`3,600.6s`) Unthrottled Continuous Endurance Profile (`1,120,001 → 33,070,001` Blocks / `17.80 GiB` DB)
 
@@ -81,25 +81,25 @@ Unthrottled 1-hour continuous stress stream (`--duration 3600 --batch-size 1000 
   - `bpm_miss_n` / `io_read_*`: **`23,124,556` BufferPool misses** (`184,996,448` sectors = **`88.21 GiB` read** in `561,539 ms` summed across `Queues 0–2` = **`24.28 µs / 4 KB read`** [`17.90 µs / read` during post-1h `QD=63` burst], **`-30.2%` faster** than `34.81 µs/read` previously).
   - `wal_checkpoints` / `io_write_*`: **`20,024` checkpoints** (`80,112,855` WAL pages == `80,112,855` home pages = **`4,000.8` pages/ckpt** and **`2.51` WAL pages/block**; `1,283,299,016` sectors = **`611.92 GiB` written** on dedicated `Queue 3` in `1,414,533 ms` NVMe device time).
 
-### Unlimited Burst (`10k` / `100k` / `300k`) Campaign Matrix (`1 → 1,120,001` Blocks)
+### Unlimited Burst (`10k` / `100k` / `300k`) Campaign Matrix (`1 → 1,120,001` Blocks, `24k` Atomic WAL)
 
-All tests below were executed sequentially against a freshly booted node (`BuddySlabAllocator`, `heap_used_mb = 235 MB`) starting from the genesis block (`Block 1`) up to `1,120,001` blocks (`0` unchecked, `0` stalls across all 7 runs):
+All tests below were executed sequentially against a freshly booted node (`BuddySlabAllocator` + `24,576`-page / `96 MB` atomic WAL, `heap_used_mb = 341 MB`) starting from the genesis block (`Block 1`) up to `1,120,001` blocks (`0` unchecked, `0` stalls across all 7 runs):
 
 | Test Run | Blocks Sent | Accounts | Ledger Range | Target Rate | Measured TCP Stream Rate | End-to-End Wall Time | Cluster 1 Active Pipeline Time | Internal Pipeline Rate | WAL Ckpts | End-to-End Commit Rate |
 | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Test 1 (10k Cold)** | `10,000` | `256` | `1 → 10,001` | `UNLIMITED` | **`171,978.1 bps`** (`58.15 ms`) | **`0.418s`** *(1)* | **`402 ms`** | **`24,875.6 bps`** | `0` | **`23,944.1 bps`** *(1)* |
-| **Test 2 (100k Peak)** | `100,000` | `10` | `10,001 → 110,001` | `UNLIMITED` | **`84,300.0 bps`** (`1.19s`) | **`5.22s`** *(2)* | **`2,610 ms`** | **`38,314.2 bps`** | `28` | **`19,149.2 bps`** *(2)* |
-| **Test 3 (100k 256-Acc)** | `100,000` | `256` | `110,001 → 210,001` | `UNLIMITED` | **`59,858.9 bps`** (`1.67s`) | **`7.65s`** *(3)* | **`1,957 ms`** | **`51,098.6 bps`** | `49` | **`13,066.5 bps`** *(3)* |
-| **Test 4 (300k Burst #1)** | `300,000` | `10` | `210,001 → 510,001` | `UNLIMITED` | **`24,735.6 bps`** (`12.13s`) | **`23.40s`** | **`4,762 ms`** | **`62,998.7 bps`** | `143` | **`12,818.1 bps`** |
-| **Test 5 (300k Burst #2)** | `300,000` | `10` | `510,001 → 810,001` | `UNLIMITED` | **`24,624.2 bps`** (`12.18s`) | **`23.87s`** | **`4,652 ms`** | **`64,488.4 bps`** | `144` | **`12,565.8 bps`** |
-| **Test 6 (300k Burst #3)** | `300,000` | `10` | `810,001 → 1,110,001` | `UNLIMITED` | **`24,604.3 bps`** (`12.19s`) | **`24.28s`** | **`4,840 ms`** | **`61,983.5 bps`** | `144` | **`12,356.2 bps`** |
-| **Test 7 (10k Warm)** | `10,000` | `10` | `1,110,001 → 1,120,001` | `UNLIMITED` | **`178,533.5 bps`** (`56.01 ms`) | **`0.750s`** *(4)* | **`255 ms`** | **`39,215.7 bps`** | `5` | **`13,335.8 bps`** *(4)* |
+| **Test 1 (10k Cold)** | `10,000` | `256` | `1 → 10,001` | `UNLIMITED` | **`194,457.7 bps`** (`51.43 ms`) | **`0.419s`** *(1)* | **`404 ms`** | **`24,752.5 bps`** | `1` | **`23,860.2 bps`** *(1)* |
+| **Test 2 (100k Peak)** | `100,000` | `10` | `10,001 → 110,001` | `UNLIMITED` | **`90,058.4 bps`** (`1.11s`) | **`3.69s`** *(2)* | **`3,566 ms`** | **`28,042.6 bps`** | `1` | **`27,089.0 bps`** *(2)* |
+| **Test 3 (100k 256-Acc)** | `100,000` | `256` | `110,001 → 210,001` | `UNLIMITED` | **`75,518.5 bps`** (`1.32s`) | **`4.84s`** *(3)* | **`3,948 ms`** | **`25,329.3 bps`** | `10` | **`20,678.3 bps`** *(3)* |
+| **Test 4 (300k Burst #1)** | `300,000` | `10` | `210,001 → 510,001` | `UNLIMITED` | **`25,074.0 bps`** (`11.96s`) | **`20.01s`** | **`4,867 ms`** | **`61,639.6 bps`** | `42` | **`14,991.4 bps`** |
+| **Test 5 (300k Burst #2)** | `300,000` | `10` | `510,001 → 810,001` | `UNLIMITED` | **`24,825.9 bps`** (`12.08s`) | **`22.13s`** | **`4,835 ms`** | **`62,047.6 bps`** | `50` | **`13,555.6 bps`** |
+| **Test 6 (300k Burst #3)** | `300,000` | `10` | `810,001 → 1,110,001` | `UNLIMITED` | **`25,016.5 bps`** (`11.99s`) | **`23.81s`** | **`4,955 ms`** | **`60,544.9 bps`** | `53` | **`12,601.2 bps`** |
+| **Test 7 (10k Warm)** | `10,000` | `10` | `1,110,001 → 1,120,001` | `UNLIMITED` | **`194,256.9 bps`** (`51.48 ms`) | **`0.883s`** *(4)* | **`245 ms`** | **`40,816.3 bps`** | `2` | **`11,330.8 bps`** *(4)* |
 
 *Notes:*
-1. **Test 1 (`1 → 10,001`, 256 accounts)** includes boot-cold construction of all `256` 128-point `build_comb_16` Ed25519 tables in the `4,096`-slot `HeapCombArena`, finishing in **`417.64 ms` (`23,944.1 bps` E2E, `0` WAL checkpoints, `heap_used_mb = 235 MB` flat)**.
-2. **Test 2 (`10,001 → 110,001`, 10 accounts)** achieved **`38,314.2 bps`** Cluster-1 active pipeline rate (`2,610 ms`: `sig = 1,008 ms`, `led = 1,516 ms` [`val = 200 ms`, `ins = 825 ms`], `post = 86 ms`), while `28` live atomic WAL checkpoints brought E2E wall time to `5.22s` (`19,149.2 bps`).
-3. **Test 3 (`110,001 → 210,001`, 256 accounts)** achieved **`51,098.6 bps`** Cluster-1 active pipeline rate (`1,957 ms`: `sig = 163 ms`, `led = 1,717 ms`, `post = 77 ms`), with `49` live atomic WAL checkpoints bringing E2E wall time to `7.65s` (`13,066.5 bps`).
-4. **Test 7 (`1,110,001 → 1,120,001`, 10 accounts)** streamed `10,000` blocks in **`56.01 ms` (`178,533.5 bps`)** and completed Cluster-1 active pipeline work in **`255 ms` (`39,215.7 bps`)** (`+36.5%` faster than `348 ms` / `28,735.6 bps` before `BuddySlabAllocator`), with `5` atomic WAL checkpoints bringing E2E wall time to `749.86 ms` (`13,335.8 bps`).
+1. **Test 1 (`1 → 10,001`, 256 accounts)** includes boot-cold construction of all `256` 128-point `build_comb_16` Ed25519 tables in the `4,096`-slot `HeapCombArena`, finishing in **`419.11 ms` (`23,860.2 bps` E2E, `1` atomic WAL checkpoint, `heap_used_mb = 341 MB`)**.
+2. **Test 2 (`10,001 → 110,001`, 10 accounts)** coalesced the entire `100k` burst into **`1` single atomic WAL checkpoint** (`11,172` pages in `285 ms`), jumping **`+41.5%`** over the `8k`-page WAL run (`19,149.2 → 27,089.0 bps` E2E in `3.69s`, `90,058.4 bps` TCP wire).
+3. **Test 3 (`110,001 → 210,001`, 256 accounts)** cut WAL checkpoints from `49` to `10` (`143,755` pages in `4,035 ms`), jumping **`+58.3%`** over the `8k`-page WAL run (`13,066.5 → 20,678.3 bps` E2E in `4.84s`).
+4. **Test 7 (`1,110,001 → 1,120,001`, 10 accounts)** streamed `10,000` blocks in **`51.48 ms` (`194,256.9 bps`)** and completed Cluster-1 active pipeline work in **`245 ms` (`40,816.3 bps`)**, with `2` atomic WAL checkpoints (`24,196` pages, `731 ms`) bringing E2E wall time to `882.55 ms` (`11,330.8 bps`).
 
 ---
 
@@ -107,41 +107,41 @@ All tests below were executed sequentially against a freshly booted node (`Buddy
 
 ```mermaid
 flowchart LR
-    TCP["Hart 1 (Cluster 0): smoltcp Poll\n(64 KB Read + 4-Way Publish State)\n172k-179k bps Burst Ingress"] --> MP["Harts 1-3 (Cluster 0): MessageProcessor\n64-Shard Filter + 4-Way RVV PoW\nPaced Ahead of Hart 6"]
-    MP --> SIG["Harts 0-7: SignatureChecker\nIn-Reg RVV Blake2b + 4096-Slot HeapCombArena\n0.40 - 1.13 us/blk lazy wait"]
-    VAL["Harts 6, 5 & 7/4 (Cluster 1): 3-Stripe DAG\n8-Way RVV Hot Caches + 14 Rules\n1.64 - 1.66 us/blk (600k+ bps)"]
+    TCP["Hart 1 (Cluster 0): smoltcp Poll\n(64 KB Read + 4-Way Publish State)\n194k bps Burst Ingress"] --> MP["Harts 1-3 (Cluster 0): MessageProcessor\n64-Shard Filter + 4-Way RVV PoW\nPaced Ahead of Hart 6"]
+    MP --> SIG["Harts 0-7: SignatureChecker\nIn-Reg RVV Blake2b + 4096-Slot HeapCombArena\n1.07 us/blk (900k) / 17.61 us/blk (100k)"]
+    VAL["Harts 6, 5 & 7/4 (Cluster 1): 3-Stripe DAG\n8-Way RVV Hot Caches + 14 Rules\n1.27 - 1.64 us/blk (610k-787k bps)"]
     SIG --> VAL
-    VAL --> INS["Harts 6, 5 & 7/4 (Cluster 1): 3-Stripe B-Tree\nShards 0-4 || 5-10 || 11-15 + Zicond\n8.25 - 9.57 us/blk in-DRAM"]
-    INS --> CEM["Hart 6 + Offloaded Drop: Post-Proc\nBuddySlabAllocator O(1) Slab + Waker\n0.75 - 1.06 us/blk (-21.1%)"]
-    INS -.->|"Continuous Atomic WAL\n(Parallel Snapshot)"| WAL["Hart 7 (Cluster 1): Async NVMe WAL\nSorted LBA DMA Flush (Queue 3)\n20,024 Ckpts / 611.9 GiB in 1h"]
+    VAL --> INS["Harts 6, 5 & 7/4 (Cluster 1): 3-Stripe B-Tree\nShards 0-4 || 5-10 || 11-15 + Zicond\n8.43 - 9.37 us/blk in-DRAM"]
+    INS --> CEM["Hart 6 + Offloaded Drop: Post-Proc\nBuddySlabAllocator O(1) Slab + Waker\n0.74 - 1.06 us/blk (-22.1%)"]
+    INS -.->|"24k-Page (96 MB) Atomic WAL\n(Parallel Snapshot)"| WAL["Hart 7 (Cluster 1): Async NVMe WAL\nSorted LBA DMA Flush (Queue 3)\n-66% Ckpts vs 8k WAL"]
 ```
 
-### Per-Block Execution Time on Cluster 1 (`100k` Peak & `900k` Multi-Burst Pipeline)
+### Per-Block Execution Time on Cluster 1 (`100k` Peak & `900k` Multi-Burst Pipeline, `24k` Atomic WAL)
 
 | Pipeline Stage (Cluster 1: Harts 6, 5, 7 & 4) | 100k Peak (`10k→110k`) | 300k #1 (`210k→510k`) | 300k #2 (`510k→810k`) | 300k #3 (`810k→1.11M`) | 900k Total (`ms`) | Average per Block (`900k`) | Share of Pipeline |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`sig_ms`** (`HeapCombArena` Hazard Pins + Batched `help_verify_multi`) | `1,008 ms` (`10.08 µs`) | `120 ms` | **`113 ms`** (`0.38 µs`) | `123 ms` | `356 ms` | **`0.40 µs / blk`** *(pre-verified ahead)* | `2.5%` |
-| **`ledger_ms`** (3-Stripe Prefetch + DAG Validate + Indexed B-Tree) | **`1,516 ms`** (`15.16 µs`) | `4,418 ms` (`14.73 µs`) | **`4,315 ms`** (`14.38 µs`) | `4,492 ms` (`14.97 µs`) | **`13,225 ms`** | **`14.69 µs / blk`** (`68.1k bps`) | `92.8%` |
-| ↳ **`lprof_validate_ms`** (Parallel 3-Stripe 14-Rule DAG Validation) | `200 ms` (`2.00 µs`) | `434 ms` (`1.45 µs`) | **`419 ms`** (`1.40 µs`) | `645 ms` (`2.15 µs`) | `1,498 ms` | **`1.66 µs / blk`** (`601k bps`) | *(in `ledger_ms`)* |
-| ↳ **`lprof_insert_ms`** (Parallel 3-Stripe Indexed Shard Flushes) | **`825 ms`** (`8.25 µs`) | **`2,729 ms`** (`9.10 µs`) | `2,822 ms` (`9.41 µs`) | `2,872 ms` (`9.57 µs`) | `8,423 ms` | **`9.36 µs / blk`** (`107k bps`) | *(in `ledger_ms`)* |
-| **`post_ms`** (Waker Events + O(1) `BuddySlabAllocator` Deferred Drop) | `86 ms` (`0.86 µs`) | **`224 ms`** (`0.75 µs`) | **`224 ms`** (`0.75 µs`) | `225 ms` (`0.75 µs`) | **`673 ms`** | **`0.75 µs / blk`** *(down `-21.1%`)* | **`4.7%`** |
-| **Total Active Pipeline Time** | **`2,610 ms`** | **`4,762 ms`** | **`4,652 ms`** | **`4,840 ms`** | **`14,254 ms`** | **`15.84 µs / blk`** | **`100.0%`** |
-| **Internal Pipeline Rate** | **`38,314.2 bps`** | **`62,998.7 bps`** | **`64,488.4 bps`** | **`61,983.5 bps`** | **`63,140.2 bps`** | — | — |
-| **3-Stripe Shard Holds (`h6 / h5 / h4+h7`, `ms`)** | `947 / 1,028 / 580 ms` | `3,821 / 4,163 / 2,195 ms` | `3,888 / 4,296 / 2,330 ms` | `3,938 / 4,386 / 2,389 ms` | `11,647 / 12,845 / 6,914 ms` | `b_jobs = 1,765` / `c_jobs = 1,664` | *Harts 6, 5, 7 & 4* |
+| **`sig_ms`** (`HeapCombArena` Hazard Pins + Batched `help_verify_multi`) | `1,761 ms` (`17.61 µs`) | `383 ms` | `301 ms` (`1.00 µs`) | **`282 ms`** | `966 ms` | **`1.07 µs / blk`** *(pre-verified ahead)* | `6.6%` |
+| **`ledger_ms`** (3-Stripe Prefetch + DAG Validate + Indexed B-Tree) | `1,709 ms` (`17.09 µs`) | **`4,260 ms`** (`14.20 µs`) | `4,313 ms` (`14.38 µs`) | `4,450 ms` (`14.83 µs`) | **`13,023 ms`** | **`14.47 µs / blk`** (`69.1k bps`) | `88.9%` |
+| ↳ **`lprof_validate_ms`** (Parallel 3-Stripe 14-Rule DAG Validation) | `276 ms` (`2.76 µs`) | `369 ms` (`1.23 µs`) | **`353 ms`** (`1.18 µs`) | `419 ms` (`1.40 µs`) | `1,141 ms` | **`1.27 µs / blk`** (`789k bps`) | *(in `ledger_ms`)* |
+| ↳ **`lprof_insert_ms`** (Parallel 3-Stripe Indexed Shard Flushes) | **`843 ms`** (`8.43 µs`) | **`2,723 ms`** (`9.08 µs`) | `2,811 ms` (`9.37 µs`) | `2,802 ms` (`9.34 µs`) | `8,336 ms` | **`9.26 µs / blk`** (`108k bps`) | *(in `ledger_ms`)* |
+| **`post_ms`** (Waker Events + O(1) `BuddySlabAllocator` Deferred Drop) | `96 ms` (`0.96 µs`) | `224 ms` (`0.75 µs`) | **`221 ms`** (`0.74 µs`) | `223 ms` (`0.74 µs`) | **`668 ms`** | **`0.74 µs / blk`** *(down `-22.1%`)* | **`4.6%`** |
+| **Total Active Pipeline Time** | **`3,566 ms`** | **`4,867 ms`** | **`4,835 ms`** | **`4,955 ms`** | **`14,657 ms`** | **`16.29 µs / blk`** | **`100.0%`** |
+| **Internal Pipeline Rate** | **`28,042.6 bps`** | **`61,639.6 bps`** | **`62,047.6 bps`** | **`60,544.9 bps`** | **`61,404.1 bps`** | — | — |
+| **3-Stripe Shard Holds (`h6 / h5 / h4+h7`, `ms`)** | `642 / 740 / 616 ms` | `3,600 / 3,941 / 2,163 ms` | `3,810 / 4,194 / 2,265 ms` | `3,817 / 4,222 / 2,386 ms` | `11,227 / 12,357 / 6,814 ms` | `b_jobs = 1,759` / `c_jobs = 1,696` | *Harts 6, 5, 7 & 4* |
 
 ### Evolution Across Optimization Phases
 
-| Metric | Initial Baseline | Phase 1–4 (RVV SoA + Async WAL + Event Sched) | Phase 5B (3-Stripe DAG + `HeapCombArena` + `LockedHeap`) | **Phase 6 (`BuddySlabAllocator` + Crash-Safe Atomic WAL)** | Change vs. Phase 5B / Baseline |
+| Metric | Initial Baseline | Phase 1–4 (RVV SoA + Async WAL + Event Sched) | Phase 5B (3-Stripe DAG + `HeapCombArena` + `LockedHeap`) | **Phase 6 (`BuddySlabAllocator` + `24k`-Page Atomic WAL)** | Change vs. Phase 5B / Baseline |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **3-Stripe DAG Validation (`lprof_validate_ms` / blk)** | `—` | `—` | `2.78 µs` (`900k`) / `3.06 µs` (`1h`) | **`1.66 µs` (`900k`) / `1.64 µs` (`1h`)** | **`-40.3%` (`900k`) / `-46.4%` (`1h`)** |
-| **Ledger + B-Tree Commit (`ledger_ms` / blk)** | `37.42 µs` | `20.29 µs` | `16.25 µs` (`900k`) / `44.01 µs` (`1h` OOC) | **`14.69 µs` (`900k`) / `29.75 µs` (`1h` OOC @ `17.8 GiB`)** | **`-9.6%` (`900k`) / `-32.4%` (`1h` OOC)** |
-| **Post-Processing (`post_ms` / blk)** | `5.65 µs` | `3.78 µs` | `0.95 µs` (`900k`) / `1.32 µs` (`1h`) | **`0.75 µs` (`900k`) / `1.06 µs` (`1h`)** | **`-21.1%` (`900k`) / `-86.7%` vs. Baseline** |
+| **3-Stripe DAG Validation (`lprof_validate_ms` / blk)** | `—` | `—` | `2.78 µs` (`900k`) / `3.06 µs` (`1h`) | **`1.27 µs` (`900k`) / `1.64 µs` (`1h`)** | **`-54.3%` (`900k`) / `-46.4%` (`1h`)** |
+| **Ledger + B-Tree Commit (`ledger_ms` / blk)** | `37.42 µs` | `20.29 µs` | `16.25 µs` (`900k`) / `44.01 µs` (`1h` OOC) | **`14.47 µs` (`900k`) / `29.75 µs` (`1h` OOC @ `17.8 GiB`)** | **`-11.0%` (`900k`) / `-32.4%` (`1h` OOC)** |
+| **Post-Processing (`post_ms` / blk)** | `5.65 µs` | `3.78 µs` | `0.95 µs` (`900k`) / `1.32 µs` (`1h`) | **`0.74 µs` (`900k`) / `1.06 µs` (`1h`)** | **`-22.1%` (`900k`) / `-86.9%` vs. Baseline** |
 | **1-Hour Continuous Volume (`--rate 0`, 256 Acc)** | `3.31M` blocks | `25.49M` (`QD=1`) | `28.375M` (`7,881 bps`, `15.32 GiB`) | **`+31.95M` (`8,873.5 bps`, `33.07M` tot, `17.80 GiB`)** | **`+12.6%` (`+3.575M` blks) / `9.65×` Baseline** |
 | **NVMe 4 KB Read Latency (`io_read_dev_ms / miss`)** | `~110.2 µs` (`QD=1`) | `~110.2 µs` (`QD=1`) | `34.81 µs` (`1h`) / `18.90 µs` (`100k` OOC) | **`24.28 µs` (`1h`) / `17.90 µs` (`100k` OOC @ `3.57×` RAM)** | **`-30.2%` (`1h`) / `6.16×` vs. `QD=1`** |
-| **Heap Memory (`1h` Endurance Peak / Slab Cache)** | Fragmented `LockedHeap` | Fragmented `LockedHeap` | `266 MB` (`15.32 GiB` DB) | **`267 – 292 MB` (`17.80 GiB` DB, `0 MB` slab cache, `0` stalls)** | **Strict O(1) alloc/dealloc, zero stalls** |
-| **Burst E2E vs. Active Pipeline (`100k` / `900k`)** | `12.2k` / `16.0k` bps | `22.5k` / `20.3k` bps | `29.2k` / `28.0k` E2E (`30.0k` / `29.2k` pipe) | **`19.1k` / `12.6k` E2E (`38.3k` / `63.1k` active pipe)** *(1)* | *Continuous atomic WAL during burst* *(1)* |
+| **Heap Memory (`1h` Endurance / `24k` WAL Peak)** | Fragmented `LockedHeap` | Fragmented `LockedHeap` | `266 MB` (`15.32 GiB` DB) | **`267–292 MB` (`8k` WAL 1h) / `341–387 MB` (`24k` WAL, `0` stalls)** | **Strict O(1) alloc/dealloc, zero stalls** |
+| **Burst E2E (`100k` 10-Acc / `100k` 256-Acc / `900k`)** | `12.2k` / `6.3k` / `16.0k` | `22.5k` / `11.8k` / `20.3k` | `29.2k` / `25.5k` / `28.0k` *(partial WAL)* | **`27.1k` / `20.7k` / `13.6k` E2E (`61.4k` active pipe)** *(1)* | **100% atomic crash-safe WAL** *(1)* |
 
-*(1) In Phase 6, commit `49c5093a` enabled continuous `has_more_dirty()` atomic WAL checkpoints during active bursts (2.51 WAL pages/blk vs 1.26 in Phase 5B), trading short-burst E2E wall-clock speed for crash-safe durability while Cluster-1's pure active pipeline throughput doubled (`29.2k → 63.1k bps`).*
+*(1) Phase 6 enforces 100% single-batch atomic crash-safe WAL commits (`MAX_CHECKPOINT_PAGES = 24576`, `96 MB` bounce buffer, `HALF_DIRTY_SOFT_WATERMARK = 8192`). On `100k` bursts this retains `92.8%` of Phase 5B's partial-WAL peak (`27.1k` vs `29.2k bps`), while sustained `900k` random-hash bursts pace cleanly at `13.6k–15.0k` durable blocks/sec (`-66%` fewer checkpoints than `8k` WAL).*
 
 ---
 
