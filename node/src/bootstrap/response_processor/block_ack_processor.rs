@@ -91,6 +91,7 @@ impl BlockAckProcessor {
                 },
                 first_hash,
                 first_prev: first.map(|b| b.previous()).unwrap_or_default(),
+                first_account: first.and_then(|b| b.account_field()).unwrap_or_default(),
                 first_exists: !first_hash.is_zero() && self.ledger.store.block.exists(&first_hash),
                 submitted: 0xFFFF,
             });
@@ -218,6 +219,33 @@ impl BlockAckProcessor {
         let forward_cursor;
         #[cfg(not(test))]
         if !start_exists {
+            // Dependency mis-attribution guard: a by-hash reply whose blocks belong to a different
+            // account than `query.account` proves the waiters' `dependency_account` is wrong.
+            // Healing `query.account` would loop forever (it may be fully synced), so re-point
+            // the waiters to the real owner and prioritize it instead.
+            if let Some(real) = blocks.front().unwrap().account_field() {
+                if !account.is_zero() && !real.is_zero() && real != account {
+                    let mut guard = self.state.lock();
+                    if !query.hash.is_zero() {
+                        guard.candidate_accounts.dependency_update(&query.hash, real);
+                    }
+                    guard.candidate_accounts.clear_gap_target(&account);
+                    guard.candidate_accounts.priority_down(&account);
+                    guard.candidate_accounts.reset_last_request(&account);
+                    let (ancestor, cycle_acc) =
+                        guard.candidate_accounts.resolve_ancestor_or_cycle(&real);
+                    if let Some(c) = cycle_acc {
+                        guard.candidate_accounts.unblock_cycle_member(c, None);
+                    }
+                    let target = ancestor.or(cycle_acc).unwrap_or(real);
+                    guard.candidate_accounts.priority_set_safe(&target);
+                    self.stats.inc(
+                        StatType::BootstrapAccountSets,
+                        DetailType::DependencyUpdate,
+                    );
+                    return;
+                }
+            }
             let first_prev = blocks.front().unwrap().previous();
             if !first_prev.is_zero() && !self.ledger.store.block.exists(&first_prev) {
                 if self.ledger.store.pruned.exists(&first_prev) {

@@ -23,6 +23,8 @@ pub struct RootReply {
     pub verify: u8,
     pub first_hash: BlockHash,
     pub first_prev: BlockHash,
+    /// Account field of the first returned block (zero for legacy blocks)
+    pub first_account: Account,
     pub first_exists: bool,
     /// Blocks actually submitted to the block processor after filtering (0xFFFF = none/n.a.)
     pub submitted: u16,
