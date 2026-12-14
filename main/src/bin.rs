@@ -2063,7 +2063,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
                 out.push(',');
             }
             out.push_str(&alloc::format!(
-                "{{\"account\":\"{}\",\"type\":{},\"start\":\"{}\",\"req\":{},\"len\":{},\"verify\":{},\"first\":\"{}\",\"first_prev\":\"{}\",\"first_exists\":{},\"submitted\":{}}}",
+                "{{\"account\":\"{}\",\"type\":{},\"start\":\"{}\",\"req\":{},\"len\":{},\"verify\":{},\"first\":\"{}\",\"first_prev\":\"{}\",\"first_account\":\"{}\",\"first_exists\":{},\"submitted\":{}}}",
                 r.account.encode_account(),
                 r.query_type,
                 r.start,
@@ -2072,6 +2072,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
                 r.verify,
                 r.first_hash,
                 r.first_prev,
+                r.first_account.encode_account(),
                 r.first_exists,
                 if r.submitted == 0xFFFF { -1i32 } else { r.submitted as i32 }
             ));
