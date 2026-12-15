@@ -29,6 +29,84 @@ git checkout pico-itx-k3
 
 ---
 
+## Quick Start: Flashing a GitHub Release (`nano-flasher` GUI)
+
+If you downloaded a prebuilt archive from [GitHub Releases](https://github.com/caiovini/barely-nano/releases) (no cross-compilation required), use the included **`nano-flasher`** desktop GUI (`tools/nano-flasher`) to format and flash your board safely.
+
+[![Barely-Nano Flasher GUI](docs/flasher.png)](docs/flasher.png)
+
+### Host Prerequisites (Linux x86_64)
+
+```bash
+sudo apt update
+sudo apt install -y dosfstools util-linux parted fastboot zenity policykit-1
+```
+
+Launch the flasher either from the downloaded release binary (`./nano-flasher`) or by building from source:
+
+```bash
+# From master:
+make -C tools/nano-flasher run
+
+# Or from orangepi-rv2 / pico-itx-k3:
+make run-flasher
+```
+
+---
+
+### Option A — Orange Pi RV2 (`SpacemiT K1`, MicroSD Card)
+
+**Release files required:**
+| File | Destination on MicroSD Card |
+| :--- | :--- |
+| `bootinfo_sd.bin` | Raw sector `0` (`80 B`; preserves MBR partition table at bytes `446..511`) |
+| `FSBL.bin` | Raw sector `256` (`128 KiB` offset, U-Boot SPL) |
+| `u-boot-opensbi.itb` | Raw sector `1664` (`832 KiB` offset, OpenSBI + U-Boot + DTB FIT) |
+| `barely-nano.bin` | Partition 1 (`NANO_NODE` FAT32, starting at sector `8192` / `4 MiB`) |
+| `boot.scr` | Partition 1 (`NANO_NODE` FAT32 — initializes Ethernet Port 1 & NVMe 1) |
+| `config.toml` | Partition 1 (`NANO_NODE` FAT32 — edit IPv4/gateway/DNS/MAC for your LAN) |
+
+**Steps:**
+1. Insert a MicroSD card ($\ge 2\text{ GB}$) into your Linux PC and open **`nano-flasher`**.
+2. Select the **`Orange Pi RV2 (SD Card)`** tab and pick your MicroSD card under **Target Disk** (host system disks are automatically hidden and protected).
+3. Select the release files (`bootinfo_sd.bin`, `FSBL.bin`, `u-boot-opensbi.itb`, `barely-nano.bin`, `boot.scr`, `config.toml`).
+4. Keep **Format & Partition SD Card**, **Flash Raw U-Boot Sectors**, and **Copy Firmware to NANO_NODE** checked.
+5. Check the overwrite confirmation box and click **Format & Flash** (enter your password in the `pkexec` prompt).
+6. Insert the MicroSD card into the Orange Pi RV2 (with your NVMe SSD installed in **M.2 NVMe 1 underneath the board** and LAN cable in **Ethernet Port 1**) and power on.
+   - *(First-time board setup: if the factory SPI NOR U-Boot boots instead of the SD card, open UART0 at `115200 8N1` and run `env default -a; setenv boot_targets "mmc0"; saveenv; reset`, or erase the factory SPI NOR header with `sf probe; sf erase 0 0x100000; reset`.)*
+
+---
+
+### Option B — SpacemiT Pico-ITX K3 (`SpacemiT K3`, SPI NOR + NVMe SSD)
+
+The Pico-ITX K3 boots custom `u-boot.itb` from onboard **8 MB SPI NOR (`mtd6` @ `0x210000`)** and loads `barely-nano.bin`, `boot.scr`, and `config.toml` from a **`255 MiB` FAT32 `NANO_NODE` partition (`nvme 0:1`, `LBA 2048..524,287`)** strictly below the raw ledger regions (`BLOOM_HEADER_LBA = 524,288` / `256 MiB`).
+
+**Release files required:**
+| File | Destination |
+| :--- | :--- |
+| `fsbl.bin` | Staged to K3 BootROM over USB Fastboot (DDR5 init) |
+| `usb_stage_factory.itb` | Staged to SPL over USB Fastboot (starts U-Boot `fastboot 0` gadget) |
+| `u-boot.itb` | Onboard SPI NOR `mtd6` @ `0x210000` (byte-for-byte verified) + `nvme 0:1` |
+| `barely-nano.bin` | NVMe Partition 1 (`nvme 0:1`, FAT32 `NANO_NODE`) |
+| `boot.scr` | NVMe Partition 1 (`nvme 0:1`, FAT32 `NANO_NODE`) |
+| `config.toml` | NVMe Partition 1 (`nvme 0:1`, FAT32 `NANO_NODE` — edit for your LAN) |
+
+**Method 1 — USB Type-C `fastboot` (No need to remove the NVMe SSD):**
+1. Connect the Pico-ITX K3 to your Linux PC via **USB Type-C** and power on into USB BootROM / Fastboot mode (the GUI status bar shows **`USB Status: Connected — [361c:1001]`**).
+2. Select the **`Pico-ITX K3 (USB Fastboot)`** tab in **`nano-flasher`**.
+3. Select the release files (`fsbl.bin`, `usb_stage_factory.itb`, `u-boot.itb`, `barely-nano.bin`, `boot.scr`, `config.toml`).
+4. Choose your operations:
+   - **Flash custom `u-boot.itb` to Onboard SPI NOR (`mtd6` @ `0x210000`) + Verify Readback** *(required once or when updating U-Boot)*.
+   - **Format & Partition NVMe SSD over Fastboot (`255 MiB` FAT32 `NANO_NODE` @ `LBA 2048..524,287`)** *(check this on a blank/new NVMe SSD; leave unchecked when updating firmware on an existing `NANO_NODE` partition)*.
+   - **Write Firmware Files to NVMe Partition 1 (`nvme 0:1`)** *(writes `barely-nano.bin`, `boot.scr`, and `config.toml`)*.
+   - **Reboot board after flashing** *(reboots directly into standalone SPI NOR → NVMe boot)*.
+5. Check the overwrite confirmation box and click **Format & Flash**.
+
+**Method 2 — Direct NVMe via USB-C NVMe Enclosure (Optional):**
+- If you prefer to format the M.2 NVMe SSD directly on your host PC before installing it in the Pico-ITX K3, connect the SSD via a USB-C NVMe enclosure, select the **`Pico-ITX K3 (Direct NVMe / USB)`** tab, choose the external disk, and click **Format & Flash**. This creates the exact `255 MiB` FAT32 `NANO_NODE` partition (`LBA 2048..524,287`) and copies all boot files while leaving `>= 256 MiB` untouched for the bare-metal ledger.
+
+---
+
 ## Core Architecture Overview
 
 Each target branch implements a self-contained bare-metal operating environment tailored to its RISC-V platform:
