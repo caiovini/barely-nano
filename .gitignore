@@ -36,3 +36,4 @@ boot.scr
 # database & submodules from hardware branches
 database/
 u-boot-orangepi-k1/
+u-boot-pico-itx-k3/
