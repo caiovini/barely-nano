@@ -28,6 +28,7 @@ It establishes a self-contained operating environment on top of OpenSBI and U-Bo
   - [3. Configuring a Representative via RPC (Port `7076`)](#3-configuring-a-representative-via-rpc-port-7076)
   - [4. Dynamic Invoice QR & Watch-Only Stealth Derivation](#4-dynamic-invoice-qr--watch-only-stealth-derivation)
 - [Hardware Requirements](#hardware-requirements)
+- [Quick Start: Flashing via GUI (`nano-flasher`)](#quick-start-flashing-via-gui-nano-flasher)
 - [Step-by-Step Setup: Toolchain, U-Boot & SD Card Preparation](#step-by-step-setup-toolchain-u-boot--sd-card-preparation)
   - [1. Install Host Prerequisites (RISC-V Tools, `mkimage` & Rust Target)](#1-install-host-prerequisites-risc-v-tools-mkimage--rust-target)
   - [2. Partition the MicroSD Card & Format to FAT32](#2-partition-the-microsd-card--format-to-fat32)
@@ -318,6 +319,28 @@ curl -s -d '{
 | **GND** | **GND** | Common ground |
 | **RXD** | **TX** | Adapter RX connects to Board TX |
 | **TXD** | **RX** | Adapter TX connects to Board RX |
+
+---
+
+## Quick Start: Flashing via GUI (`nano-flasher`)
+
+If you downloaded a prebuilt [GitHub Release](https://github.com/caiovini/barely-nano/releases) (or already built `barely-nano.bin` and `boot.scr`), you can partition, format, and flash the MicroSD card in one step using the **`nano-flasher`** desktop GUI (`tools/nano-flasher`):
+
+[![Barely-Nano Flasher GUI](docs/flasher.png)](docs/flasher.png)
+
+```bash
+# Install host dependencies (once)
+sudo apt install -y dosfstools util-linux parted zenity policykit-1
+
+# Launch from source (or run the prebuilt ./nano-flasher binary from GitHub Releases)
+make run-flasher
+```
+
+1. Select the **`Orange Pi RV2 (SD Card)`** tab and choose your MicroSD card under **Target Disk** (host OS disks are automatically protected).
+2. Verify/browse the paths for `bootinfo_sd.bin`, `FSBL.bin`, `u-boot-opensbi.itb`, `barely-nano.bin`, `boot.scr`, and `config.toml` (auto-populated from the workspace, or pick the files extracted from the GitHub Release).
+3. Keep **Format & Partition SD Card**, **Flash Raw U-Boot Sectors**, and **Copy Firmware to NANO_NODE** checked, tick the overwrite confirmation box, and click **Format & Flash**.
+
+*(For manual CLI partitioning and building U-Boot from source, follow the step-by-step instructions below.)*
 
 ---
 
