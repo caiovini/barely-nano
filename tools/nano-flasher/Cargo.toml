@@ -1,0 +1,25 @@
+[workspace]
+# Standalone host GUI utility to format and flash Barely-Nano firmware
+# for Orange Pi RV2 (SD Card) and SpacemiT K3 Pico-ITX (USB Fastboot / NVMe).
+
+[package]
+name = "nano-flasher"
+version = "0.1.0"
+edition = "2021"
+description = "GUI flasher for Barely-Nano (Orange Pi RV2 & SpacemiT K3 Pico-ITX)"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = [
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "x11",
+    "wayland",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

@@ -2,7 +2,7 @@ CARGO ?= cargo
 OBJCOPY ?= $(or $(shell which llvm-objcopy 2>/dev/null),$(shell find $(HOME)/.rustup -name llvm-objcopy 2>/dev/null | head -n1),riscv64-linux-gnu-objcopy)
 MKIMAGE ?= mkimage
 
-.PHONY: build build-smode build-block-test build-spammer boot-scr fastboot-stage run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests run-picocom run-stress build-stress build-stress-wasm build-lmdb-to-nvme build-nvme-snapshot stress clean
+.PHONY: build build-smode build-block-test build-spammer boot-scr fastboot-stage run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests run-picocom run-stress build-stress build-stress-wasm build-lmdb-to-nvme build-nvme-snapshot build-flasher run-flasher stress clean
 
 boot.scr: boot.cmd
 	$(MKIMAGE) -C none -A riscv -T script -d boot.cmd boot.scr
@@ -90,6 +90,13 @@ build-lmdb-to-nvme:
 # ── Direct NVMe <-> Raw Ledger Snapshot Tool ─────────────────────────────────
 build-nvme-snapshot:
 	RUSTFLAGS="" $(CARGO) build --release --manifest-path tools/nvme-snapshot/Cargo.toml --target x86_64-unknown-linux-gnu
+
+# ── GUI SD Card / Fastboot / NVMe Flasher (RV2 & Pico-ITX K3) ────────────────
+build-flasher:
+	RUSTFLAGS="" $(CARGO) build --release --manifest-path tools/nano-flasher/Cargo.toml --target x86_64-unknown-linux-gnu
+
+run-flasher: build-flasher
+	tools/nano-flasher/target/x86_64-unknown-linux-gnu/release/nano-flasher
 
 run-stress: build-stress
 	tools/nano-stress/target/x86_64-unknown-linux-gnu/release/nano-stress $(if $(ARGS),$(ARGS),--target 10.10.10.2:7075 --rpc http://10.10.10.2:7076 --network dev)
