@@ -7,7 +7,7 @@ It establishes a self-contained operating environment on top of OpenSBI and U-Bo
 | SpacemiT K3 Pico-ITX Running Bare-Metal (5" HDMI SimpleFB Display) | Built-In RISC-V Live Web Dashboard (Port `7080`) |
 | :---: | :---: |
 | [![SpacemiT K3 Pico-ITX running barely-nano](doc/pico-itx.png)](doc/pico-itx.png) | [![Barely-Nano RISC-V Dashboard](doc/dashboard.png)](doc/dashboard.png) |
-| *SpacemiT K3 Pico-ITX (16 harts, 16 GB LPDDR5, 10GbE SFP+ & NVMe SSD) synced on live network (`227.00M` blocks, `33.14 GB` NVMe B-Tree, `112` peers)* | *Real-time node metrics, 64-shard NVMe B-Tree & 11 GiB BPM stats, 16-hart hybrid pipeline profiler, wallet & PoS UI (`18h+` uptime)* |
+| *SpacemiT K3 Pico-ITX (16 harts, 16 GB LPDDR5, 10GbE SFP+ & NVMe SSD) synced on live network (`227.00M` blocks, `73.86 GB` NVMe B-Tree + VLOG, `103` peers)* | *Real-time node metrics (`73.86 GB` = `33.14 GB` B-Tree + `40.72 GB` VLOG), 64-shard BPM stats, 16-hart hybrid pipeline profiler, wallet & PoS UI* |
 
 ## Table of Contents
 
