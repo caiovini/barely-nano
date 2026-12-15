@@ -4,6 +4,11 @@ This project is a bare-metal `no_std` RISC-V fork of [RsNano (`rsnano-node/rsnan
 
 It establishes a self-contained operating environment on top of OpenSBI and U-Boot (`CONFIG_API=y`), complete with a 3 GB heap allocator, 16-hart exception handling, RVA23/`Zvkb` (`VLEN=256` & `VLEN=1024`) hardware-accelerated cryptography, a **`SHARDSH5` Hybrid Storage Engine** (8-queue `QD=64` bare-metal PCIe Gen3 ×4 NVMe PRP DMA driver + 64-shard `MAX_KEYS = 128` B-Tree + 3-stripe append-only Block Value Log `VLOG` + `11.00 GiB` High-DRAM Buffer Pool + dedicated `Hart 14` `256 MB` zero-copy `FUA` & RVV `vle64.v` Write-Ahead Log), a full TCP/IP networking stack, an HTTP JSON-RPC server, and a real-time WebSocket server.
 
+| SpacemiT K3 Pico-ITX Running Bare-Metal (5" HDMI SimpleFB Display) | Built-In RISC-V Live Web Dashboard (Port `7080`) |
+| :---: | :---: |
+| [![SpacemiT K3 Pico-ITX running barely-nano](doc/pico-itx.png)](doc/pico-itx.png) | [![Barely-Nano RISC-V Dashboard](doc/dashboard.png)](doc/dashboard.png) |
+| *SpacemiT K3 Pico-ITX (16 harts, 16 GB LPDDR5, 10GbE SFP+ & NVMe SSD) synced on live network (`227.00M` blocks, `33.14 GB` NVMe B-Tree, `112` peers)* | *Real-time node metrics, 64-shard NVMe B-Tree & 11 GiB BPM stats, 16-hart hybrid pipeline profiler, wallet & PoS UI (`18h+` uptime)* |
+
 ## Table of Contents
 
 - [Features Implemented](#features-implemented)

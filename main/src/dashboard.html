@@ -416,8 +416,9 @@ canvas {
         <div class="card-sub">Slab: <span id="m-slab">0</span> MB | Free: <span id="m-heap-free">0</span> MB</div>
       </div>
       <div class="card">
-        <div class="card-title">64-Shard NVMe B-Tree</div>
+        <div class="card-title">NVMe Ledger (B-Tree + VLOG)</div>
         <div class="card-value" id="m-db-size">0 KB</div>
+        <div class="card-sub" id="m-db-split">B-Tree: 0 KB | VLOG: 0 KB</div>
         <div class="card-sub">64S BPM: <span id="m-db-cache">0</span>/12,288 MB | WAL: <span id="m-wal-ckpts">0</span></div>
       </div>
     </div>
@@ -958,9 +959,16 @@ async function pollMetrics() {
     document.getElementById('m-heap').textContent = fmtNum(m.heap_used_mb);
     document.getElementById('m-slab').textContent = fmtNum(m.slab_cached_mb);
     document.getElementById('m-heap-free').textContent = fmtNum(m.heap_free_mb);
-    document.getElementById('m-db-size').textContent = m.db_kb >= 1048576
-      ? `${(m.db_kb / 1048576).toFixed(2)} GB`
-      : (m.db_kb >= 1024 ? `${(m.db_kb / 1024).toFixed(1)} MB` : `${fmtNum(m.db_kb)} KB`);
+    const fmtKb = (kb) => kb >= 1048576
+      ? `${(kb / 1048576).toFixed(2)} GB`
+      : (kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${fmtNum(kb)} KB`);
+    const btreeKb = Number(m.db_kb || 0);
+    const vlogKb = Number(m.vlog_kb || 0);
+    const totalDbKb = btreeKb + vlogKb;
+    document.getElementById('m-db-size').textContent = fmtKb(totalDbKb);
+    document.getElementById('m-db-split').textContent = vlogKb > 0
+      ? `B-Tree: ${fmtKb(btreeKb)} | VLOG: ${fmtKb(vlogKb)}`
+      : `B-Tree: ${fmtKb(btreeKb)} (inline)`;
     document.getElementById('m-db-cache').textContent = fmtNum(m.db_cache_mb);
     document.getElementById('m-wal-ckpts').textContent = fmtNum(m.wal_checkpoints);
 

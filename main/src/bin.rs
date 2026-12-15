@@ -2832,6 +2832,8 @@ fn run_hdmi_display_and_monitor_loop(
         }
     }
     let mut cached_db_kb: usize = shard_pages.iter().sum::<usize>() * 4;
+    let mut cached_vlog_kb: usize =
+        (kernel_common::storage::vlog::current_positions().iter().sum::<u64>() / 1024) as usize;
     let cached_init_mb: usize = (shard_cached.iter().sum::<usize>() * 4) / 1024;
     let free_init: usize = shard_free.iter().sum();
     DB_PAGES_FREE.store(free_init, Ordering::Relaxed);
@@ -2858,7 +2860,7 @@ fn run_hdmi_display_and_monitor_loop(
             last_stored_count as usize,
             last_confirmed_count as usize,
             0,
-            cached_db_kb,
+            cached_db_kb.saturating_add(cached_vlog_kb),
         );
     }
 
@@ -2935,7 +2937,7 @@ fn run_hdmi_display_and_monitor_loop(
                 aec,
                 hdmi_bps as usize,
                 MON_CPS.load(Ordering::Relaxed),
-                cached_db_kb,
+                cached_db_kb.saturating_add(cached_vlog_kb),
                 MON_CACHE_MB.load(Ordering::Relaxed),
                 MON_HEAP_USED_MB.load(Ordering::Relaxed),
             );
@@ -2968,6 +2970,10 @@ fn run_hdmi_display_and_monitor_loop(
             let db_kb = total_pages * 4;
             let cache_mb = (cached_pages * 4) / 1024;
             cached_db_kb = db_kb;
+            if let Some(v) = kernel_common::storage::vlog::try_total_kb() {
+                cached_vlog_kb = v;
+            }
+            let total_db_kb = db_kb.saturating_add(cached_vlog_kb);
 
             let (used, free_heap) = match ALLOCATOR.0.try_stats() {
                 Some((u, f, _)) => (u, f),
@@ -3003,26 +3009,43 @@ fn run_hdmi_display_and_monitor_loop(
             MON_HEAP_FREE_MB.store(free_heap / 1024 / 1024, Ordering::Relaxed);
             MON_SLAB_MB.store(slab_mb, Ordering::Relaxed);
 
-            if db_kb >= 1024 {
-                tracing::info!(
-                    "[monitor] Heap: {} MB (slab-cached {} MB) | Cache: {} MB | DB: {} MB ({} free) | Peers: {} ({} out) | Stake: {} | Rate: {} bps",
-                    used / 1024 / 1024,
-                    slab_mb,
-                    cache_mb,
-                    db_kb / 1024,
-                    free_pages,
-                    channels_info.total,
-                    channels_info.outbound,
-                    stake_nano,
-                    bps
-                );
+            if total_db_kb >= 1024 {
+                if cached_vlog_kb > 0 {
+                    tracing::info!(
+                        "[monitor] Heap: {} MB (slab-cached {} MB) | Cache: {} MB | DB: {} MB ({} MB B-Tree + {} MB VLOG, {} free) | Peers: {} ({} out) | Stake: {} | Rate: {} bps",
+                        used / 1024 / 1024,
+                        slab_mb,
+                        cache_mb,
+                        total_db_kb / 1024,
+                        db_kb / 1024,
+                        cached_vlog_kb / 1024,
+                        free_pages,
+                        channels_info.total,
+                        channels_info.outbound,
+                        stake_nano,
+                        bps
+                    );
+                } else {
+                    tracing::info!(
+                        "[monitor] Heap: {} MB (slab-cached {} MB) | Cache: {} MB | DB: {} MB ({} free) | Peers: {} ({} out) | Stake: {} | Rate: {} bps",
+                        used / 1024 / 1024,
+                        slab_mb,
+                        cache_mb,
+                        total_db_kb / 1024,
+                        free_pages,
+                        channels_info.total,
+                        channels_info.outbound,
+                        stake_nano,
+                        bps
+                    );
+                }
             } else {
                 tracing::info!(
                     "[monitor] Heap: {} MB (slab-cached {} MB) | Cache: {} MB | DB: {} KB ({} free) | Peers: {} ({} out) | Stake: {} | Rate: {} bps",
                     used / 1024 / 1024,
                     slab_mb,
                     cache_mb,
-                    db_kb,
+                    total_db_kb,
                     free_pages,
                     channels_info.total,
                     channels_info.outbound,

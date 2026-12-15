@@ -205,6 +205,19 @@ pub fn current_positions() -> [u64; VLOG_STRIPES] {
     ]
 }
 
+/// Non-blocking snapshot of total bytes appended across all 3 VLOG stripes (in KiB).
+/// Returns `Some(0)` when VLOG is disabled, or `None` if any stripe lock is currently held.
+pub fn try_total_kb() -> Option<usize> {
+    if !is_enabled() {
+        return Some(0);
+    }
+    let mut sum = 0u64;
+    for s in STRIPES.iter() {
+        sum = sum.saturating_add(s.try_lock()?.write_pos);
+    }
+    Some((sum / 1024) as usize)
+}
+
 #[inline(always)]
 pub fn pack_vlog_addr(stripe: usize, offset: u64) -> u64 {
     ((stripe as u64 & 0xFF) << 56) | (offset & 0x00FF_FFFF_FFFF_FFFF)
