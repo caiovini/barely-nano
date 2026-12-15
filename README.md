@@ -28,6 +28,7 @@ It establishes a self-contained operating environment on top of OpenSBI and U-Bo
   - [3. Configuring a Representative via RPC (Port `7076`)](#3-configuring-a-representative-via-rpc-port-7076)
   - [4. Dynamic Invoice QR & Watch-Only Stealth Derivation](#4-dynamic-invoice-qr--watch-only-stealth-derivation)
 - [Hardware Requirements](#hardware-requirements)
+- [Quick Start: Flashing via GUI (`nano-flasher`)](#quick-start-flashing-via-gui-nano-flasher)
 - [Step-by-Step Setup: Toolchain, U-Boot, SPI NOR (`mtd6`) & NVMe Boot Partition](#step-by-step-setup-toolchain-u-boot-spi-nor-mtd6--nvme-boot-partition)
   - [1. Install Host Prerequisites (RISC-V Tools, `fastboot`, `mkimage` & Rust Target)](#1-install-host-prerequisites-risc-v-tools-fastboot-mkimage--rust-target)
   - [2. Build Custom SpacemiT K3 U-Boot (`u-boot-pico-itx-k3/`) & Prepare NVMe (`./build_u-boot.sh /dev/sdX --flash`)](#2-build-custom-spacemit-k3-u-boot-u-boot-pico-itx-k3--prepare-nvme-build_u-bootsh-devsdx---flash)
@@ -293,6 +294,27 @@ curl -s -d '{
 | **GND** | **GND** | Common ground |
 | **RXD** | **TX** | Adapter RX connects to Board TX |
 | **TXD** | **RX** | Adapter TX connects to Board RX |
+
+---
+
+## Quick Start: Flashing via GUI (`nano-flasher`)
+
+If you downloaded a prebuilt [GitHub Release](https://github.com/caiovini/barely-nano/releases) (or already built `u-boot.itb`, `boot.scr`, and `barely-nano.bin`), you can flash onboard SPI NOR (`mtd6`) and format/populate the `255 MiB` NVMe `NANO_NODE` boot partition (`LBA 2048..524,287`) using the **`nano-flasher`** desktop GUI (`tools/nano-flasher`):
+
+[![Barely-Nano Flasher GUI](docs/flasher.png)](docs/flasher.png)
+
+```bash
+# Install host dependencies (once)
+sudo apt install -y dosfstools util-linux parted fastboot zenity policykit-1
+
+# Launch from source (or run the prebuilt ./nano-flasher binary from GitHub Releases)
+make run-flasher
+```
+
+- **USB Type-C Fastboot (`Pico-ITX K3 (USB Fastboot)` tab):** Connect the board via USB Type-C in BootROM/Fastboot mode (status shows `361c:1001`). Select `fsbl.bin`, `usb_stage_factory.itb`, `u-boot.itb`, `barely-nano.bin`, `boot.scr`, and `config.toml`. You can flash & verify SPI NOR (`0x210000`), optionally format a blank NVMe SSD over Fastboot (`LBA 2048..524,287`), write all boot files to `nvme 0:1`, and reboot in one click.
+- **Direct NVMe Enclosure (`Pico-ITX K3 (Direct NVMe / USB)` tab):** Connect the M.2 NVMe SSD to your host PC in a USB-C enclosure, pick the external disk, and click **Format & Flash** to create the `255 MiB` FAT32 `NANO_NODE` partition (`LBA 2048..524,287`) and copy all boot files.
+
+*(For manual CLI flashing scripts and building U-Boot from source, follow the step-by-step instructions below.)*
 
 ---
 
