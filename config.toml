@@ -2,7 +2,7 @@
 # Bare-Metal RISC-V Nano Node Configuration (config.toml)
 # =============================================================================
 # Compatible with original Nano / RSNano TOML schema (`[node]`, `[rpc]`, etc.),
-# plus `[bare_metal]` for Orange Pi RV2 hardware interface parameters.
+# plus `[bare_metal]` for generic QEMU `virt` / bare-metal interface parameters.
 # =============================================================================
 
 [bare_metal]
@@ -10,22 +10,19 @@
 network = "live"
 # UART log verbosity level: "off", "error", "warn", "info", "debug", or "trace"
 log_level = "info"
-# Set to true to wipe all blocks from persistent NVMe storage and start from zero (Genesis)
+# Set to true to wipe all blocks from persistent storage and start from zero (Genesis)
 wipe_blocks = false
 # Automatically run consensus-safe structural ledger self-repair & counter reconciliation when idle
 auto_repair = true
-# Ethernet MAC address used by the U-Boot / smoltcp interface
-mac_address = "c0:74:2b:f9:15:ec"
-# Static IPv4 address and subnet prefix length
-ipv4_address = "192.168.1.200"
-# Direct Gigabit link to host PC for stress testing:
-#ipv4_address = "10.10.10.2"
+# Ethernet MAC address used by the VirtIO-net / smoltcp interface
+mac_address = "52:54:00:12:34:56"
+# Static IPv4 address and subnet prefix length (QEMU user-mode SLIRP default)
+ipv4_address = "10.0.2.15"
 ipv4_prefix_len = 24
-# Default IPv4 gateway
-gateway = "192.168.1.1"
-#gateway = "10.10.10.1"
-# DNS resolver address
-dns_server = "1.1.1.1"
+# Default IPv4 gateway (QEMU user-mode SLIRP default)
+gateway = "10.0.2.2"
+# DNS resolver address (QEMU user-mode SLIRP default)
+dns_server = "10.0.2.3"
 
 [dashboard]
 # On-board Web Dashboard (Node Metrics, Wallet, PoS, and WebAssembly Stress Test)
@@ -53,7 +50,6 @@ representative_vote_weight_minimum = "10000000000000000000000000000000"
 # Preconfigured peers ("address:port" or hostname)
 preconfigured_peers = [
     "peering.nano.org:7075",
-    "192.168.1.151:7075",  # local peer for testing
     "37.120.187.138:7075", # live PR peer
     "66.96.83.211:7075",   # live PR peer
     "31.171.245.217:7075", # live PR peer

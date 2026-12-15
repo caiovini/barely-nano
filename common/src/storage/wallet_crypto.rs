@@ -1,17 +1,15 @@
-//! Hardware-Bound & Password-Derived Wallet Key Encryption (`wallet_crypto`)
+//! Platform-Bound & Password-Derived Wallet Key Encryption (`wallet_crypto`)
 //!
 //! Combines:
-//! 1. **SoC Hardware Root Key (Ky X1 eFuse / Die ID):** Extracted at boot from the SpacemiT K1 /
-//!    Ky X1 on-chip 4K-bit eFuse banks (`0xD401_F000`), Chip ID Unit (`0xD428_2C00`), EMAC0
-//!    factory MAC registers (`0xCAC8_0040`), and U-Boot's eFuse-derived `serial#` / `ethaddr` /
-//!    optional `wallet_hw_key` environment variables.
-//! 2. **Iterated `Blake2b-256` Key Derivation (4,096 rounds):** Mixes the SoC hardware root key,
+//! 1. **Platform Root Key:** Derived from a domain-separated platform identifier and the active
+//!    network interface MAC address (or overridden via `set_hardware_wallet_key` in tests).
+//! 2. **Iterated `Blake2b-256` Key Derivation (4,096 rounds):** Mixes the platform root key,
 //!    a per-wallet 256-bit random salt, and the wallet password (`""` by default for unattended
 //!    reboot auto-voting, or a custom passphrase set via `wallet_rekey`).
 //! 3. **Domain-Separated `Blake2b-256` Stream Cipher + Authentication Tag:** Encrypts the wallet
-//!    `seed` and every account `priv_key` before they touch the NVMe SSD (`WALLET_SHARD`), and
-//!    stores a 256-bit authentication tag (`check_tag`) instead of ever persisting the plaintext
-//!    password on disk.
+//!    `seed` and every account `priv_key` before they touch persistent storage (`WALLET_SHARD`),
+//!    and stores a 256-bit authentication tag (`check_tag`) instead of ever persisting the
+//!    plaintext password on disk.
 
 use rsnano_sha::blake2b::Blake2bHasher;
 use spin::Mutex;
@@ -20,74 +18,11 @@ const KDF_ROUNDS: u32 = 4096;
 
 static HW_WALLET_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 
-#[cfg(target_arch = "riscv64")]
-fn read_cstr_bounded(ptr: *const u8, max_len: usize) -> &'static [u8] {
-    if ptr.is_null() {
-        return &[];
-    }
-    let mut len = 0usize;
-    unsafe {
-        while len < max_len && *ptr.add(len) != 0 {
-            len += 1;
-        }
-        core::slice::from_raw_parts(ptr, len)
-    }
-}
-
-fn derive_soc_hardware_key() -> [u8; 32] {
+fn derive_platform_root_key() -> [u8; 32] {
     let mut hasher = Blake2bHasher::new(32);
-    hasher.update(b"BARELY_NANO_KY_X1_EFUSE_HW_KEY_V1");
-
-    #[cfg(target_arch = "riscv64")]
-    {
-        // 1. Probe Ky X1 4K-bit eFuse shadow registers (16 banks × 32 bytes = 512 bytes)
-        //    and Chip ID Unit (CIU) using trap-safe S-mode loads so PMP restrictions never fault.
-        const KY_X1_EFUSE_BASE: usize = 0xD401_F000;
-        const KY_X1_CIU_BASE: usize = 0xD428_2C00;
-        const KY_X1_EMAC0_MAC_HI: usize = 0xCAC8_0040;
-        const KY_X1_EMAC0_MAC_LO: usize = 0xCAC8_0044;
-
-        let mut efuse_words = 0usize;
-        for off in (0..0x200usize).step_by(4) {
-            if let Some(w) = crate::trap::probe_read_u32(KY_X1_EFUSE_BASE + off) {
-                hasher.update(&w.to_le_bytes());
-                if w != 0 {
-                    efuse_words += 1;
-                }
-            } else {
-                break;
-            }
-        }
-
-        for off in (0..0x10usize).step_by(4) {
-            if let Some(w) = crate::trap::probe_read_u32(KY_X1_CIU_BASE + off) {
-                hasher.update(&w.to_le_bytes());
-            } else {
-                break;
-            }
-        }
-
-        if let Some(mac_hi) = crate::trap::probe_read_u32(KY_X1_EMAC0_MAC_HI) {
-            hasher.update(&mac_hi.to_le_bytes());
-        }
-        if let Some(mac_lo) = crate::trap::probe_read_u32(KY_X1_EMAC0_MAC_LO) {
-            hasher.update(&mac_lo.to_le_bytes());
-        }
-
-        // 2. Mix U-Boot eFuse-derived hardware identifiers (`serial#`, `ethaddr`, and optional
-        //    operator-configured `wallet_hw_key` in SPI NOR flash).
-        for var in ["serial#", "ethaddr", "wallet_hw_key"] {
-            if let Some(ptr) = crate::uboot::env_get(var) {
-                let bytes = read_cstr_bounded(ptr, 128);
-                if !bytes.is_empty() {
-                    hasher.update(var.as_bytes());
-                    hasher.update(bytes);
-                }
-            }
-        }
-
-        let _ = efuse_words;
-    }
+    hasher.update(b"BARELY_NANO_GENERIC_PLATFORM_HW_KEY_V1");
+    let net_cfg = crate::net::get_net_config();
+    hasher.update(&net_cfg.mac);
 
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
@@ -95,30 +30,30 @@ fn derive_soc_hardware_key() -> [u8; 32] {
     out
 }
 
-/// Returns the cached 256-bit SoC hardware root key derived from the Ky X1 eFuse / hardware IDs.
+/// Returns the cached 256-bit platform root key.
 pub fn hardware_wallet_key() -> [u8; 32] {
     let mut guard = HW_WALLET_KEY.lock();
     if let Some(k) = *guard {
         return k;
     }
-    let k = derive_soc_hardware_key();
+    let k = derive_platform_root_key();
     *guard = Some(k);
     k
 }
 
-/// Overrides the cached SoC hardware root key (used by unit tests to simulate moving an NVMe SSD
-/// to a different OrangePi RV2 board with a different Ky X1 SoC eFuse key).
+/// Overrides the cached platform root key (used by unit tests to simulate moving storage
+/// to a different node with a different hardware key).
 pub fn set_hardware_wallet_key(key: [u8; 32]) {
     *HW_WALLET_KEY.lock() = Some(key);
 }
 
-/// Resets the cached SoC hardware root key back to the default derived key.
+/// Resets the cached platform root key back to the default derived key.
 pub fn reset_hardware_wallet_key() {
     *HW_WALLET_KEY.lock() = None;
 }
 
 /// Derives the 256-bit wallet wrapping key from:
-/// - The Ky X1 SoC hardware eFuse root key (`hardware_wallet_key()`),
+/// - The platform root key (`hardware_wallet_key()`),
 /// - The wallet's 256-bit random `salt`, and
 /// - The operator's `password` (`""` by default for unattended reboot auto-voting, or a custom
 ///   passphrase set via `wallet_rekey`).

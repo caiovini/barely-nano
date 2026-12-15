@@ -2,8 +2,8 @@ pub mod device;
 pub mod async_tcp;
 pub use async_tcp::AsyncTcpStream;
 
-use crate::net::device::UbootNetDevice;
-use crate::uboot;
+use crate::net::device::VirtioNetDevice;
+use crate::virtio::net::VirtioNetDriver;
 use spin::Mutex;
 
 pub static NET: Mutex<Option<NetworkContext<'static>>> = Mutex::new(None);
@@ -42,11 +42,11 @@ pub struct BareMetalNetConfig {
 impl Default for BareMetalNetConfig {
     fn default() -> Self {
         Self {
-            mac: [0xc0, 0x74, 0x2b, 0xf9, 0x15, 0xec],
-            ipv4: [192, 168, 0, 200],
+            mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            ipv4: [10, 0, 2, 15],
             prefix_len: 24,
-            gateway: [192, 168, 0, 1],
-            dns_server: [1, 1, 1, 1],
+            gateway: [10, 0, 2, 2],
+            dns_server: [10, 0, 2, 3],
             peering_port: 7075,
             rpc_port: 7076,
             rpc_enable: true,
@@ -60,11 +60,11 @@ impl Default for BareMetalNetConfig {
 }
 
 pub static NET_CONFIG: Mutex<BareMetalNetConfig> = Mutex::new(BareMetalNetConfig {
-    mac: [0xc0, 0x74, 0x2b, 0xf9, 0x15, 0xec],
-    ipv4: [192, 168, 0, 200],
+    mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+    ipv4: [10, 0, 2, 15],
     prefix_len: 24,
-    gateway: [192, 168, 0, 1],
-    dns_server: [1, 1, 1, 1],
+    gateway: [10, 0, 2, 2],
+    dns_server: [10, 0, 2, 3],
     peering_port: 7075,
     rpc_port: 7076,
     rpc_enable: true,
@@ -94,7 +94,7 @@ use smoltcp::socket::dns::{Socket as DnsSocket};
 use smoltcp::time::Instant;
 
 pub enum NetDevice {
-    Uboot(device::UbootNetDevice),
+    Virtio(device::VirtioNetDevice),
 }
 
 impl smoltcp::phy::Device for NetDevice {
@@ -103,28 +103,28 @@ impl smoltcp::phy::Device for NetDevice {
 
     fn receive(&mut self, timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         match self {
-            NetDevice::Uboot(d) => {
+            NetDevice::Virtio(d) => {
                 let (rx, tx) = d.receive(timestamp)?;
-                Some((NetRxToken::Uboot(rx), NetTxToken::Uboot(tx)))
+                Some((NetRxToken::Virtio(rx), NetTxToken::Virtio(tx)))
             }
         }
     }
 
     fn transmit(&mut self, timestamp: Instant) -> Option<Self::TxToken<'_>> {
         match self {
-            NetDevice::Uboot(d) => Some(NetTxToken::Uboot(d.transmit(timestamp)?)),
+            NetDevice::Virtio(d) => Some(NetTxToken::Virtio(d.transmit(timestamp)?)),
         }
     }
 
     fn capabilities(&self) -> smoltcp::phy::DeviceCapabilities {
         match self {
-            NetDevice::Uboot(d) => d.capabilities(),
+            NetDevice::Virtio(d) => d.capabilities(),
         }
     }
 }
 
 pub enum NetRxToken<'a> {
-    Uboot(device::UbootRxToken<'a>),
+    Virtio(device::VirtioRxToken<'a>),
 }
 
 impl<'a> smoltcp::phy::RxToken for NetRxToken<'a> {
@@ -133,13 +133,13 @@ impl<'a> smoltcp::phy::RxToken for NetRxToken<'a> {
         F: FnOnce(&[u8]) -> R,
     {
         match self {
-            NetRxToken::Uboot(t) => t.consume(f),
+            NetRxToken::Virtio(t) => t.consume(f),
         }
     }
 }
 
 pub enum NetTxToken<'b> {
-    Uboot(device::UbootTxToken<'b>),
+    Virtio(device::VirtioTxToken<'b>),
 }
 
 impl<'b> smoltcp::phy::TxToken for NetTxToken<'b> {
@@ -148,7 +148,7 @@ impl<'b> smoltcp::phy::TxToken for NetTxToken<'b> {
         F: FnOnce(&mut [u8]) -> R,
     {
         match self {
-            NetTxToken::Uboot(t) => t.consume(len, f),
+            NetTxToken::Virtio(t) => t.consume(len, f),
         }
     }
 }
@@ -227,20 +227,20 @@ impl<'a> NetworkContext<'a> {
         let timestamp = Instant::from_micros((mtime as u128 * 1_000_000 / crate::clint::FREQ as u128) as i64);
 
         match &mut self.device {
-            NetDevice::Uboot(d) => d.begin_poll(256),
+            NetDevice::Virtio(d) => d.begin_poll(256),
         }
         let progress = !matches!(
             self.iface.poll(timestamp, &mut self.device, &mut self.sockets),
             PollResult::None
         );
         match &mut self.device {
-            NetDevice::Uboot(d) => d.flush_tx(),
+            NetDevice::Virtio(d) => d.flush_tx(),
         }
 
         // Apply any global unicast /64 prefix sniffed from multi-PIO Router Advertisements
         // (works around smoltcp 0.13.0 retaining only the last PIO when global + ULA coexist).
         let ra_global = match &mut self.device {
-            NetDevice::Uboot(d) => d.take_ra_global_prefix(),
+            NetDevice::Virtio(d) => d.take_ra_global_prefix(),
         };
         if let Some((prefix8, router_ll, router_lifetime)) = ra_global {
             let mut octets = [0u8; 16];
@@ -415,73 +415,28 @@ pub async fn resolve(name: &str) -> Result<alloc::vec::Vec<IpAddress>, ()> {
 }
 
 pub fn initialize_net() {
-    if let Some(ctx) = init_uboot_net() {
+    if let Some(ctx) = init_virtio_net() {
         *NET.lock() = Some(ctx);
     }
 }
 
-pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
-    tracing::debug!("[net] Scanning U-Boot devices for Network Interface...");
+pub fn init_virtio_net<'a>() -> Option<NetworkContext<'a>> {
+    tracing::debug!("[net] Probing VirtIO MMIO Network Interface...");
 
-    let mut net_info = None;
-    let mut last_info = None;
-    let mut max_devices = 16;
-    while max_devices > 0 {
-        if let Some(info) = uboot::dev_enum(last_info.as_ref()) {
-            if info.type_ == uboot::DEV_TYP_NET {
-                net_info = Some(info);
-                break;
-            }
-            last_info = Some(info);
-        } else {
-            break;
-        }
-        max_devices -= 1;
-    }
+    let driver = VirtioNetDriver::probe_and_init();
+    let mut net_cfg = get_net_config();
+    let mac_bytes = if let Some(ref drv) = driver {
+        let hw_mac = drv.mac();
+        net_cfg.mac = hw_mac;
+        set_net_config(net_cfg);
+        hw_mac
+    } else {
+        tracing::warn!("[net] No VirtIO-net device found; starting with dummy offline NIC.");
+        net_cfg.mac
+    };
 
-    if let Some(mut info) = net_info {
-        tracing::info!("[net] Found U-Boot Network Device!");
-        let net_cfg = get_net_config();
-        let mut mac_bytes = net_cfg.mac;
-        if mac_bytes == [0, 0, 0, 0, 0, 0] {
-            tracing::warn!("[net] Using fallback randomized MAC");
-            mac_bytes = [0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
-            let mut seed = crate::clint::mtime();
-            for i in 1..6 {
-                seed = seed.wrapping_mul(0x6364136229384751).wrapping_add(1);
-                mac_bytes[i] = (seed % 256) as u8;
-            }
-        }
-
-        // Sync configured MAC into U-Boot ethaddr before dev_open (`eth_init`) and program
-        // `EMAC0` `MAC_ADDRESS1` directly afterward so `x1_emac`'s hardware unicast MAC filter
-        // (`MAC_ADDRESS_CONTROL = 0x0001`) always matches `smoltcp`'s MAC address.
-        {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let mut mac_str = [0u8; 17];
-            for i in 0..6 {
-                mac_str[i * 3] = HEX[(mac_bytes[i] >> 4) as usize];
-                mac_str[i * 3 + 1] = HEX[(mac_bytes[i] & 0x0f) as usize];
-                if i < 5 {
-                    mac_str[i * 3 + 2] = b':';
-                }
-            }
-            if let Ok(s) = core::str::from_utf8(&mac_str) {
-                let _ = uboot::env_set("ethaddr", s);
-                let _ = uboot::env_set("eth1addr", s);
-            }
-        }
-
-        let _ = uboot::dev_close(&mut info);
-        let res = uboot::dev_open(&mut info);
-        if res != 0 {
-            return None;
-        }
-        uboot::eth_disable_tx_auto_poll();
-        uboot::eth_set_mac_addr(&mac_bytes);
-        uboot::eth_enable_multicast_rx();
-
-        let mut device = NetDevice::Uboot(UbootNetDevice::new(info));
+    {
+        let mut device = NetDevice::Virtio(VirtioNetDevice::new(driver));
 
         let mtime = crate::clint::mtime();
         tracing::info!(
@@ -626,6 +581,4 @@ pub fn init_uboot_net<'a>() -> Option<NetworkContext<'a>> {
             ipv6_logged: false,
         });
     }
-
-    None
 }

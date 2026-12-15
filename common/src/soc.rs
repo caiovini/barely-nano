@@ -1,33 +1,43 @@
-//! SoC-specific hardware constants for SpacemiT K1 / Ky X1 (Orange Pi RV2, 8× X60 harts, 8 GB LPDDR4X).
+//! Platform hardware constants for Generic RISC-V 64-bit (`qemu-system-riscv64 -machine virt`).
+//!
+//! Preserves the 8-hart / 16-shard bare-metal architecture:
+//! - Base RAM (`0x8000_0000 .. 0x1_0000_0000`, 2 GB): OpenSBI, kernel, 256 MB stacks (32 MB/hart),
+//!   and 1.45 GB BuddySlabAllocator heap.
+//! - High DRAM (`0x1_0000_0000 .. 0x2_8000_0000`, 6 GB when launched with `-m 8G`): automatically
+//!   probed at boot for the 5.00 GB 16-shard Buffer Pool Cache (falls back to 640 MB heap cache
+//!   when launched with `-m 2G` or `-m 4G`).
 
-/// Human-readable SoC identifier logged at boot.
-pub const SOC_NAME: &str = "SpacemiT K1 / Ky X1 (8 GB LPDDR4X)";
+/// Human-readable platform identifier logged at boot.
+pub const SOC_NAME: &str = "Generic RISC-V 64-bit (QEMU virt, 8 harts)";
 
-/// Maximum hardware hart count on SpacemiT K1 (8× X60 harts across 2 clusters).
+/// Maximum hardware hart count (8 harts).
 pub const MAX_HARTS: usize = 8;
 
-/// Base physical address of Ky X1 DRAM Bank 1 (6 GB region: `0x1_0000_0000 .. 0x2_8000_0000`).
+/// Base physical address of High DRAM above the 4 GB boundary (`0x1_0000_0000 .. 0x2_8000_0000`).
 pub const HIGH_DRAM_BASE: usize = 0x1_0000_0000;
 
-/// Target resident 4 KB frames per shard in DRAM Bank 1:
+/// Target resident 4 KB frames per shard in High DRAM:
 /// `81,920 * 4 KB = 320 MB/shard` = `5,120 MB (5.00 GB)` across 16 shards.
 pub const HIGH_DRAM_TARGET_FRAMES: usize = 81_920;
 
-/// Maximum 4 KB frames per shard in DRAM Bank 1:
+/// Maximum 4 KB frames per shard in High DRAM:
 /// `86,016 * 4 KB = 336 MB/shard` = `5,376 MB (5.25 GB)` across 16 shards.
 pub const HIGH_DRAM_MAX_FRAMES: usize = 86_016;
 
-/// CLINT `rdtime` counter frequency in Hz on SpacemiT K1 (24 MHz).
-pub const CLINT_FREQ: u64 = 24_000_000;
+/// CLINT `rdtime` counter frequency in Hz on QEMU `virt` (10 MHz standard timebase).
+pub const CLINT_FREQ: u64 = 10_000_000;
 
-/// SpacemiT K1 UART0 MMIO base address.
-pub const UART0_BASE: usize = 0xD401_7000;
+/// NS16550A UART0 MMIO base address on QEMU `virt`.
+pub const UART0_BASE: usize = 0x1000_0000;
 
-/// SpacemiT K1 SoC Watchdog MMIO base address.
-pub const WDT_BASE: usize = 0xD408_0000;
+/// Line Status Register (LSR) byte offset for NS16550A (1-byte register stride).
+pub const UART_LSR_OFFSET: usize = 5;
 
-/// SpacemiT K1 PWR I2C8 MMIO base address (connected to SPM8821 PMIC).
-pub const I2C8_BASE: usize = 0xD401_D800;
+/// First VirtIO MMIO transport slot base address on QEMU `virt`.
+pub const VIRTIO_MMIO_BASE: usize = 0x1000_1000;
 
-/// SpacemiT K1 I2C4 MMIO base address (26-pin GPIO header Pins 3 & 5).
-pub const I2C4_BASE: usize = 0xD401_2800;
+/// Stride between consecutive VirtIO MMIO slots on QEMU `virt`.
+pub const VIRTIO_MMIO_STRIDE: usize = 0x1000;
+
+/// Number of VirtIO MMIO slots on QEMU `virt` (`0x1000_1000 .. 0x1000_8000`).
+pub const VIRTIO_MMIO_COUNT: usize = 8;

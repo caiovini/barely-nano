@@ -38,4 +38,6 @@ database/
 u-boot-pico-itx-k3/
 
 
-
+u-boot-pico-itx-k3/
+u-boot-orangepi-k1/
+qemu-ledger.img

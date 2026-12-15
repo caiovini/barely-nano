@@ -151,13 +151,9 @@ pub fn init() {
     {
         let tv = trap_vector as *const () as usize;
 
-        // S-mode CSRs: stvec, sie, sstatus
-        // We set up stvec to capture exceptions, but we do NOT configure or enable
-        // timer interrupts, because the SpacemiT K1 processor's OpenSBI firmware
-        // has a buggy/unimplemented sbi_set_timer ecall that hangs the CPU.
+        // S-mode CSRs: stvec, sie, sstatus.
         // The node's scheduler and Sleep futures use rdtime cooperative yielding
-        // and do not require preemption, and the watchdog is already continuously
-        // kicked in the main loop.
+        // and do not require timer interrupt preemption.
         tracing::debug!("[trap] S-mode trap vector init");
         csrw!("stvec", tv);
 
@@ -253,32 +249,6 @@ pub extern "C" fn rust_trap_handler(_regs: *const usize) {
         let sepc = csrr!("sepc");
         csrw!("sepc", sepc + 4);
         return;
-    }
-
-    // SpacemiT X60 LSU erratum: when a non-cacheable AXI MMIO write or cross-cluster
-    // snoop/reservation is draining while the core executes a `pause` (`fence w, 0`,
-    // encoding `0x0100_000f`) hint instruction, the LSU can raise an imprecise
-    // `CAUSE_LOAD_ACCESS` (`scause = 0x5`) or `CAUSE_STORE_ACCESS` (`scause = 0x7`)
-    // with `stval = 0x0` and `sepc` pointing at `pause` (or at the instruction
-    // immediately following `pause` at `sepc - 4` if `pause` already retired).
-    if !is_interrupt && (cause == 5 || cause == 7) {
-        let sepc = csrr!("sepc");
-        let stval = csrr!("stval");
-        if stval == 0 && (0x1100_0000..0x1180_0000).contains(&sepc) && (sepc & 1) == 0 {
-            let lo = unsafe { core::ptr::read_volatile(sepc as *const u16) } as u32;
-            let hi = unsafe { core::ptr::read_volatile((sepc + 2) as *const u16) } as u32;
-            if (lo | (hi << 16)) == 0x0100_000f {
-                csrw!("sepc", sepc + 4);
-                return;
-            }
-            if sepc >= 0x1100_0004 {
-                let prev_lo = unsafe { core::ptr::read_volatile((sepc - 4) as *const u16) } as u32;
-                let prev_hi = unsafe { core::ptr::read_volatile((sepc - 2) as *const u16) } as u32;
-                if (prev_lo | (prev_hi << 16)) == 0x0100_000f {
-                    return;
-                }
-            }
-        }
     }
 
     // Timer interrupt cause: 5 in S-mode

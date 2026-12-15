@@ -1,11 +1,11 @@
 CARGO ?= cargo
 OBJCOPY ?= $(or $(shell which llvm-objcopy 2>/dev/null),$(shell find $(HOME)/.rustup -name llvm-objcopy 2>/dev/null | head -n1),riscv64-linux-gnu-objcopy)
-MKIMAGE ?= mkimage
+QEMU ?= qemu-system-riscv64
+QEMU_MEM ?= 8G
+QEMU_DISK ?= qemu-ledger.img
+QEMU_DISK_SIZE ?= 4G
 
-.PHONY: build build-smode build-k1 build-block-test build-spammer boot-scr run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests run-picocom run-stress build-stress build-stress-wasm build-lmdb-to-nvme build-nvme-snapshot stress clean
-
-boot.scr: boot.cmd
-	$(MKIMAGE) -C none -A riscv -T script -d boot.cmd boot.scr
+.PHONY: build build-smode build-qemu build-block-test build-spammer run-qemu run-qemu-block-test run-common-tests run-common-soak run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests run-tests run-stress build-stress build-stress-wasm build-lmdb-to-nvme build-nvme-snapshot stress clean
 
 RUST_LIB_VENDOR := $(shell $(CARGO) --version >/dev/null 2>&1 && rustc --print sysroot)/lib/rustlib/src/rust/library/vendor
 
@@ -17,43 +17,59 @@ build-stress-wasm:
 	gzip -9 -n -f -c tools/nano-stress/wasm/target/wasm32-unknown-unknown/release/nano_stress_wasm.wasm \
 		> tools/nano-stress/wasm/target/wasm32-unknown-unknown/release/nano_stress_wasm.wasm.gz
 
-# ── S-mode (default: Orange Pi RV2 / SpacemiT K1 8 GB LPDDR4X) ───────────────
-# OpenSBI runs in M-mode; our bare-metal node runs in S-mode via U-Boot.
-K1_RUSTFLAGS := -C target-feature=+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zicond,+zihintpause
+# ── Generic RISC-V 64-bit S-mode (QEMU virt, 8 harts, 16 shards) ──────────────
+# OpenSBI runs in M-mode (`-bios default`); Barely-Nano boots directly in S-mode.
+RISCV_RUSTFLAGS := -C target-feature=+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zicond,+zihintpause
+QEMU_CPU := rv64,v=true,vlen=256,zba=true,zbb=true,zbc=true,zbs=true,zicbom=true,zicboz=true,zicond=true,zihintpause=true
 
-build-smode: boot.scr build-stress-wasm
-	RUSTFLAGS="$(K1_RUSTFLAGS)" \
-	$(CARGO) build -p barely-nano --release --target riscv64gc-unknown-none-elf --features simd,k1
+build-smode: build-stress-wasm
+	RUSTFLAGS="$(RISCV_RUSTFLAGS)" \
+	$(CARGO) build -p barely-nano --release --target riscv64gc-unknown-none-elf --features simd
 	$(OBJCOPY) -O binary target/riscv64gc-unknown-none-elf/release/barely-nano barely-nano.bin
-	@for dir in "/media/cvini/NANO_NODE" "/run/media/cvini/NANO_NODE"; do \
-		if [ -d "$$dir" ]; then \
-			rm -f "$$dir/barely-nano.bin" "$$dir/config.toml" "$$dir/boot.scr"; \
-			sync; \
-			cp barely-nano.bin config.toml boot.scr "$$dir/"; \
-			sync; \
-			echo "Successfully deployed barely-nano.bin, config.toml, and boot.scr to $$dir"; \
-		fi; \
-	done
 
-build-k1: build-smode
+build-qemu: build-smode
 
 # ── S-mode + deterministic block generation & pipeline test ──────────────────
-# Measures deterministic per-stage block time and blocks/sec on bare-metal hardware.
-build-block-test: boot.scr build-stress-wasm
-	RUSTFLAGS="$(K1_RUSTFLAGS)" \
+build-block-test: build-stress-wasm
+	RUSTFLAGS="$(RISCV_RUSTFLAGS)" \
 	$(CARGO) build -p barely-nano --release --target riscv64gc-unknown-none-elf --features simd,block-test
 	$(OBJCOPY) -O binary target/riscv64gc-unknown-none-elf/release/barely-nano barely-nano.bin
-	@for dir in "/media/cvini/NANO_NODE" "/run/media/cvini/NANO_NODE"; do \
-		if [ -d "$$dir" ]; then \
-			rm -f "$$dir/barely-nano.bin" "$$dir/config.toml" "$$dir/boot.scr"; \
-			sync; \
-			cp barely-nano.bin config.toml boot.scr "$$dir/"; \
-			sync; \
-			echo "Successfully deployed barely-nano.bin, config.toml, and boot.scr to $$dir"; \
-		fi; \
-	done
 
 build-spammer: build-block-test
+
+# ── Run Barely-Nano in QEMU virt (8 cores, VirtIO-blk, VirtIO-net) ───────────
+# Override RAM with `make run-qemu QEMU_MEM=2G` on memory-constrained hosts.
+# Host-forwarded ports: 7075 (peering), 7076 (RPC), 7078 (WebSocket), 7080 (Dashboard).
+$(QEMU_DISK):
+	truncate -s $(QEMU_DISK_SIZE) $(QEMU_DISK)
+
+run-qemu: build-smode $(QEMU_DISK)
+	$(QEMU) \
+		-machine virt \
+		-bios default \
+		-cpu $(QEMU_CPU) \
+		-smp 8 \
+		-m $(QEMU_MEM) \
+		-nographic \
+		-global virtio-mmio.force-legacy=false \
+		-drive file=$(QEMU_DISK),format=raw,if=none,id=hd0 \
+		-device virtio-blk-device,drive=hd0 \
+		-netdev user,id=net0,hostfwd=tcp::7075-:7075,hostfwd=tcp::7076-:7076,hostfwd=tcp::7078-:7078,hostfwd=tcp::7080-:7080 \
+		-device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 \
+		-kernel target/riscv64gc-unknown-none-elf/release/barely-nano
+
+run-qemu-block-test: build-block-test
+	$(QEMU) \
+		-machine virt \
+		-bios default \
+		-cpu $(QEMU_CPU) \
+		-smp 8 \
+		-m $(QEMU_MEM) \
+		-nographic \
+		-global virtio-mmio.force-legacy=false \
+		-netdev user,id=net0 \
+		-device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56 \
+		-kernel target/riscv64gc-unknown-none-elf/release/barely-nano
 
 run-common-tests:
 	RUSTFLAGS="" $(CARGO) test -p kernel-common --target x86_64-unknown-linux-gnu
@@ -93,23 +109,20 @@ run-websocket-server-tests:
 
 run-tests: run-common-tests run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests
 
-run-picocom:
-	sudo picocom -b 115200 /dev/ttyUSB0 > orpi.log
-
 # ── Network Stress Testing (sends blocks to port 7075) ────────────────────────
 build-stress:
 	RUSTFLAGS="" $(CARGO) build --release --manifest-path tools/nano-stress/Cargo.toml --target x86_64-unknown-linux-gnu
 
-# ── Direct LMDB (data.ldb) -> NVMe Migration Tool ────────────────────────────
+# ── Direct LMDB (data.ldb) -> Disk Image Migration Tool ──────────────────────
 build-lmdb-to-nvme:
 	RUSTFLAGS="" $(CARGO) build --release --manifest-path tools/lmdb-to-nvme/Cargo.toml --target x86_64-unknown-linux-gnu
 
-# ── Direct NVMe <-> Raw Ledger Snapshot Tool ─────────────────────────────────
+# ── Direct Disk Image <-> Raw Ledger Snapshot Tool ───────────────────────────
 build-nvme-snapshot:
 	RUSTFLAGS="" $(CARGO) build --release --manifest-path tools/nvme-snapshot/Cargo.toml --target x86_64-unknown-linux-gnu
 
 run-stress: build-stress
-	tools/nano-stress/target/x86_64-unknown-linux-gnu/release/nano-stress $(if $(ARGS),$(ARGS),--target 192.168.1.200:7075 --rpc http://192.168.1.200:7076 --network dev)
+	tools/nano-stress/target/x86_64-unknown-linux-gnu/release/nano-stress $(if $(ARGS),$(ARGS),--target 127.0.0.1:7075 --rpc http://127.0.0.1:7076 --network dev)
 
 stress: run-stress
 

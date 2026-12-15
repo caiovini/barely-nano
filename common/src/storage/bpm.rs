@@ -697,19 +697,19 @@ impl BufferPool {
         if unique_len == 0 {
             return false;
         }
-        // Cap per-call prefetch volume to half of `target_frames` (`40,960` on OrangePi RV2, so
+        // Cap per-call prefetch volume to half of `target_frames` (40,960 in High DRAM, so
         // unconstrained for normal `<= 128`-page batches, while preventing self-eviction on tiny
         // unit-test pools).
         let max_batch = (self.target_frames / 2).max(1);
         let non_resident = &pids[..unique_len.min(max_batch)];
-        let mut fids = [0usize; crate::nvme::MAX_SCATTER_BATCH];
-        let mut reqs: [(usize, *mut [u8; BLOCK_SIZE]); crate::nvme::MAX_SCATTER_BATCH] =
-            [(0, core::ptr::null_mut()); crate::nvme::MAX_SCATTER_BATCH];
+        let mut fids = [0usize; crate::storage::MAX_SCATTER_BATCH];
+        let mut reqs: [(usize, *mut [u8; BLOCK_SIZE]); crate::storage::MAX_SCATTER_BATCH] =
+            [(0, core::ptr::null_mut()); crate::storage::MAX_SCATTER_BATCH];
         let mut loaded_internal = false;
 
         let mut off = 0usize;
         while off < non_resident.len() {
-            let want = (non_resident.len() - off).min(crate::nvme::MAX_SCATTER_BATCH);
+            let want = (non_resident.len() - off).min(crate::storage::MAX_SCATTER_BATCH);
             let t0 = crate::clint::mtime();
             let mut claimed = 0usize;
             while claimed < want {

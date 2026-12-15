@@ -9,9 +9,8 @@ name = "kernel_common"
 path = "src/lib.rs"
 
 [features]
-default = ["smode", "k1"]
-smode = []   # S-mode via OpenSBI (default for real hardware)
-k1 = []      # SpacemiT K1 / Ky X1 (Orange Pi RV2, 8 GB LPDDR4X)
+default = ["smode"]
+smode = []   # S-mode via OpenSBI (generic RISC-V 64-bit / QEMU virt)
 block-test = []
 
 [dependencies]

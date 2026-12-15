@@ -12,8 +12,8 @@ use rsnano_core::{
 use super::{CpuWorkGenerator, WorkRng, XorShift1024Star};
 
 /// Number of 4-lane `pow_search_4` iterations per worker chunk (`256 * 4 = 1,024` nonces).
-const RV2_POW_CHUNK_ITERS: u32 = 256;
-const RV2_POW_CHUNK_NONCES: u64 = (RV2_POW_CHUNK_ITERS as u64) * 4;
+const POW_CHUNK_ITERS: u32 = 256;
+const POW_CHUNK_NONCES: u64 = (POW_CHUNK_ITERS as u64) * 4;
 
 struct SharedWorkJob {
     epoch: u64,
@@ -28,7 +28,7 @@ static WORK_NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static WORK_NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
 static WORK_SLOT: Mutex<Option<SharedWorkJob>> = Mutex::new(None);
 
-/// Called by idle SpacemiT K1 X60 crypto worker harts (`Harts 2..3`, `VLEN=256`) to
+/// Called by idle RISC-V crypto worker harts (`Harts 2..3`, `VLEN=256`) to
 /// cooperatively solve any active `WorkPool::generate` request in lock-free 1,024-nonce strides.
 /// Returns `true` if a work chunk was executed.
 pub fn try_help_work() -> bool {
@@ -50,9 +50,9 @@ pub fn try_help_work() -> bool {
         (job.root, job.min_difficulty)
     };
 
-    let start_nonce = WORK_NEXT_NONCE.fetch_add(RV2_POW_CHUNK_NONCES, Ordering::Relaxed);
+    let start_nonce = WORK_NEXT_NONCE.fetch_add(POW_CHUNK_NONCES, Ordering::Relaxed);
     if let Some(found) =
-        DifficultyV1::pow_search_4(&root, start_nonce, min_difficulty, RV2_POW_CHUNK_ITERS)
+        DifficultyV1::pow_search_4(&root, start_nonce, min_difficulty, POW_CHUNK_ITERS)
     {
         let mut guard = WORK_SLOT.lock();
         if let Some(job) = guard.as_mut() {
@@ -199,12 +199,12 @@ impl WorkPool {
                     }
 
                     let start_nonce =
-                        WORK_NEXT_NONCE.fetch_add(RV2_POW_CHUNK_NONCES, Ordering::Relaxed);
+                        WORK_NEXT_NONCE.fetch_add(POW_CHUNK_NONCES, Ordering::Relaxed);
                     if let Some(found) = DifficultyV1::pow_search_4(
                         &root,
                         start_nonce,
                         difficulty,
-                        RV2_POW_CHUNK_ITERS,
+                        POW_CHUNK_ITERS,
                     ) {
                         let mut guard = WORK_SLOT.lock();
                         WORK_ACTIVE_EPOCH.store(0, Ordering::Release);

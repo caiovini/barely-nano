@@ -21,7 +21,7 @@ impl Default for AlignedBlock {
     }
 }
 
-use crate::uboot;
+use crate::virtio::blk::VirtioBlkDevice;
 
 use spin::Mutex;
 use alloc::sync::Arc;
@@ -364,22 +364,27 @@ pub enum StorageError {
 pub static GLOBAL_STORAGE: Mutex<Option<Arc<Mutex<StorageContext>>>> = Mutex::new(None);
 
 pub enum StorageBackend {
-    UBoot(uboot::DeviceInfo),
+    VirtioBlk(VirtioBlkDevice),
     RamDisk(alloc::vec::Vec<u8>),
 }
 
-pub const HIGH_DRAM_THRESHOLD: usize = 0x8000_0000;
-/// Number of 4 KB pages in the contiguous Bank 0 DMA bounce buffer (`16 * 4 KB = 64 KB`).
+/// Number of 4 KB pages in the contiguous Bank 0 scatter bounce buffer (`16 * 4 KB = 64 KB`).
 pub const DMA_BOUNCE_PAGES: usize = 16;
+
+/// Maximum batch size for multi-page scatter prefetch requests.
+pub const MAX_SCATTER_BATCH: usize = 63;
+
+/// Optional storage cache flush hook (no-op on generic VirtIO-blk without volatile write cache).
+#[inline]
+pub fn flush_device_cache() {}
 
 pub struct StorageContext {
     pub backend: StorageBackend,
-    /// 64-byte-aligned 64 KB (`16 x 4 KB`) bounce buffer in Bank 0 (< 0x8000_0000) used when
-    /// transferring single or contiguous runs of frames located in High DRAM Bank 1 (>= 0x1_0000_0000)
-    /// so U-Boot DMA always uses 32-bit addresses.
+    /// 64-byte-aligned 64 KB (`16 x 4 KB`) staging buffer for contiguous multi-page reads into
+    /// non-contiguous BufferPool frames.
     dma_bounce: alloc::boxed::Box<[AlignedBlock; DMA_BOUNCE_PAGES]>,
     /// Isolated backing buffer for wallet pages when running on `StorageBackend::RamDisk`
-    /// (empty `Vec` with 0 heap allocation on `StorageBackend::UBoot`).
+    /// (empty `Vec` with 0 heap allocation on `StorageBackend::VirtioBlk`).
     wallet_ram: alloc::vec::Vec<u8>,
 }
 
@@ -420,92 +425,45 @@ fn wallet_journal_checksum(pids: &[u32], pages: &[&[u8; 4096]]) -> u64 {
     h
 }
 
-/// Lock-free single-page NVMe read when `crate::nvme::is_active()` is enabled, bypassing
-/// `StorageContext` mutex serialization so Harts 6, 5, and 4/7 read concurrently on separate queues.
+/// Optional lock-free fast-path hooks (unused on generic VirtIO-blk; callers fall back to `GLOBAL_STORAGE`).
 #[inline]
-pub fn fast_read_block(block_id: usize, buf: &mut [u8; 4096]) -> Option<Result<(), StorageError>> {
-    if !crate::nvme::is_active() {
-        return None;
-    }
-    let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
-    let req = [(lba, buf as *mut [u8; 4096])];
-    // SAFETY: `buf` is a valid, exclusively borrowed `[u8; 4096]`.
-    Some(unsafe { crate::nvme::read_4k_scatter(&req) })
+pub fn fast_read_block(_block_id: usize, _buf: &mut [u8; 4096]) -> Option<Result<(), StorageError>> {
+    None
 }
 
-/// Lock-free `QD <= 63` scatter multi-page NVMe read into non-contiguous 4 KB frames.
+/// Optional lock-free scatter read hook (unused on generic VirtIO-blk).
 ///
 /// # Safety
 /// Every `*mut [u8; 4096]` in `requests` must point to a valid, exclusively owned 4 KB buffer.
 #[inline]
 pub unsafe fn fast_read_scatter_frames(
-    requests: &[(usize, *mut [u8; 4096])],
+    _requests: &[(usize, *mut [u8; 4096])],
 ) -> Option<Result<(), StorageError>> {
-    if !crate::nvme::is_active() {
-        return None;
-    }
-    if requests.is_empty() {
-        return Some(Ok(()));
-    }
-    let mut lba_reqs: [(u64, *mut [u8; 4096]); crate::nvme::MAX_SCATTER_BATCH] =
-        [(0, core::ptr::null_mut()); crate::nvme::MAX_SCATTER_BATCH];
-    let mut off = 0usize;
-    while off < requests.len() {
-        let n = (requests.len() - off).min(crate::nvme::MAX_SCATTER_BATCH);
-        for i in 0..n {
-            let (block_id, ptr) = requests[off + i];
-            lba_reqs[i] = ((block_id as u64) * 8 + STORAGE_BASE_LBA, ptr);
-        }
-        if let Err(e) = crate::nvme::read_4k_scatter(&lba_reqs[..n]) {
-            return Some(Err(e));
-        }
-        off += n;
-    }
-    Some(Ok(()))
+    None
 }
 
-/// Lock-free contiguous multi-page NVMe read into non-contiguous 4 KB frames (`1..=DMA_BOUNCE_PAGES`).
+/// Optional lock-free contiguous read hook (unused on generic VirtIO-blk).
 ///
 /// # Safety
 /// Every `*mut [u8; 4096]` in `dests` must point to a valid, exclusively owned 4 KB buffer.
 #[inline]
 pub unsafe fn fast_read_contiguous_into_frames(
-    start_block_id: usize,
-    dests: &[*mut [u8; 4096]],
+    _start_block_id: usize,
+    _dests: &[*mut [u8; 4096]],
 ) -> Option<Result<(), StorageError>> {
-    if !crate::nvme::is_active() {
-        return None;
-    }
-    let n = dests.len();
-    if n == 0 || n > DMA_BOUNCE_PAGES {
-        return Some(Err(StorageError::IoError));
-    }
-    let mut lba_reqs: [(u64, *mut [u8; 4096]); DMA_BOUNCE_PAGES] =
-        [(0, core::ptr::null_mut()); DMA_BOUNCE_PAGES];
-    for (i, &dst) in dests.iter().enumerate() {
-        lba_reqs[i] = (((start_block_id + i) as u64) * 8 + STORAGE_BASE_LBA, dst);
-    }
-    Some(crate::nvme::read_4k_scatter(&lba_reqs[..n]))
+    None
 }
 
-/// Lock-free multi-page contiguous NVMe write on the dedicated background write queue (`Queue 3`),
-/// allowing Cluster 1 B-Tree leaf reads on `Queues 0..2` to proceed concurrently without waiting.
+/// Optional lock-free write hook (unused on generic VirtIO-blk).
 #[inline]
-pub fn fast_write_blocks(block_id: usize, buf: &[u8]) -> Option<Result<(), StorageError>> {
-    if !crate::nvme::is_active() {
-        return None;
-    }
-    debug_assert!(buf.len() % 4096 == 0);
-    let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
-    let sectors = (buf.len() / 512) as u64;
-    // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
-    Some(unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) })
+pub fn fast_write_blocks(_block_id: usize, _buf: &[u8]) -> Option<Result<(), StorageError>> {
+    None
 }
 
 impl StorageContext {
-    pub fn new_uboot(info: uboot::DeviceInfo) -> Self {
+    pub fn new_virtio(dev: VirtioBlkDevice) -> Self {
         Self {
-            backend: StorageBackend::UBoot(info),
+            backend: StorageBackend::VirtioBlk(dev),
             dma_bounce: alloc::boxed::Box::new([AlignedBlock::new(); DMA_BOUNCE_PAGES]),
             wallet_ram: alloc::vec::Vec::new(),
         }
@@ -527,32 +485,13 @@ impl StorageContext {
             return Err(StorageError::IoError);
         }
         match &mut self.backend {
-            StorageBackend::UBoot(info) => {
+            StorageBackend::VirtioBlk(dev) => {
                 let lba = WALLET_STORAGE_LBA + (wallet_page_id as u64) * 8;
                 if lba < WALLET_STORAGE_LBA || lba + 8 > STORAGE_BASE_LBA {
                     return Err(StorageError::IoError);
                 }
-                let count = 8;
-                if crate::nvme::is_active() {
-                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
-                    return unsafe { crate::nvme::read_sectors(lba, count, buf.as_mut_ptr()) };
-                }
-                if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
-                    let ret = uboot::dev_read(info, lba, count, self.dma_bounce[0].bytes.as_mut_ptr());
-                    if ret > 0 {
-                        buf[..4096].copy_from_slice(&self.dma_bounce[0].bytes);
-                        Ok(())
-                    } else {
-                        Err(StorageError::IoError)
-                    }
-                } else {
-                    let ret = uboot::dev_read(info, lba, count, buf.as_mut_ptr());
-                    if ret > 0 {
-                        Ok(())
-                    } else {
-                        Err(StorageError::IoError)
-                    }
-                }
+                dev.read_sectors(lba, &mut buf[..4096])
+                    .map_err(|_| StorageError::IoError)
             }
             StorageBackend::RamDisk(_) => {
                 let offset = wallet_page_id * 4096;
@@ -574,28 +513,15 @@ impl StorageContext {
             return Err(StorageError::IoError);
         }
         match &mut self.backend {
-            StorageBackend::UBoot(info) => {
+            StorageBackend::VirtioBlk(dev) => {
                 let lba = WALLET_STORAGE_LBA + (wallet_page_id as u64) * 8;
                 if lba < WALLET_STORAGE_LBA || lba + 8 > STORAGE_BASE_LBA {
                     return Err(StorageError::IoError);
                 }
-                let count = 8;
-                if crate::nvme::is_active() {
-                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
-                    return unsafe { crate::nvme::write_sectors(lba, count, buf.as_ptr()) };
-                }
-                let ret = if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
-                    self.dma_bounce[0].bytes.copy_from_slice(&buf[..4096]);
-                    uboot::dev_write(info, lba, count, self.dma_bounce[0].bytes.as_ptr())
-                } else {
-                    uboot::dev_write(info, lba, count, buf.as_ptr())
-                };
-                if ret > 0 {
-                    Ok(())
-                } else {
+                dev.write_sectors(lba, &buf[..4096]).map_err(|_| {
                     tracing::error!("Storage: FAILED to write wallet block {}", wallet_page_id);
-                    Err(StorageError::IoError)
-                }
+                    StorageError::IoError
+                })
             }
             StorageBackend::RamDisk(_) => {
                 let end = (wallet_page_id + 1) * 4096;
@@ -711,29 +637,10 @@ impl StorageContext {
             return Err(StorageError::IoError);
         }
         match &mut self.backend {
-            StorageBackend::UBoot(info) => {
+            StorageBackend::VirtioBlk(dev) => {
                 let lba = (block_id * 8) as u64 + STORAGE_BASE_LBA;
-                let count = 8;
-                if crate::nvme::is_active() {
-                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
-                    return unsafe { crate::nvme::read_sectors(lba, count, buf.as_mut_ptr()) };
-                }
-                if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
-                    let ret = uboot::dev_read(info, lba, count, self.dma_bounce[0].bytes.as_mut_ptr());
-                    if ret > 0 {
-                        buf[..4096].copy_from_slice(&self.dma_bounce[0].bytes);
-                        Ok(())
-                    } else {
-                        Err(StorageError::IoError)
-                    }
-                } else {
-                    let ret = uboot::dev_read(info, lba, count, buf.as_mut_ptr());
-                    if ret > 0 {
-                        Ok(())
-                    } else {
-                        Err(StorageError::IoError)
-                    }
-                }
+                dev.read_sectors(lba, &mut buf[..4096])
+                    .map_err(|_| StorageError::IoError)
             }
             StorageBackend::RamDisk(vec) => {
                 let offset = block_id * 4096;
@@ -762,26 +669,19 @@ impl StorageContext {
             return Err(StorageError::IoError);
         }
         match &mut self.backend {
-            StorageBackend::UBoot(info) => {
-                if let Some(res) = fast_read_contiguous_into_frames(start_block_id, dests) {
-                    return res;
-                }
+            StorageBackend::VirtioBlk(dev) => {
                 let lba = (start_block_id * 8) as u64 + STORAGE_BASE_LBA;
-                let count = (n * 8) as u64;
-                let ret = uboot::dev_read(
-                    info,
-                    lba,
-                    count,
+                let total_bytes = n * 4096;
+                let bounce_slice = core::slice::from_raw_parts_mut(
                     self.dma_bounce.as_mut_ptr() as *mut u8,
+                    total_bytes,
                 );
-                if ret > 0 {
-                    for (i, &dst) in dests.iter().enumerate() {
-                        (*dst).copy_from_slice(&self.dma_bounce[i].bytes);
-                    }
-                    Ok(())
-                } else {
-                    Err(StorageError::IoError)
+                dev.read_sectors(lba, bounce_slice)
+                    .map_err(|_| StorageError::IoError)?;
+                for (i, &dst) in dests.iter().enumerate() {
+                    (*dst).copy_from_slice(&self.dma_bounce[i].bytes);
                 }
+                Ok(())
             }
             StorageBackend::RamDisk(vec) => {
                 let offset = start_block_id * 4096;
@@ -804,25 +704,12 @@ impl StorageContext {
             return Err(StorageError::IoError);
         }
         match &mut self.backend {
-            StorageBackend::UBoot(info) => {
+            StorageBackend::VirtioBlk(dev) => {
                 let lba = (block_id * 8) as u64 + STORAGE_BASE_LBA;
-                let count = 8;
-                if crate::nvme::is_active() {
-                    // SAFETY: `buf` is validated `>= 4096` bytes (`8 * 512`).
-                    return unsafe { crate::nvme::write_sectors(lba, count, buf.as_ptr()) };
-                }
-                let ret = if (buf.as_ptr() as usize) >= HIGH_DRAM_THRESHOLD {
-                    self.dma_bounce[0].bytes.copy_from_slice(&buf[..4096]);
-                    uboot::dev_write(info, lba, count, self.dma_bounce[0].bytes.as_ptr())
-                } else {
-                    uboot::dev_write(info, lba, count, buf.as_ptr())
-                };
-                if ret > 0 {
-                    Ok(())
-                } else {
+                dev.write_sectors(lba, &buf[..4096]).map_err(|_| {
                     tracing::error!("Storage: FAILED to write block {}", block_id);
-                    Err(StorageError::IoError)
-                }
+                    StorageError::IoError
+                })
             }
             StorageBackend::RamDisk(vec) => {
                 let offset = block_id * 4096;
@@ -844,20 +731,13 @@ impl StorageContext {
     /// `buf` must be a multiple of 4096 bytes and 64-byte aligned (e.g. a slice of `AlignedBlock`s).
     pub fn read_blocks(&mut self, block_id: usize, buf: &mut [u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
-        if matches!(self.backend, StorageBackend::UBoot(_)) && crate::nvme::is_active() {
-            let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
-            let sectors = (buf.len() / 512) as u64;
-            // SAFETY: `buf` is valid for writes of `sectors * 512` bytes.
-            return unsafe { crate::nvme::read_sectors(lba, sectors, buf.as_mut_ptr()) };
-        }
         for (i, chunk) in buf.chunks_mut(Self::IO_CHUNK_PAGES * 4096).enumerate() {
             let first = block_id + i * Self::IO_CHUNK_PAGES;
             match &mut self.backend {
-                StorageBackend::UBoot(info) => {
+                StorageBackend::VirtioBlk(dev) => {
                     let lba = (first * 8) as u64 + STORAGE_BASE_LBA;
-                    if uboot::dev_read(info, lba, (chunk.len() / 512) as u64, chunk.as_mut_ptr()) <= 0 {
-                        return Err(StorageError::IoError);
-                    }
+                    dev.read_sectors(lba, chunk)
+                        .map_err(|_| StorageError::IoError)?;
                 }
                 StorageBackend::RamDisk(vec) => {
                     let offset = first * 4096;
@@ -874,18 +754,12 @@ impl StorageContext {
     /// Writes `buf.len() / 4096` consecutive pages starting at `block_id` (same alignment rules).
     pub fn write_blocks(&mut self, block_id: usize, buf: &[u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
-        if matches!(self.backend, StorageBackend::UBoot(_)) && crate::nvme::is_active() {
-            let lba = (block_id as u64) * 8 + STORAGE_BASE_LBA;
-            let sectors = (buf.len() / 512) as u64;
-            // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
-            return unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) };
-        }
         for (i, chunk) in buf.chunks(Self::IO_CHUNK_PAGES * 4096).enumerate() {
             let first = block_id + i * Self::IO_CHUNK_PAGES;
             match &mut self.backend {
-                StorageBackend::UBoot(info) => {
+                StorageBackend::VirtioBlk(dev) => {
                     let lba = (first * 8) as u64 + STORAGE_BASE_LBA;
-                    if uboot::dev_write(info, lba, (chunk.len() / 512) as u64, chunk.as_ptr()) <= 0 {
+                    if dev.write_sectors(lba, chunk).is_err() {
                         tracing::error!("Storage: FAILED to write {} pages at {}", chunk.len() / 4096, first);
                         return Err(StorageError::IoError);
                     }
@@ -904,9 +778,10 @@ impl StorageContext {
 
     pub fn capacity(&self) -> u64 {
         match &self.backend {
-            StorageBackend::UBoot(info) => {
-                if info.block_count > STORAGE_BASE_LBA {
-                    info.block_count - STORAGE_BASE_LBA
+            StorageBackend::VirtioBlk(dev) => {
+                let total = dev.capacity_sectors();
+                if total > STORAGE_BASE_LBA {
+                    total - STORAGE_BASE_LBA
                 } else {
                     0
                 }
@@ -915,23 +790,15 @@ impl StorageContext {
         }
     }
 
-    /// Reads `buf.len() / 512` raw 512-byte sectors starting at `lba` on U-Boot block storage.
-    /// `buf` must be a multiple of 4096 bytes and 64-byte aligned in low DRAM (< 0x8000_0000).
+    /// Reads `buf.len() / 512` raw 512-byte sectors starting at `lba` on VirtIO block storage.
     pub fn read_raw_lba(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
         match &mut self.backend {
-            StorageBackend::UBoot(info) => {
-                if crate::nvme::is_active() {
-                    let sectors = (buf.len() / 512) as u64;
-                    // SAFETY: `buf` is valid for writes of `sectors * 512` bytes.
-                    return unsafe { crate::nvme::read_sectors(lba, sectors, buf.as_mut_ptr()) };
-                }
+            StorageBackend::VirtioBlk(dev) => {
                 for (i, chunk) in buf.chunks_mut(Self::IO_CHUNK_PAGES * 4096).enumerate() {
                     let cur_lba = lba + (i * Self::IO_CHUNK_PAGES * 8) as u64;
-                    let sectors = (chunk.len() / 512) as u64;
-                    if uboot::dev_read(info, cur_lba, sectors, chunk.as_mut_ptr()) <= 0 {
-                        return Err(StorageError::IoError);
-                    }
+                    dev.read_sectors(cur_lba, chunk)
+                        .map_err(|_| StorageError::IoError)?;
                 }
                 Ok(())
             }
@@ -939,23 +806,15 @@ impl StorageContext {
         }
     }
 
-    /// Writes `buf.len() / 512` raw 512-byte sectors starting at `lba` on U-Boot block storage.
-    /// `buf` must be a multiple of 4096 bytes and 64-byte aligned in low DRAM (< 0x8000_0000).
+    /// Writes `buf.len() / 512` raw 512-byte sectors starting at `lba` on VirtIO block storage.
     pub fn write_raw_lba(&mut self, lba: u64, buf: &[u8]) -> Result<(), StorageError> {
         debug_assert!(buf.len() % 4096 == 0 && (buf.as_ptr() as usize) % 64 == 0);
         match &mut self.backend {
-            StorageBackend::UBoot(info) => {
-                if crate::nvme::is_active() {
-                    let sectors = (buf.len() / 512) as u64;
-                    // SAFETY: `buf` is valid for reads of `sectors * 512` bytes.
-                    return unsafe { crate::nvme::write_sectors(lba, sectors, buf.as_ptr()) };
-                }
+            StorageBackend::VirtioBlk(dev) => {
                 for (i, chunk) in buf.chunks(Self::IO_CHUNK_PAGES * 4096).enumerate() {
                     let cur_lba = lba + (i * Self::IO_CHUNK_PAGES * 8) as u64;
-                    let sectors = (chunk.len() / 512) as u64;
-                    if uboot::dev_write(info, cur_lba, sectors, chunk.as_ptr()) <= 0 {
-                        return Err(StorageError::IoError);
-                    }
+                    dev.write_sectors(cur_lba, chunk)
+                        .map_err(|_| StorageError::IoError)?;
                 }
                 Ok(())
             }
@@ -963,84 +822,22 @@ impl StorageContext {
         }
     }
 }
-
-
 
 /// Persists every dirty page of every shard atomically through the write-ahead log.
 pub fn flush_all_shards() {
     let _ = wal::checkpoint();
 }
 
-pub fn init_uboot_blk() {
-    tracing::debug!("[storage] Scanning U-Boot devices for Storage...");
+pub fn init_storage() {
+    tracing::debug!("[storage] Probing VirtIO MMIO block device...");
 
-    let mut ssd_info = None;
-    let mut fallback_info = None;
-    let mut last_info = None;
-    let mut max_devices = 32;
-    while max_devices > 0 {
-        if let Some(info) = uboot::dev_enum(last_info.as_ref()) {
-            tracing::debug!(
-                "[storage] Discovered Device - Type: {}, Cookie: {:#x}, Blocks: {}",
-                info.type_,
-                info.cookie as usize,
-                info.block_count
-            );
-
-            if info.type_ == uboot::DEV_TYP_STOR {
-                let if_type = if !info.cookie.is_null() {
-                    unsafe { *(info.cookie as *const i32) }
-                } else {
-                    -1
-                };
-
-                tracing::debug!("[storage] -> Block Storage Device found! if_type: {}", if_type);
-
-                // Target NVMe SSD / NVMe/SCSI device, ignore MMC/SD card (if_type 6 and 7)
-                if if_type != 6 && if_type != 7 && if_type != -1 {
-                    tracing::info!("[storage] -> Selected as NVMe SSD Device!");
-                    ssd_info = Some(info);
-                    break;
-                }
-
-                if fallback_info.is_none() {
-                    tracing::debug!("[storage] -> Registered as Fallback Storage (MMC/SD Card).");
-                    fallback_info = Some(info);
-                }
-            }
-            last_info = Some(info);
-        } else {
-            break;
-        }
-        max_devices -= 1;
-    }
-
-    let is_nvme_ssd = ssd_info.is_some();
-    let target_info = if let Some(info) = ssd_info {
-        tracing::info!("[storage] Selecting NVMe SSD as primary storage.");
-        Some(info)
-    } else if let Some(info) = fallback_info {
-        tracing::warn!("[storage] WARNING: NVMe SSD not found, falling back to SD card.");
-        Some(info)
+    if let Some(dev) = VirtioBlkDevice::probe_and_init() {
+        let storage = StorageContext::new_virtio(dev);
+        init_shards(storage);
     } else {
-        None
-    };
-
-    if let Some(mut info) = target_info {
-        tracing::debug!("[storage] Opening U-Boot Storage Device...");
-        let res = uboot::dev_open(&mut info);
-        if res != 0 {
-            tracing::warn!(
-                "[storage] WARNING: Failed to open U-Boot Storage Device: {}",
-                res
-            );
-        }
-        let storage = StorageContext::new_uboot(info);
-        init_shards(storage, is_nvme_ssd);
-    } else {
-        tracing::warn!("[storage] No U-Boot Storage Device found. Allocating 128MB RAM Disk!");
+        tracing::warn!("[storage] No VirtIO-blk device found. Allocating 128 MB RAM Disk!");
         let storage = StorageContext::new_ramdisk(128);
-        init_shards(storage, false);
+        init_shards(storage);
     }
 }
 
@@ -1064,7 +861,7 @@ fn write_header(
     storage.write_block(HEADER_PAGE, &h.bytes)
 }
 
-fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool) {
+fn init_shards(mut storage: StorageContext) {
     let capacity_sectors = storage.capacity();
     let total_pages = (capacity_sectors / 8) as usize;
     tracing::info!(
@@ -1133,41 +930,20 @@ fn init_shards(mut storage: StorageContext, is_nvme_ssd: bool) {
 
     SHARD_SIZE_PAGES.store(shard_size, core::sync::atomic::Ordering::SeqCst);
 
-    let is_uboot = matches!(storage.backend, StorageBackend::UBoot(_));
     let high_dram_end = bpm::HIGH_DRAM_BASE + SHARD_COUNT * bpm::HIGH_DRAM_MAX_FRAMES * bpm::BLOCK_SIZE;
-    let use_high_dram = is_uboot
-        && crate::trap::probe_rw_u64(bpm::HIGH_DRAM_BASE)
+    let use_high_dram = crate::trap::probe_rw_u64(bpm::HIGH_DRAM_BASE)
         && crate::trap::probe_rw_u64(bpm::HIGH_DRAM_BASE + (high_dram_end - bpm::HIGH_DRAM_BASE) / 2)
         && crate::trap::probe_rw_u64(high_dram_end - 8);
 
     if use_high_dram {
         tracing::info!(
-            "[storage] High DRAM Bank 1 verified ({}, {} MB Sector Cache enabled, {} frames/shard)",
+            "[storage] High DRAM verified ({}, {} MB Sector Cache enabled, {} frames/shard)",
             crate::soc::SOC_NAME,
             (SHARD_COUNT * bpm::HIGH_DRAM_TARGET_FRAMES * bpm::BLOCK_SIZE) / (1024 * 1024),
             bpm::HIGH_DRAM_TARGET_FRAMES
         );
     } else {
-        tracing::info!("[storage] Using Bank 0 Heap Sector Cache (640 MB, 10240 frames/shard)");
-    }
-
-    // Activate native 4-queue (`QD=64`) PCIe NVMe PRP driver after reading a golden reference
-    // header block via U-Boot for byte-for-byte Bank 0 + High-DRAM scatter DMA verification.
-    if is_nvme_ssd {
-        if let StorageBackend::UBoot(ref info) = storage.backend {
-            let uboot_cookie = info.cookie;
-            let total_dev_sectors = info.block_count;
-            let mut ref_hdr = AlignedBlock::new();
-            if storage.read_block(HEADER_PAGE, &mut ref_hdr.bytes).is_ok() {
-                let _ = crate::nvme::try_init(
-                    uboot_cookie,
-                    total_dev_sectors,
-                    STORAGE_BASE_LBA,
-                    &ref_hdr.bytes,
-                    use_high_dram,
-                );
-            }
-        }
+        tracing::info!("[storage] Using Base Heap Sector Cache (640 MB, 10240 frames/shard)");
     }
 
     let shared_storage = Arc::new(Mutex::new(storage));

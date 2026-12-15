@@ -648,7 +648,7 @@ pub fn recover(storage: &mut StorageContext, base: usize, area_pages: usize, epo
         }
         done += take;
     }
-    let _ = crate::nvme::flush_volatile_write_cache();
+    crate::storage::flush_device_cache();
     applied
 }
 
@@ -1088,13 +1088,13 @@ fn write_large_atomic_batch(
     }
 
     let commit = make_commit_page(st.epoch, seq, n, running_sum);
-    let _ = crate::nvme::flush_volatile_write_cache();
+    crate::storage::flush_device_cache();
     if let Some(res) = super::fast_write_blocks(at + dp + n, &commit.bytes) {
         res?;
     } else {
         storage.lock().write_blocks(at + dp + n, &commit.bytes)?;
     }
-    let _ = crate::nvme::flush_volatile_write_cache();
+    crate::storage::flush_device_cache();
     st.pos += total;
     st.seq += 1;
     WAL_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
@@ -1117,7 +1117,7 @@ fn write_large_atomic_batch(
         )?;
         applied_off += take;
     }
-    let _ = crate::nvme::flush_volatile_write_cache();
+    crate::storage::flush_device_cache();
     stream_buf.clear();
 
     let mid_shard = SHARD_COUNT / 2;
@@ -1353,13 +1353,13 @@ fn write_batch_split(
     // Flush volatile write cache before & after writing the commit block so a power loss can
     // never expose a committed WAL header ahead of its data pages, nor apply home pages before
     // the WAL batch is durable.
-    let _ = crate::nvme::flush_volatile_write_cache();
+    crate::storage::flush_device_cache();
     if let Some(res) = super::fast_write_blocks(at + dp + n, &commit.bytes) {
         res?;
     } else {
         storage.lock().write_blocks(at + dp + n, &commit.bytes)?;
     }
-    let _ = crate::nvme::flush_volatile_write_cache();
+    crate::storage::flush_device_cache();
     st.pos += total;
     st.seq += 1;
     WAL_STATS[1].fetch_add(n as u64, Ordering::Relaxed);
@@ -1374,7 +1374,7 @@ fn write_batch_split(
     if nb > 0 {
         apply_sorted_home_runs(storage, entries_b, data_b)?;
     }
-    let _ = crate::nvme::flush_volatile_write_cache();
+    crate::storage::flush_device_cache();
     crate::watchdog::kick();
     Ok(())
 }

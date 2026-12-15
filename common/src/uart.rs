@@ -104,12 +104,12 @@ pub fn putchar_no_lock(b: u8) {
     {
         if b == b'\n' {
             unsafe {
-                while (UART0.add(20).read_volatile() & 0x20) == 0 {}
+                while (UART0.add(crate::soc::UART_LSR_OFFSET).read_volatile() & 0x20) == 0 {}
                 UART0.write_volatile(b'\r');
             }
         }
         unsafe {
-            while (UART0.add(20).read_volatile() & 0x20) == 0 {}
+            while (UART0.add(crate::soc::UART_LSR_OFFSET).read_volatile() & 0x20) == 0 {}
             UART0.write_volatile(b);
         }
     }
@@ -120,7 +120,7 @@ pub fn putchar_no_lock(b: u8) {
 pub fn blind_write(b: u8) {
     #[cfg(target_arch = "riscv64")]
     unsafe {
-        while (UART0.add(20).read_volatile() & 0x20) == 0 {}
+        while (UART0.add(crate::soc::UART_LSR_OFFSET).read_volatile() & 0x20) == 0 {}
         UART0.write_volatile(b);
     }
     #[cfg(not(target_arch = "riscv64"))]

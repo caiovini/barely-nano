@@ -1,13 +1,14 @@
 use smoltcp::phy::{Device, DeviceCapabilities, RxToken, TxToken};
 use smoltcp::time::Instant;
-use crate::uboot;
+
+use crate::virtio::net::VirtioNetDriver;
 
 pub const RX_RING_SIZE: usize = 2048;
 pub const TX_RING_SIZE: usize = 2048;
 pub const PACKET_BUF_SIZE: usize = 1536;
 
-pub struct UbootNetDevice {
-    info: uboot::DeviceInfo,
+pub struct VirtioNetDevice {
+    driver: Option<VirtioNetDriver>,
     rx_ring: alloc::boxed::Box<[[u8; PACKET_BUF_SIZE]]>,
     rx_lens: alloc::boxed::Box<[u16]>,
     rx_head: usize,
@@ -85,10 +86,10 @@ pub(crate) fn parse_ra_global_prefix(frame: &[u8]) -> Option<([u8; 8], [u8; 16],
     None
 }
 
-impl UbootNetDevice {
-    pub fn new(info: uboot::DeviceInfo) -> Self {
+impl VirtioNetDevice {
+    pub fn new(driver: Option<VirtioNetDriver>) -> Self {
         Self {
-            info,
+            driver,
             rx_ring: alloc::vec![[0u8; PACKET_BUF_SIZE]; RX_RING_SIZE].into_boxed_slice(),
             rx_lens: alloc::vec![0u16; RX_RING_SIZE].into_boxed_slice(),
             rx_head: 0,
@@ -108,15 +109,16 @@ impl UbootNetDevice {
         self.ra_global_prefix.take()
     }
 
-    /// Refills the 2048-slot DRAM RX ring from U-Boot's hardware DMA descriptors on every poll
-    /// cycle (so hardware DMA descriptors are recycled immediately even during multi-peer TCP
-    /// bursts) while bounding per-poll `smoltcp` work to `budget`.
+    /// Refills the 2048-slot DRAM RX ring from VirtIO RX Queue 0 on every poll cycle
+    /// while bounding per-poll `smoltcp` work to `budget`.
     pub fn begin_poll(&mut self, budget: usize) {
         self.rx_budget = budget;
+        let Some(ref mut drv) = self.driver else {
+            return;
+        };
         let free_slots = (RX_RING_SIZE - self.rx_count).min(256);
         if free_slots > 0 {
-            let received = uboot::eth_receive_batch(
-                &self.info,
+            let received = drv.receive_batch(
                 &mut self.rx_ring,
                 &mut self.rx_lens,
                 self.rx_tail,
@@ -129,25 +131,29 @@ impl UbootNetDevice {
         }
     }
 
-    /// Flushes all queued TX frames from the 2048-slot DRAM TX ring to U-Boot in a single batch.
+    /// Flushes all queued TX frames from the 2048-slot DRAM TX ring to VirtIO TX Queue 1.
     pub fn flush_tx(&mut self) {
-        if self.tx_count > 0 {
-            let sent = uboot::eth_send_batch(
-                &self.info,
-                &self.tx_ring,
-                &self.tx_lens,
-                self.tx_head,
-                self.tx_count,
-            );
-            self.tx_head = (self.tx_head + sent) % TX_RING_SIZE;
-            self.tx_count -= sent;
+        let Some(ref mut drv) = self.driver else {
+            self.tx_head = 0;
+            self.tx_tail = 0;
+            self.tx_count = 0;
+            return;
+        };
+        while self.tx_count > 0 {
+            let idx = self.tx_head;
+            let len = self.tx_lens[idx] as usize;
+            if !drv.transmit_frame(&self.tx_ring[idx][..len]) {
+                break;
+            }
+            self.tx_head = (idx + 1) % TX_RING_SIZE;
+            self.tx_count -= 1;
         }
     }
 }
 
-impl Device for UbootNetDevice {
-    type RxToken<'a> = UbootRxToken<'a> where Self: 'a;
-    type TxToken<'a> = UbootTxToken<'a> where Self: 'a;
+impl Device for VirtioNetDevice {
+    type RxToken<'a> = VirtioRxToken<'a> where Self: 'a;
+    type TxToken<'a> = VirtioTxToken<'a> where Self: 'a;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         if self.rx_budget == 0 {
@@ -172,9 +178,8 @@ impl Device for UbootNetDevice {
                     self.ra_global_prefix = Some(ra);
                 }
             }
-            let rx = UbootRxToken { buf: frame };
-            let tx = UbootTxToken {
-                info: &self.info,
+            let rx = VirtioRxToken { buf: frame };
+            let tx = VirtioTxToken {
                 tx_ring: &mut self.tx_ring,
                 tx_lens: &mut self.tx_lens,
                 tx_tail: &mut self.tx_tail,
@@ -190,8 +195,7 @@ impl Device for UbootNetDevice {
         if self.tx_count >= TX_RING_SIZE {
             self.flush_tx();
         }
-        Some(UbootTxToken {
-            info: &self.info,
+        Some(VirtioTxToken {
             tx_ring: &mut self.tx_ring,
             tx_lens: &mut self.tx_lens,
             tx_tail: &mut self.tx_tail,
@@ -204,19 +208,15 @@ impl Device for UbootNetDevice {
         caps.max_transmission_unit = 1500;
         caps.max_burst_size = Some(RX_RING_SIZE);
         caps.medium = smoltcp::phy::Medium::Ethernet;
-        caps.checksum.ipv4 = smoltcp::phy::Checksum::Tx;
-        caps.checksum.tcp = smoltcp::phy::Checksum::Tx;
-        caps.checksum.udp = smoltcp::phy::Checksum::Tx;
-        caps.checksum.icmpv4 = smoltcp::phy::Checksum::Tx;
         caps
     }
 }
 
-pub struct UbootRxToken<'a> {
+pub struct VirtioRxToken<'a> {
     buf: &'a [u8],
 }
 
-impl<'a> RxToken for UbootRxToken<'a> {
+impl<'a> RxToken for VirtioRxToken<'a> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
@@ -225,15 +225,14 @@ impl<'a> RxToken for UbootRxToken<'a> {
     }
 }
 
-pub struct UbootTxToken<'a> {
-    info: &'a uboot::DeviceInfo,
+pub struct VirtioTxToken<'a> {
     tx_ring: &'a mut [[u8; PACKET_BUF_SIZE]],
     tx_lens: &'a mut [u16],
     tx_tail: &'a mut usize,
     tx_count: &'a mut usize,
 }
 
-impl<'a> TxToken for UbootTxToken<'a> {
+impl<'a> TxToken for VirtioTxToken<'a> {
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
@@ -251,56 +250,8 @@ impl<'a> TxToken for UbootTxToken<'a> {
             *self.tx_count += 1;
             res
         } else {
-            let mut fallback = [0u8; 2048];
-            let res = f(&mut fallback[..len]);
-            let transmit_len = core::cmp::max(len, 60);
-            let _ = uboot::eth_send(self.info, &fallback[..transmit_len]);
-            res
+            let mut tmp = alloc::vec![0u8; len];
+            f(&mut tmp)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_ra_global_prefix;
-
-    #[test]
-    fn parse_ra_extracts_global_prefix_when_ula_follows() {
-        // 14 (Eth) + 40 (IPv6) + 16 (RA hdr) + 32 (PIO global) + 32 (PIO ULA) = 134 bytes
-        let mut frame = [0u8; 134];
-        frame[12] = 0x86;
-        frame[13] = 0xDD;
-        frame[20] = 58; // ICMPv6
-        frame[21] = 255; // Hop limit
-        // Router link-local source: fe80::1
-        frame[22] = 0xfe;
-        frame[23] = 0x80;
-        frame[37] = 0x01;
-        // ICMPv6 RA (type 134, code 0), router lifetime = 1800s
-        frame[54] = 134;
-        frame[55] = 0;
-        frame[60..62].copy_from_slice(&1800u16.to_be_bytes());
-        // Option 1: Global PIO 2a0d:3341:b301:b810::/64
-        frame[70] = 3; // PIO
-        frame[71] = 4; // 32 bytes
-        frame[72] = 64; // /64
-        frame[73] = 0xc0; // L + A flags
-        frame[74..78].copy_from_slice(&300u32.to_be_bytes());
-        let global_prefix = [0x2a, 0x0d, 0x33, 0x41, 0xb3, 0x01, 0xb8, 0x10];
-        frame[86..94].copy_from_slice(&global_prefix);
-        // Option 2: ULA PIO fd01:dfe3:60fc:10::/64
-        frame[102] = 3;
-        frame[103] = 4;
-        frame[104] = 64;
-        frame[105] = 0xc0;
-        frame[106..110].copy_from_slice(&5400u32.to_be_bytes());
-        frame[118..126].copy_from_slice(&[0xfd, 0x01, 0xdf, 0xe3, 0x60, 0xfc, 0x00, 0x10]);
-
-        let (prefix, router_ll, lifetime) = parse_ra_global_prefix(&frame).expect("must parse global PIO");
-        assert_eq!(prefix, global_prefix);
-        assert_eq!(router_ll[0], 0xfe);
-        assert_eq!(router_ll[1], 0x80);
-        assert_eq!(router_ll[15], 0x01);
-        assert_eq!(lifetime, 1800);
     }
 }

@@ -90,6 +90,7 @@ static ALLOCATOR: InterruptSafeAllocator = InterruptSafeAllocator(BuddySlabAlloc
 global_asm!(include_str!("entry.S"));
 
 static BOOT_HART_ID: AtomicUsize = AtomicUsize::new(999);
+static BOOT_PHYS_HART_ID: AtomicUsize = AtomicUsize::new(0);
 static BOOT_COMPLETE: AtomicBool = AtomicBool::new(false);
 static TRAP_INIT_COMPLETE: AtomicBool = AtomicBool::new(false);
 static NODE_INIT_COMPLETE: AtomicBool = AtomicBool::new(false);
@@ -124,37 +125,6 @@ fn millis(ms: u64) -> u64 {
     ms * CLINT_FREQ / 1000
 }
 
-fn parse_hex_env(ptr: *const u8) -> Option<usize> {
-    if ptr.is_null() {
-        return None;
-    }
-    let mut val = 0_usize;
-    unsafe {
-        let mut p = ptr;
-        // Skip leading '0x' or '0X' if present
-        if *p == b'0' && (*p.add(1) == b'x' || *p.add(1) == b'X') {
-            p = p.add(2);
-        }
-        let mut has_digits = false;
-        while *p != 0 {
-            let digit = match *p {
-                b'0'..=b'9' => *p - b'0',
-                b'a'..=b'f' => *p - b'a' + 10,
-                b'A'..=b'F' => *p - b'A' + 10,
-                _ => break,
-            };
-            val = (val << 4) | (digit as usize);
-            p = p.add(1);
-            has_digits = true;
-        }
-        if has_digits {
-            Some(val)
-        } else {
-            None
-        }
-    }
-}
-
 fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
     let mut mac = [0u8; 6];
     let mut count = 0;
@@ -173,128 +143,22 @@ fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
     }
 }
 
-/// Default RAM address where `boot.cmd` fatloads `config.toml` (`0x10F00000`, 1 MB below kernel `_start`).
-const CONFIG_RAM_ADDR: usize = 0x10F0_0000;
-const CONFIG_RAM_MAX_LEN: usize = 64 * 1024;
-
-/// Reads `config.toml` fatloaded into RAM by U-Boot (`0x10F00000`), or falls back
-/// to the compile-time embedded `config.toml` if not present in RAM.
+/// Loads the compile-time embedded `config.toml`.
 fn load_config_toml_str() -> &'static str {
-    let addr = kernel_common::uboot::env_get("config_addr")
-        .and_then(parse_hex_env)
-        .unwrap_or(CONFIG_RAM_ADDR);
-
-    let env_size = kernel_common::uboot::env_get("config_size")
-        .and_then(parse_hex_env)
-        .unwrap_or(0);
-
-    invalidate_cache_range(addr, CONFIG_RAM_MAX_LEN);
-
-    let ptr = addr as *const u8;
-    let slice = unsafe {
-        if env_size > 0 && env_size <= CONFIG_RAM_MAX_LEN {
-            core::slice::from_raw_parts(ptr, env_size)
-        } else {
-            // Scan up to first NUL byte if `mw.b 0x10F00000 0 0x10000` was used
-            let mut len = 0;
-            while len < CONFIG_RAM_MAX_LEN {
-                let b = core::ptr::read_volatile(ptr.add(len));
-                if b == 0 || b == 0xFF {
-                    break;
-                }
-                len += 1;
-            }
-            core::slice::from_raw_parts(ptr, len)
-        }
-    };
-
-    if !slice.is_empty() {
-        if let Ok(s) = core::str::from_utf8(slice) {
-            if s.contains('[') && s.contains('=') {
-                tracing::info!(
-                    "[boot] Loaded config.toml from SD/RAM at {:#x} ({} bytes)",
-                    addr,
-                    slice.len()
-                );
-                return s;
-            }
-        }
-    }
-
-    tracing::warn!(
-        "[boot] No valid config.toml in RAM at {:#x}, using embedded config.toml",
-        addr
-    );
     include_str!("../../config.toml")
 }
 
-fn scan_for_api_sig() -> Option<usize> {
-    let start_addr = 0x7b000000_usize;
-    let end_addr = 0x7f000000_usize;
-    let magic = b"UBootAPI";
-
-    // We scan in 8-byte steps as structures are 8-byte aligned in RAM
-    for addr in (start_addr..end_addr).step_by(8) {
-        let ptr = addr as *const u8;
-        unsafe {
-            let mut matched = true;
-            for i in 0..8 {
-                if core::ptr::read_volatile(ptr.add(i)) != magic[i] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                if kernel_common::uboot::validate_api(addr) {
-                    return Some(addr);
-                }
-            }
-        }
-    }
-    None
-}
-
 #[inline]
-pub fn clean_cache_range(addr: usize, len: usize) {
-    let block_size = 64; // SpacemiT K1 / X60 cache line size is 64 bytes
-    let start = addr & !(block_size - 1);
-    let end = (addr + len + block_size - 1) & !(block_size - 1);
-    let mut current = start;
-    while current < end {
-        unsafe {
-            core::arch::asm!(
-                "cbo.clean ({0})",
-                in(reg) current,
-                options(nostack)
-            );
-        }
-        current += block_size;
-    }
-    // Also execute a memory fence to ensure the writes are ordered
+pub fn clean_cache_range(_addr: usize, _len: usize) {
+    // Generic RISC-V / QEMU `virt` is cache-coherent across all harts; a full memory fence
+    // guarantees cross-hart visibility without relying on M-mode `menvcfg.CBCFE`.
     unsafe {
         core::arch::asm!("fence rw, rw", options(nostack));
     }
 }
 
 #[inline]
-pub fn invalidate_cache_range(addr: usize, len: usize) {
-    let block_size = 64;
-    let start = addr & !(block_size - 1);
-    let end = (addr + len + block_size - 1) & !(block_size - 1);
-    let mut current = start;
-    while current < end {
-        unsafe {
-            // Use cbo.flush (clean + invalidate) instead of cbo.inval because
-            // cbo.inval in S-mode traps if M-mode firmware leaves menvcfg.CBIE == 0,
-            // whereas cbo.flush is always permitted alongside cbo.clean (CBCFE == 1).
-            core::arch::asm!(
-                "cbo.flush ({0})",
-                in(reg) current,
-                options(nostack)
-            );
-        }
-        current += block_size;
-    }
+pub fn invalidate_cache_range(_addr: usize, _len: usize) {
     unsafe {
         core::arch::asm!("fence rw, rw", options(nostack));
     }
@@ -308,15 +172,10 @@ pub static mut SECONDARY_HART_WAKE: [u32; 8] = [0; 8];
 pub extern "C" fn rust_main(
     hart_id: usize,
     _opaque: usize,
-    jt_ptr: *const kernel_common::uboot::JumpTable,
+    phys_hart_id: usize,
 ) {
-    // CRITICAL: Secondary harts (not Hart 1) must wait for boot to complete,
+    // CRITICAL: Secondary harts (not Logical Hart 1) must wait for boot to complete,
     // then grab the node from the global NODE static.
-    // We do NOT use the Arc-via-opaque approach because:
-    //   1. Arc::into_raw produces the same pointer for all clones (same allocation),
-    //      causing Arc refcount corruption if any hart drops its copy.
-    //   2. OpenSBI may not correctly relay a1 (opaque) to the target hart on all
-    //      firmware versions.
     if hart_id != 1 {
         // Blind write 'S' (Secondary) upon entering rust_main
         kernel_common::uart::blind_write(b'S');
@@ -336,13 +195,6 @@ pub extern "C" fn rust_main(
 
         kernel_common::uart::blind_write(b'D'); // Done waiting
 
-
-        // NOTE: We intentionally do NOT call invalidate_cache_range(bss) here.
-        // cbo.inval requires menvcfg.CBIE to be set by M-mode. If OpenSBI doesn't
-        // enable this for secondary harts on this SoC, the instruction traps silently.
-        // The HART_DISPATCH_READY SeqCst barrier + Hart 1's clean_cache_range is
-        // sufficient to guarantee BSS visibility across clusters.
-
         // secondary_hart_main grabs node+exec from globals AFTER trap::init().
         secondary_hart_main(hart_id);
     }
@@ -354,18 +206,8 @@ pub extern "C" fn rust_main(
 
     if prev_boot_id.is_ok() {
         kernel_common::watchdog::disable();
-        let pmic_ok = kernel_common::pmic_wdt::disable();
-        kernel_common::uart::print(b"[boot] pmic_wdt disable: ");
-        kernel_common::uart::print(if pmic_ok {
-            b"ok"
-        } else {
-            b"FAILED (I2C timeout)"
-        });
-        kernel_common::uart::print(b"\r\n");
 
-        // We are the first hart to boot. We MUST zero the BSS section!
-        // If we don't, all spinlocks and Option types will have random garbage from RAM,
-        // causing infinite spins and watchdog resets!
+        // We are the first hart to boot. Zero the BSS section cleanly.
         extern "C" {
             static mut _bss_start: u8;
             static mut _bss_end: u8;
@@ -378,19 +220,9 @@ pub extern "C" fn rust_main(
             clean_cache_range(bss_start as usize, len);
         }
 
-        // Signal that BSS is ready — any hart that erroneously enters the boot
-        // path (e.g. wrong hart_id delivered by OpenSBI) will not spin forever.
+        BOOT_PHYS_HART_ID.store(phys_hart_id, Ordering::SeqCst);
         BOOT_COMPLETE.store(true, Ordering::SeqCst);
-
-        // Now that BSS is zeroed, we can safely write to UBOOT_JT (which lives in BSS)
-        unsafe {
-            kernel_common::uboot::init(jt_ptr);
-        }
     } else {
-        // Secondary harts must wait for the boot hart to finish zeroing BSS and setting up locks.
-        // We can't spin on a BSS variable here, but secondary harts shouldn't reach here
-        // until the boot hart wakes them up via SBI anyway.
-        // Just in case U-Boot woke them up, spin.
         while !BOOT_COMPLETE.load(Ordering::SeqCst) {
             core::hint::spin_loop();
         }
@@ -406,82 +238,12 @@ pub extern "C" fn rust_main(
         let _guard = uart::UART_LOCK.lock();
         uart::print_no_lock(b"[entry] Hart ");
         uart::putchar_no_lock(b'0' + hart_id as u8);
-        uart::print_no_lock(b" entered rust_main\n");
+        uart::print_no_lock(b" (phys ");
+        uart::putchar_no_lock(b'0' + (phys_hart_id & 7) as u8);
+        uart::print_no_lock(b") entered rust_main\n");
     }
 
-    kernel_common::uart::print(b"RM-");
-    {
-        let _guard = uart::UART_LOCK.lock();
-        uart::putchar_no_lock(b'0' + hart_id as u8);
-    }
-    kernel_common::uart::print(b"\n");
-
-    // Initialization continues...
     if prev_boot_id.is_ok() {
-        // We are the first hart to boot!
-        kernel_common::watchdog::disable(); // Try to disable early to prevent resets during init
-
-        // Dynamically discover the U-Boot API address:
-        // 1. Try to read the "api_address" environment variable
-        // 2. Fall back to scanning the RAM area (0x7b000000 - 0x7f000000) for "UBootAPI" magic
-        // 3. Fall back to the last known hardcoded address as a final resort
-        let mut api_ptr = None;
-
-        if let Some(env_ptr) = kernel_common::uboot::env_get("api_address") {
-            kernel_common::uart::print(b"[boot] Found api_address in U-Boot env: ");
-            // Print the environment string to console
-            unsafe {
-                let mut p = env_ptr;
-                while *p != 0 {
-                    kernel_common::uboot::putc(*p);
-                    p = p.add(1);
-                }
-            }
-            kernel_common::uart::print(b"\n");
-
-            if let Some(parsed) = parse_hex_env(env_ptr) {
-                if kernel_common::uboot::validate_api(parsed) {
-                    api_ptr = Some(parsed);
-                } else {
-                    kernel_common::uart::print(b"[boot] env api_address fails validation!\n");
-                }
-            }
-        }
-
-        if api_ptr.is_none() {
-            kernel_common::uart::print(b"[boot] Falling back to memory scanning...\n");
-            api_ptr = scan_for_api_sig();
-        }
-
-        let final_api_ptr = match api_ptr {
-            Some(addr) => {
-                kernel_common::uart::print(b"[boot] Dynamically resolved U-Boot API at ");
-                kernel_common::uart::print_hex(addr);
-                kernel_common::uart::print(b"\n");
-                addr
-            }
-            None => {
-                let fallback = 0x7dfcae80_usize;
-                kernel_common::uart::print(
-                    b"[boot] WARNING: API discovery failed. Trying hardcoded fallback at ",
-                );
-                kernel_common::uart::print_hex(fallback);
-                kernel_common::uart::print(b"\n");
-                fallback
-            }
-        };
-
-        unsafe {
-            let sig_candidate = final_api_ptr as *const kernel_common::uboot::ApiSignature;
-            if kernel_common::uboot::validate_api(final_api_ptr) {
-                kernel_common::uboot::init_api(sig_candidate);
-                kernel_common::uart::print(b"[boot] U-Boot API Version ");
-                kernel_common::uart::print_usize((*sig_candidate).version as usize);
-                kernel_common::uart::print(b" connected!\n");
-            } else {
-                kernel_common::uart::print(b"[boot] ERROR: U-Boot API Signature NOT valid!\n");
-            }
-        }
         boot_hart_main(hart_id);
     } else {
         loop {
@@ -599,7 +361,10 @@ fn boot_hart_main(hart_id: usize) {
             heap_len / 1024 / 1024
         );
 
-        kernel_common::oled::init();
+        tracing::info!(
+            "[boot] Platform: {}",
+            kernel_common::soc::SOC_NAME
+        );
 
         #[cfg(feature = "block-test")]
         let network = rsnano_core::Networks::NanoDevNetwork;
@@ -674,13 +439,13 @@ fn boot_hart_main(hart_id: usize) {
         }
 
         tracing::debug!("[boot] net init...");
-        let net_ctx = kernel_common::net::init_uboot_net();
+        let net_ctx = kernel_common::net::init_virtio_net();
         tracing::debug!("[boot] net init done");
         if let Some(ctx) = net_ctx {
             *kernel_common::net::NET.lock() = Some(ctx);
         }
 
-        kernel_common::storage::init_uboot_blk();
+        kernel_common::storage::init_storage();
 
         let wipe_requested = daemon_toml
             .bare_metal
@@ -854,11 +619,17 @@ fn boot_hart_main(hart_id: usize) {
         tracing::info!("[boot] Starting secondary harts...");
         let secondary_start_addr = unsafe { &_start_secondary as *const u8 as usize };
 
-        // Physical Hart 0 is the U-Boot boot hart (running as Logical Hart 1: Maint+Net).
-        // Start Physical Harts 1..7 at `_start_secondary`, where Physical Hart 1 maps to
-        // Logical Hart 0 (VoteProc) and Physical Harts 2..7 map to Logical Harts 2..7.
-        for phys_id in 1..8 {
-            let logical_id = if phys_id == 1 { 0 } else { phys_id };
+        // Boot hart runs as Logical Hart 1 (Maint+Net). Assign the remaining 7 physical harts
+        // to Logical Harts [0, 2, 3, 4, 5, 6, 7] via OpenSBI HSM `sbi_hsm_hart_start`.
+        let boot_phys = BOOT_PHYS_HART_ID.load(Ordering::SeqCst);
+        const SECONDARY_LOGICAL_IDS: [usize; 7] = [0, 2, 3, 4, 5, 6, 7];
+        let mut sec_idx = 0usize;
+        for phys_id in 0..kernel_common::soc::MAX_HARTS {
+            if phys_id == boot_phys || sec_idx >= SECONDARY_LOGICAL_IDS.len() {
+                continue;
+            }
+            let logical_id = SECONDARY_LOGICAL_IDS[sec_idx];
+            sec_idx += 1;
             let (initial_err, initial_status) = kernel_common::sbi::hart_get_status(phys_id);
             tracing::debug!(
                 "[boot] Starting Physical Hart {} -> Logical Hart {} (initial err={}, status={})...",
@@ -868,12 +639,8 @@ fn boot_hart_main(hart_id: usize) {
                 initial_status
             );
 
-            let (err, _) = kernel_common::sbi::hart_start(phys_id, secondary_start_addr, 0);
-
-            // Workaround for SpacemiT K1 OpenSBI:
-            // The firmware might fail to send the wakeup IPI internally,
-            // leaving the hart stuck in START_PENDING state.
-            // We send a manual IPI to force it to wake up.
+            let (err, _) =
+                kernel_common::sbi::hart_start(phys_id, secondary_start_addr, logical_id);
             kernel_common::sbi::send_ipi(1 << phys_id, 0);
 
             // Wait up to ~1s for it to leave START_PENDING (status=2)
@@ -887,7 +654,7 @@ fn boot_hart_main(hart_id: usize) {
                 if status != 2 {
                     break;
                 }
-                if kernel_common::clint::mtime() - start_mtime > 100_000_000 {
+                if kernel_common::clint::mtime() - start_mtime > seconds(1) {
                     break;
                 }
                 core::hint::spin_loop();
@@ -987,7 +754,6 @@ fn dispatch_hart_task(
 
 #[inline(always)]
 fn adaptive_pause_backoff(worked: bool, idle_spins: &mut u32) {
-    kernel_common::uboot::eth_check_tx_stall();
     if worked {
         *idle_spins = 1;
     } else {
@@ -1180,7 +946,6 @@ fn run_consensus_and_elections_loop(
             }
         }
 
-        kernel_common::uboot::eth_check_tx_stall();
         if worked {
             idle_spins = 1;
         } else {
@@ -1584,7 +1349,6 @@ fn run_ledger_b_loop(
         kernel_common::watchdog::set_hart5_stage(0);
 
         // Keep idle backoff short on Hart 5 so it wakes immediately when Hart 6 publishes a batch
-        kernel_common::uboot::eth_check_tx_stall();
         if worked {
             idle_spins = 1;
         } else {
@@ -1838,7 +1602,7 @@ fn format_dashboard_metrics_json(node: &Arc<Node>) -> String {
 
     let h1_ms = |i: usize| (HART1_PROF[i].load(Ordering::Relaxed) * 1000 / CLINT_FREQ) as usize;
     let tick_ms = |c: &core::sync::atomic::AtomicU64| (c.load(Ordering::Relaxed) * 1000 / CLINT_FREQ) as usize;
-    let io = &kernel_common::uboot::DEV_IO_PROF;
+    let io = &kernel_common::virtio::blk::DEV_IO_PROF;
     let io_n = |i: usize| io[i].load(Ordering::Relaxed);
     let io_ms = |i: usize| tick_ms(&io[i]);
     let sp = &kernel_common::storage::bpm::STORAGE_PROF;
@@ -2647,18 +2411,11 @@ fn run_storage_flush_and_monitor_loop(
     }
     let mut iterations = 0;
 
-    // Initial OLED status render right after boot completes
+    // Initial monitor counters right after boot completes
     {
         let ch_info = node_mon.network.try_read().map(|n| n.channels_info()).unwrap_or_default();
         MON_PEERS_TOTAL.store(ch_info.total, Ordering::Relaxed);
         MON_PEERS_OUT.store(ch_info.outbound, Ordering::Relaxed);
-        kernel_common::oled::update_status(
-            ch_info.total,
-            last_stored_count as usize,
-            last_confirmed_count as usize,
-            0,
-            cached_db_kb,
-        );
     }
 
     let mut idle_spins = 1u32;
@@ -2704,32 +2461,24 @@ fn run_storage_flush_and_monitor_loop(
             continue;
         }
 
-        // 2. Hardware OLED status refresh (4s interval during active bursts so I2C stays light)
-        let oled_interval = if node_mon.block_processor.approx_queue_len() > 0
+        // 2. Periodic peer & throughput telemetry refresh
+        let mon_interval = if node_mon.block_processor.approx_queue_len() > 0
             || !node_mon.inbound_message_queue.is_empty_relaxed()
         {
             seconds(4)
         } else {
             seconds(2)
         };
-        if mtime - last_oled > oled_interval {
+        if mtime - last_oled > mon_interval {
             while rsnano_ledger::try_run_ledger_c_job() {}
             let elapsed_s = ((mtime - last_oled) / CLINT_FREQ).max(1);
             let stored_now = node_mon.ledger.block_count();
-            let confirmed_now = node_mon.ledger.confirmed_count();
             let oled_bps = stored_now.saturating_sub(last_oled_stored) / (elapsed_s as usize);
             last_oled_stored = stored_now;
             let ch_info = node_mon.network.try_read().map(|n| n.channels_info()).unwrap_or_default();
             MON_PEERS_TOTAL.store(ch_info.total, Ordering::Relaxed);
             MON_PEERS_OUT.store(ch_info.outbound, Ordering::Relaxed);
             MON_BPS.store(oled_bps as usize, Ordering::Relaxed);
-            kernel_common::oled::update_status(
-                ch_info.total,
-                stored_now as usize,
-                confirmed_now as usize,
-                oled_bps as usize,
-                cached_db_kb,
-            );
             last_oled = mtime;
         }
 
@@ -2758,7 +2507,7 @@ fn run_storage_flush_and_monitor_loop(
             let cached_pages: usize = shard_cached.iter().sum();
             let db_kb = total_pages * 4;
             let cache_mb = (cached_pages * 4) / 1024;
-            cached_db_kb = db_kb;
+            let _ = &mut cached_db_kb;
 
             let (used, free_heap) = match ALLOCATOR.0.try_stats() {
                 Some((u, f, _)) => (u, f),
@@ -3570,19 +3319,7 @@ fn run_deterministic_block_test(
     uart::print_usize(node.ledger.confirmed_count() as usize);
     uart::print(b"\n========================================================================\n\n");
 
-    let bps_whole = if batch_with_flush > 0 {
-        ((BATCH_COUNT as u128 * CLINT_FREQ as u128) / (batch_with_flush as u128)) as usize
-    } else {
-        0
-    };
-    kernel_common::oled::set_test_bps(bps_whole);
-    kernel_common::oled::update_status(
-        0,
-        node.ledger.block_count() as usize,
-        node.ledger.confirmed_count() as usize,
-        bps_whole,
-        0,
-    );
+    let _ = batch_with_flush;
 }
 
 /// Hart 1 loop section time in CLINT ticks: [net poll + rpc, message processor, sig checker, executor].
@@ -3690,7 +3427,7 @@ fn run_maintenance_and_network_loop(
         HART1_PROF[0].fetch_add(kernel_common::clint::mtime() - hp0, Ordering::Relaxed);
         if retry_net {
             tracing::warn!("[net] Retrying network initialization...");
-            if let Some(new_ctx) = kernel_common::net::init_uboot_net() {
+            if let Some(new_ctx) = kernel_common::net::init_virtio_net() {
                 let _intr = kernel_common::uart::InterruptGuard::new();
                 *kernel_common::net::NET.lock() = Some(new_ctx);
                 tracing::info!("[net] Network initialized successfully!");
