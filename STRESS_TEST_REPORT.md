@@ -25,6 +25,7 @@ All benchmarks preserve **100% Nano protocol integrity and RSNano consensus comp
 | **Out-of-Core Continuous Rate @ `65.5M` Blocks (`28.96 GiB` DB)** | **`66,079.0 BPS`** (`t = 20m`, `9.67M` NVMe leaf misses) | Concurrent `Queues 0..2` NVMe reads + `Queue 3` (`Hart 14`) **`450 ms` / `256 MB` `vle64.v`+`FUA` WAL** |
 | **1-Hour Unthrottled Out-of-Core Endurance (`1 → 116,686,001` blks)** | **`116,686,000` blocks (`32,412.8 BPS` 1-hr avg)** | **`+53.7%` (`+40.75M` blks)** vs `75.93M` inline B-Tree baseline; `51.85 GiB` NVMe ledger, `0` orphans |
 | **Live Ledger Pruning (`enable_pruning = true`, `1 → 62.99M` blks)** | **`84,799.9 BPS` (`100k` in-DRAM)** / **`77,620.3 BPS` (`100k` @ `62.99M`)** | **`55,846.6 BPS`** 15-min E2E avg (`+50.29M` blks cemented across `11.00 GiB` crossing to `21.83 GiB`, `vlog_kb = 0`, **`0 MB` `db_kb` growth** over `+700k` `Change` blks) |
+| **Live Mainnet Multi-Day Soak (`4d 21h 44m`, `227.17M` blks)** | **`423,831 s` uptime (`0` stalls/panics)** / **`1.78 GiB/day` SSD writes** | **`73.90 GiB`** unpruned live ledger (`6.56×` RAM), `227,171,458 / 227,171,508` confirmed (`99.99998%`), `864 MB` flat heap, `2.68 ms` avg WAL ckpt, `0` drift on `/api/recount_repair` |
 | **256 MB Zero-Copy `FUA` + RVV `vle64.v` WAL Checkpoint (`Hart 14`)** | **`450 ms / 256 MB`** (`65,536` pages; `6.37 s` total NVMe flush in 1 hr) | **`7.4×` faster** than LLVM `vlseg8e8.v` (`3,343 ms`); **`98.94%`** full 3-stripe execution on Harts `5, 6, 7` |
 | **Heterogeneous Ed25519 Throughput (`X100` / `A100`)** | **`57.5 – 68.9 µs / sig`** (`X100`) / **`81.6 – 85.6 µs / sig`** (`A100`) | 4-limb `X100` comb + fused `VLEN=1024` `Fe51x16` (`-62%` stack vector load/stores, `2.8×` vs baseline) |
 | **Pure Hart 6 Core Throughput (`ledger + post`, cycle-normalized)** | **`8,910 – 9,256 cycles / block`** (**`237,687 – 246,908 BPS`** @ `2.20 GHz`) | **`223,642 BPS`** (`4.47 µs/blk` = `939 ms`) measured across `210,000` blocks @ `2.07 GHz` (`suite16`) |
@@ -321,6 +322,34 @@ Executed immediately on top of the `62.69M → 62.99M` out-of-core ledger while 
 | **Out-of-Core Burst #1** (`Chained`, `@ 1.95×` RAM) | `62,685,545 → 62,785,545` (`21.49 GiB`) | **`1,520,321.5 BPS`** (`65.78 ms`) | **`1.48s`** | **`67,557.3 BPS`** | **`79.67%`** *(`+69.6%` vs `39.8k` unpruned)* |
 | **Out-of-Core Burst #2** (`Chained + Confirm`, `@ 1.97×` RAM) | `62,785,545 → 62,885,545` (`21.66 GiB`) | `392,674.2 BPS` (`254.66 ms`) | **`2.18s`** *(`+100k` cemented)* | **`45,894.5 BPS`** | **`54.12%`** *(incl. live `ConfirmAck` cementing)* |
 | **Out-of-Core Burst #3** (`Change`, `@ 1.99×` RAM) | `62,885,545 → 62,985,545` (`21.83 GiB`) | **`2,034,220.9 BPS`** (`49.16 ms`) | **`1.29s`** | **`77,620.3 BPS`** | **`91.53%`** |
+
+---
+
+## 8. Live Mainnet Multi-Day Soak Test (`4d 21h 44m` Continuous Uptime, `227.17M` Blocks / `73.90 GiB` NVMe Ledger)
+
+To complement the synthetic 10GbE `dev`-network stress benchmarks with real-world production validation, the SpacemiT K3 Pico-ITX was run continuously on the **live Nano mainnet** (`network = "live"`, `108–112` peers, `~82M–85M` NANO online stake) on a full unpruned **`SHARDSH5` ledger (`73.90 GiB` = `33.15 GiB` B-Tree + `40.75 GiB` `VLOG`, `6.56×` the `11.00 GiB` Buffer Pool)** for nearly **5 consecutive days (`4d 21h 43m 51s` / `423,831 s`)**.
+
+### A. Multi-Day Live Mainnet Telemetry Progression (`GET /api/metrics`)
+
+| Snapshot (`uptime_sec`) | `blocks_stored` | `blocks_confirmed` (`Gap`) | Peers / Online Stake | Heap Used / DB Cache | Ledger Size (`B-Tree + VLOG`) | WAL Checkpoints (`Avg ms`) | Cumulative NVMe Writes (`Flush Avg`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`0d 03h 53m`** (`13,958 s`) | `227,009,160` | `227,008,458` (`702`) | `112` / `82.20M` NANO | `1,042 MB` / `11,159 MB` | `73.86 GiB` (`33.14 + 40.72`) | `2,361` (`2.65 ms`) | `0.32 GiB` (`0.98 ms`) |
+| **`0d 21h 59m`** (`79,129 s`) | `227,031,503` | `227,031,453` (`50`) | `112` / `84.87M` NANO | `801 MB` / `11,264 MB` | `73.87 GiB` (`33.14 + 40.72`) | `12,114` (`2.67 ms`) | `1.52 GiB` (`0.99 ms`) |
+| **`3d 10h 38m`** (`297,451 s`) | `227,121,361` | `227,121,312` (`49`) | `108` / `81.94M` NANO | `858 MB` / `11,264 MB` | `73.89 GiB` (`33.15 + 40.74`) | `47,840` (`2.68 ms`) | `6.20 GiB` (`0.98 ms`) |
+| **`4d 21h 44m`** (`423,831 s`) | **`227,171,508`** | **`227,171,458` (`50`)** | **`112` / `82.10M` NANO** | **`864 MB` / `11,264 MB`** | **`73.90 GiB` (`33.15 + 40.75`)** | **`67,683` (`2.68 ms`)** | **`8.71 GiB` (`0.98 ms`)** |
+
+### B. Key Live Mainnet Soak Findings
+
+1. **Zero Crashes, Stalls, or Panics Over Nearly 5 Days Continuous Operation:**
+   - `fatal_stall = false`, `panic_info = ""`, and `trap_info = ""` across the entire `423,831 s` run (`h0_age_ms = 2`, `h6_age_ms = 40`, all pipeline stages idle at `0` between live blocks).
+   - Between `0d 03h 53m` and `4d 21h 44m` (`4.74` days), the node stored **`+162,348`** live mainnet blocks and confirmed **`+163,000`** blocks (shrinking the initial `702`-block unconfirmed tail down to a steady `49–50` blocks, **`99.99998%` confirmed**), with `bpq_len = 0` and `confirming_set_len = 0`. Live account-to-account transfers submitted through the node confirmed normally.
+2. **Zero Ledger Drift Verified by Live 64-Shard Audit (`/api/recount_repair`):**
+   - A full online 64-shard B-Tree recount and repair pass completed in `187.3 s` across all **`38,011,738` accounts** with **`0` repaired blocks**, **`0` repaired accounts**, **`0` orphan confirmation entries**, and **`0` over-confirmed entries**—confirming zero counter or storage drift under continuous live consensus.
+3. **Flat Memory Footprint & Ultra-Low Daily SSD Wear (`1.78 GiB/day`):**
+   - Heap usage remained flat at **`801–864 MB`** (`2,205 MB` free in the `3.00 GB` allocator; down from `1,042 MB` during initial sync), while the High-DRAM Buffer Pool remained pinned at **`11,264 MB`** (`11.00 GiB`).
+   - Across **`67,683` WAL checkpoints** (`901,232 / 901,232` pages applied, `168,637` `VLOG` records appended), average checkpoint latency held flat at **`2.68 ms`** (`2.65 → 2.68 ms` across 5 days) and NVMe flush latency held at **`0.98 ms`** (`135,366` flushes, only `30 ms` cumulative `io_write_wait_ms` over 4.91 days).
+   - Total physical NVMe writes over `4.91` days were **`8.71 GiB`** (**`1.78 GiB/day`** — `< 0.65 TBW/year` on a 1 TB NVMe SSD), with `743.8 GiB` read (`~151.6 GiB/day`, steady `~417` BPM misses/s across the `73.90 GiB` unpruned ledger).
+
 
 
 

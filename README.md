@@ -826,6 +826,7 @@ Full hardware benchmark and endurance results on the SpacemiT K3 Pico-ITX (`16 G
 | **Out-of-Core Continuous Rate @ `65.5M` Blocks (`28.96 GiB` DB, `2.6×` RAM)** | **`66,079.0 BPS`** (`t = 20m`, `9.67M` NVMe 4 KB leaf misses + **`450 ms / 256 MB` `vle64.v`+`FUA` WAL**) |
 | **1-Hour Unthrottled Out-of-Core Endurance (`3,600 s`, `--rate 0`, `256` accounts)** | **`+116,686,000` blocks (`1 → 116,686,001`, `32,412.8 BPS` 1-hr avg, `+53.7%` vs `75.93M` inline baseline, `51.85 GiB` NVMe ledger, `0` orphans, `sum_block_count == 116,686,001`)** |
 | **1-Hour Paced In-DRAM Endurance (`3,600.4 s`, `--rate 5000`, `256` accounts)** | **`+10,947,000` blocks (`1 → 10,947,001`, `100.000%` committed, `0` orphans, `322 MB` heap, `0` NVMe read misses)** |
+| **Live Mainnet Multi-Day Soak (`4d 21h 44m` uptime, `227.17M` blocks / `73.90 GiB`)** | **`423,831 s` continuous (`0` stalls/panics, `99.99998%` confirmed, `864 MB` flat heap, `1.78 GiB/day` NVMe writes, `2.68 ms` avg WAL ckpt, `0` drift on `/api/recount_repair`)** |
 | **Heterogeneous Ed25519 Batch Verification (`X100` 4-way / `A100` 16-way)** | **`57.5 – 68.9 µs / sig`** (`X100`) / **`81.6 – 85.6 µs / sig`** (`A100` `VLEN=1024` `Fe51x16`) |
 | **Pure Hart 6 Core Throughput (`ledger + post`, `210k` blocks)** | **`223,642 BPS`** (`4.47 µs / block` @ `2.07 GHz`; **`237,687 – 246,908 BPS`** @ `2.20 GHz`) |
 | **Pure Validator Pre-Scan + Parallel Inserter (`cre + insr`)** | **`734,265.7 BPS`** (`1.36 µs / block`) |
