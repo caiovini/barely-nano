@@ -14,6 +14,7 @@
 //! Live unconfirmed gaps (`conf_height < block_count` with a valid `head` block) are never
 //! force-cemented; they are seeded into `UnconfirmedAccounts` for normal quorum confirmation.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use hashbrown::HashMap;
 use rsnano_core::{Account, Amount, BlockHash, PublicKey};
@@ -106,8 +107,12 @@ pub struct LedgerRecount {
     pub applied_block_count: u64,
     pub applied_confirmed_count: u64,
     pub applied_account_count: u64,
-    /// Exact per-representative weight totals accumulated during repair mode (non-zero balances only).
-    pub rep_sums: Option<HashMap<PublicKey, Amount>>,
+    /// Exact per-representative weight totals accumulated during repair mode (non-zero balances only),
+    /// sharded by `rep.as_bytes()[0]` (256 shards) so no single hash table requires a huge
+    /// contiguous buddy allocation (`<= 1–2 MB` per shard instead of `256–512 MB`).
+    pub rep_sums: Option<Box<[HashMap<PublicKey, Amount>; 256]>>,
+    /// Set if `rep_sums` hit allocation failure and was dropped to keep Hart 4 from panicking.
+    pub rep_sums_oom: bool,
 
     next_acc: Option<Account>,
     next_conf: Option<Account>,
@@ -173,6 +178,7 @@ impl LedgerRecount {
             applied_confirmed_count: 0,
             applied_account_count: 0,
             rep_sums: None,
+            rep_sums_oom: false,
             next_acc: None,
             next_conf: None,
             acc_buf: Vec::new(),
@@ -210,7 +216,9 @@ impl LedgerRecount {
     pub fn start_repair(&mut self, store: &BtreeStore, now_tick: u64) {
         self.start(store, now_tick);
         self.repair = true;
-        self.rep_sums = Some(HashMap::new());
+        let shards: Vec<HashMap<PublicKey, Amount>> =
+            (0..256).map(|_| HashMap::new()).collect();
+        self.rep_sums = shards.into_boxed_slice().try_into().ok();
     }
 
     #[inline]
@@ -373,8 +381,15 @@ impl LedgerRecount {
             return;
         }
         if let Some(sums) = self.rep_sums.as_mut() {
-            let entry = sums.entry(rep).or_default();
-            *entry = Amount::raw(entry.number().saturating_add(bal.number()));
+            let shard = &mut sums[rep.as_bytes()[0] as usize];
+            if let Some(entry) = shard.get_mut(&rep) {
+                *entry = Amount::raw(entry.number().saturating_add(bal.number()));
+            } else if shard.try_reserve(1).is_ok() {
+                shard.insert(rep, bal);
+            } else {
+                self.rep_sums = None;
+                self.rep_sums_oom = true;
+            }
         }
     }
 
