@@ -4405,36 +4405,61 @@ impl Ledger {
                 cache.account_count.store(accounts, Ordering::SeqCst);
             }
             if let Some(mut rep_sums) = rc.rep_sums.take() {
-                // Reconcile `TABLE_REP_WEIGHTS` and `RepWeightCache` against the exact per-rep
-                // balance sums collected during the full `TABLE_ACCOUNTS` pass. Only changed
-                // entries are written to NVMe to minimize write amplification.
-                let mut existing = alloc::vec::Vec::new();
-                self.store.rep_weight.for_each(|rep, weight| {
-                    existing.push((rep, weight));
-                });
+                // Reconcile `TABLE_REP_WEIGHTS` and `RepWeightCache` one storage shard at a time
+                // using a bounded 4,096-entry (~192 KB) scan buffer and immediately freeing each
+                // 16-bucket slice of `rep_sums` as its storage shard completes.
+                const REP_SCAN_BATCH: usize = 4096;
+                let mut existing = alloc::vec::Vec::with_capacity(REP_SCAN_BATCH);
                 let mut repaired = 0u64;
-                for (idx, (rep, old_weight)) in existing.into_iter().enumerate() {
-                    if idx & 0x3ff == 0x3ff {
-                        kernel_common::watchdog::kick();
+                for shard_idx in 0..kernel_common::storage::SHARD_COUNT {
+                    let mut cursor = rsnano_core::PublicKey::zero();
+                    loop {
+                        let next = self.store.rep_weight.scan_shard_batch(
+                            shard_idx,
+                            cursor,
+                            REP_SCAN_BATCH,
+                            &mut existing,
+                        );
+                        for (idx, &(rep, old_weight)) in existing.iter().enumerate() {
+                            if idx & 0x3ff == 0x3ff {
+                                kernel_common::watchdog::kick();
+                            }
+                            let new_weight = rep_sums[rep.as_bytes()[0] as usize]
+                                .remove(&rep)
+                                .unwrap_or_default();
+                            if old_weight != new_weight {
+                                self.store.rep_weight.put(rep, new_weight);
+                                self.rep_weights_updater.representation_put(rep, new_weight);
+                                repaired += 1;
+                            }
+                        }
+                        match next {
+                            Some(n) => cursor = n,
+                            None => break,
+                        }
                     }
-                    let new_weight = rep_sums.remove(&rep).unwrap_or_default();
-                    if old_weight != new_weight {
-                        self.store.rep_weight.put(rep, new_weight);
-                        self.rep_weights_updater.representation_put(rep, new_weight);
-                        repaired += 1;
-                    }
-                }
-                for (idx, (rep, new_weight)) in rep_sums.into_iter().enumerate() {
-                    if idx & 0x3ff == 0x3ff {
-                        kernel_common::watchdog::kick();
-                    }
-                    if !new_weight.is_zero() {
-                        self.store.rep_weight.put(rep, new_weight);
-                        self.rep_weights_updater.representation_put(rep, new_weight);
-                        repaired += 1;
+
+                    let bucket_start = shard_idx << 4;
+                    let bucket_end = bucket_start + 16;
+                    for b in bucket_start..bucket_end {
+                        let bucket = core::mem::take(&mut rep_sums[b]);
+                        for (idx, (rep, new_weight)) in bucket.into_iter().enumerate() {
+                            if idx & 0x3ff == 0x3ff {
+                                kernel_common::watchdog::kick();
+                            }
+                            if !new_weight.is_zero() {
+                                self.store.rep_weight.put(rep, new_weight);
+                                self.rep_weights_updater.representation_put(rep, new_weight);
+                                repaired += 1;
+                            }
+                        }
                     }
                 }
                 rc.repaired_rep_weights = repaired;
+            } else if rc.rep_sums_oom {
+                tracing::warn!(
+                    "[recount] Skipped TABLE_REP_WEIGHTS rebuild after rep_sums allocation limit"
+                );
             }
             rc.counters_applied = true;
             rc.applied_block_count = blocks;

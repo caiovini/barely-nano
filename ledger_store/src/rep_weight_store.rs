@@ -272,4 +272,67 @@ impl BtreeRepWeightStore {
             }
         }
     }
+
+    /// Scans up to `max_count` entries from `shard_idx` starting at `start_rep` (inclusive) into
+    /// `out`. Returns `Some(next_rep)` if more entries may remain in this shard, or `None` once
+    /// the shard's `TABLE_REP_WEIGHTS` range is exhausted.
+    pub fn scan_shard_batch(
+        &self,
+        shard_idx: usize,
+        start_rep: PublicKey,
+        max_count: usize,
+        out: &mut alloc::vec::Vec<(PublicKey, Amount)>,
+    ) -> Option<PublicKey> {
+        out.clear();
+        if shard_idx >= SHARD_COUNT || max_count == 0 {
+            return None;
+        }
+        let mut start_key = [0u8; KEY_SIZE];
+        start_key[0] = Self::TABLE_ID;
+        start_key[1..33].copy_from_slice(start_rep.as_bytes());
+
+        let mut last_rep: Option<PublicKey> = None;
+        let mut hit_limit = false;
+        let mut lock = SHARDS[shard_idx].lock();
+        if let Some(db) = lock.as_mut() {
+            let mut it = db.iter(start_key);
+            while let Some(step) = it.next_kv_with(|key, value| {
+                if key[0] != Self::TABLE_ID {
+                    return Err(());
+                }
+                let rep = PublicKey::from_bytes(key[1..33].try_into().unwrap());
+                let mut reader = BufferReader::new(value);
+                Ok(Amount::deserialize(&mut reader)
+                    .ok()
+                    .map(|amount| (rep, amount)))
+            }) {
+                match step {
+                    Ok(Some((rep, amount))) => {
+                        out.push((rep, amount));
+                        last_rep = Some(rep);
+                        if out.len() >= max_count {
+                            hit_limit = true;
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(()) => break,
+                }
+            }
+        }
+        drop(lock);
+
+        if !hit_limit {
+            return None;
+        }
+        let mut bytes = *last_rep?.as_bytes();
+        for b in bytes.iter_mut().rev() {
+            if *b != 0xFF {
+                *b += 1;
+                return Some(PublicKey::from_bytes(bytes));
+            }
+            *b = 0;
+        }
+        None
+    }
 }
