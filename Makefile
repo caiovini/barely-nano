@@ -5,7 +5,7 @@ QEMU_MEM ?= 8G
 QEMU_DISK ?= qemu-ledger.img
 QEMU_DISK_SIZE ?= 4G
 
-.PHONY: build build-smode build-qemu build-block-test build-spammer run-qemu run-qemu-block-test run-common-tests run-common-soak run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests run-tests run-stress build-stress build-stress-wasm build-lmdb-to-nvme build-nvme-snapshot stress clean
+.PHONY: build build-smode build-qemu build-block-test build-spammer build-openapi run-qemu run-qemu-block-test run-common-tests run-common-soak run-crypto-tests run-core-tests run-ledger-tests run-messages-tests run-node-tests run-rpc-messages-tests run-rpc-handler-tests run-websocket-messages-tests run-websocket-client-tests run-websocket-server-tests run-tests run-stress build-stress build-stress-wasm build-lmdb-to-nvme build-nvme-snapshot stress clean
 
 RUST_LIB_VENDOR := $(shell $(CARGO) --version >/dev/null 2>&1 && rustc --print sysroot)/lib/rustlib/src/rust/library/vendor
 
@@ -17,12 +17,15 @@ build-stress-wasm:
 	gzip -9 -n -f -c tools/nano-stress/wasm/target/wasm32-unknown-unknown/release/nano_stress_wasm.wasm \
 		> tools/nano-stress/wasm/target/wasm32-unknown-unknown/release/nano_stress_wasm.wasm.gz
 
+build-openapi: docs/openapi.json
+	gzip -9 -n -f -c docs/openapi.json > docs/openapi.json.gz
+
 # ── Generic RISC-V 64-bit S-mode (QEMU virt, 8 harts, 16 shards) ──────────────
 # OpenSBI runs in M-mode (`-bios default`); Barely-Nano boots directly in S-mode.
 RISCV_RUSTFLAGS := -C target-feature=+v,+zvl256b,+zba,+zbb,+zbc,+zbs,+zicbom,+zicboz,+zicond,+zihintpause
 QEMU_CPU := rv64,v=true,vlen=256,zba=true,zbb=true,zbc=true,zbs=true,zicbom=true,zicboz=true,zicond=true,zihintpause=true
 
-build-smode: build-stress-wasm
+build-smode: build-stress-wasm build-openapi
 	RUSTFLAGS="$(RISCV_RUSTFLAGS)" \
 	$(CARGO) build -p barely-nano --release --target riscv64gc-unknown-none-elf --features simd
 	$(OBJCOPY) -O binary target/riscv64gc-unknown-none-elf/release/barely-nano barely-nano.bin
@@ -30,7 +33,7 @@ build-smode: build-stress-wasm
 build-qemu: build-smode
 
 # ── S-mode + deterministic block generation & pipeline test ──────────────────
-build-block-test: build-stress-wasm
+build-block-test: build-stress-wasm build-openapi
 	RUSTFLAGS="$(RISCV_RUSTFLAGS)" \
 	$(CARGO) build -p barely-nano --release --target riscv64gc-unknown-none-elf --features simd,block-test
 	$(OBJCOPY) -O binary target/riscv64gc-unknown-none-elf/release/barely-nano barely-nano.bin

@@ -334,6 +334,97 @@ canvas {
   background: var(--panel-alt);
   color: var(--accent);
 }
+.api-layout {
+  display: grid;
+  grid-template-columns: 320px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 960px) {
+  .api-layout { grid-template-columns: 1fr; }
+}
+.api-list {
+  max-height: 620px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.api-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--panel-alt);
+  border: 1px solid transparent;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  text-align: left;
+  width: 100%;
+}
+.api-item:hover { border-color: var(--border); }
+.api-item.active { border-color: var(--accent); background: rgba(56,189,248,0.12); }
+.api-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.api-tag.post { background: rgba(56,189,248,0.18); color: var(--accent); }
+.api-tag.get { background: rgba(34,197,94,0.18); color: var(--green); }
+.api-tag.ws { background: rgba(245,158,11,0.18); color: var(--amber); }
+.api-tag.ctrl { background: rgba(239,68,68,0.18); color: var(--red); }
+.api-pre {
+  background: #080c14;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  overflow-x: auto;
+  max-height: 300px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.api-textarea {
+  width: 100%;
+  min-height: 110px;
+  background: #080c14;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+  resize: vertical;
+}
+.api-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.api-filter-btn {
+  background: var(--panel-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.api-filter-btn.active {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: rgba(56,189,248,0.12);
+}
 @media (max-width: 640px) {
   header { padding: 10px 14px; gap: 8px; }
   .brand h1 { font-size: 15px; }
@@ -384,6 +475,7 @@ canvas {
   <button class="tab-btn" id="nav-wallet-btn" onclick="switchTab('wallet', this)">Wallet</button>
   <button class="tab-btn" id="nav-pos-btn" onclick="switchTab('pos', this)">PoS</button>
   <button class="tab-btn" id="nav-stress-btn" style="display:none" onclick="switchTab('stress', this)">Stress Test</button>
+  <button class="tab-btn" id="nav-api-btn" onclick="switchTab('api', this)">API Docs</button>
 </nav>
 
 <main>
@@ -802,6 +894,48 @@ canvas {
       <div id="st-log" class="log-box">Ready. Blocks are constructed, hashed (Blake2b), PoW-solved, and signed (Ed25519) directly in your browser via WebAssembly (compiled from tools/nano-stress) and streamed in binary batches to the node.</div>
     </div>
   </section>
+
+  <!-- ==================== TAB 5: API DOCS (OPENAPI 3.1 + WEBSOCKET) ==================== -->
+  <section id="tab-api" class="tab-pane">
+    <div class="card" style="margin-bottom:16px">
+      <h2>
+        <span>OpenAPI 3.1 &amp; WebSocket Specification</span>
+        <span style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <span class="badge" id="api-summary-badge">Loading spec...</span>
+          <a class="btn btn-sec" href="/openapi.json" download="barely-nano-openapi.json" style="text-decoration:none;padding:5px 10px;font-size:12px">⬇ Download openapi.json</a>
+          <button class="btn btn-sec" style="padding:5px 10px;font-size:12px" onclick="copyOpenApiUrl()">Copy Spec URL</button>
+        </span>
+      </h2>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <input id="api-search" type="text" placeholder="Search RPC action, HTTP path, or WebSocket topic..." oninput="renderApiList()" style="flex:1;min-width:220px">
+      </div>
+      <div class="api-filters" id="api-filters">
+        <button class="api-filter-btn active" onclick="setApiFilter('all', this)">All</button>
+        <button class="api-filter-btn" onclick="setApiFilter('ledger', this)">RPC: Ledger</button>
+        <button class="api-filter-btn" onclick="setApiFilter('node', this)">RPC: Node</button>
+        <button class="api-filter-btn" onclick="setApiFilter('wallets', this)">RPC: Wallets</button>
+        <button class="api-filter-btn" onclick="setApiFilter('utils', this)">RPC: Utils</button>
+        <button class="api-filter-btn" onclick="setApiFilter('http', this)">HTTP / Dashboard</button>
+        <button class="api-filter-btn" onclick="setApiFilter('ws', this)">WebSocket</button>
+      </div>
+    </div>
+
+    <div class="api-layout">
+      <div class="card">
+        <h2>
+          <span>Endpoints</span>
+          <span class="badge" id="api-count-badge">0</span>
+        </h2>
+        <div class="api-list" id="api-list">
+          <div style="color:var(--muted);font-size:12px">Loading /openapi.json...</div>
+        </div>
+      </div>
+
+      <div class="card" id="api-detail">
+        <div style="color:var(--muted);font-size:13px">Select an RPC action, HTTP route, or WebSocket topic from the list to inspect its schema and test it live.</div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -834,6 +968,9 @@ function switchTab(name, btn) {
   }
   if (name === 'stress' && !wasmExports && !wasmLoading) {
     initStressWasm();
+  }
+  if (name === 'api') {
+    initApiDocsTab();
   }
 }
 
@@ -3003,6 +3140,347 @@ async function runWasmStressTest() {
   stressRunning = false;
   document.getElementById('st-start-btn').disabled = false;
   document.getElementById('st-stop-btn').disabled = true;
+}
+
+// ==================== API DOCS (OPENAPI 3.1 + WEBSOCKET) ====================
+let apiSpec = null;
+let apiItems = [];
+let apiFilter = 'all';
+let apiSelectedIdx = -1;
+let apiWsConn = null;
+
+function escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function copyOpenApiUrl() {
+  const url = `${location.origin}/openapi.json`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url);
+  }
+}
+
+async function initApiDocsTab() {
+  if (apiSpec) return;
+  try {
+    const res = await fetch('/openapi.json');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    apiSpec = await res.json();
+    buildApiItems();
+    const rpcCnt = apiItems.filter(i => i.kind === 'rpc').length;
+    const httpCnt = apiItems.filter(i => i.kind === 'http').length;
+    const wsCnt = apiItems.filter(i => i.kind === 'ws').length;
+    document.getElementById('api-summary-badge').textContent =
+      `OpenAPI ${apiSpec.openapi} • ${rpcCnt} RPC • ${httpCnt} HTTP • ${wsCnt} WS`;
+    renderApiList();
+    if (apiItems.length > 0) selectApiItem(0);
+  } catch (e) {
+    document.getElementById('api-summary-badge').textContent = 'Failed to load spec';
+    document.getElementById('api-list').innerHTML = `<div style="color:var(--red);font-size:12px">Error loading /openapi.json: ${escHtml(e.message)}</div>`;
+  }
+}
+
+function buildApiItems() {
+  apiItems = [];
+  const schemas = (apiSpec.components && apiSpec.components.schemas) || {};
+  // 1. RPC commands from POST / discriminator
+  const rpcOneOf = apiSpec.paths?.['/']?.post?.requestBody?.content?.['application/json']?.schema?.oneOf || [];
+  for (const refObj of rpcOneOf) {
+    const sname = (refObj.$ref || '').split('/').pop();
+    const s = schemas[sname];
+    if (!s) continue;
+    const action = s.properties?.action?.const || sname;
+    apiItems.push({
+      kind: 'rpc',
+      method: 'POST',
+      name: action,
+      category: s['x-category'] || 'node',
+      requiresControl: !!s['x-requires-control'],
+      controlNote: s['x-control-note'] || '',
+      alias: s['x-alias'] || '',
+      deprecated: !!s.deprecated,
+      description: s.description || `Nano JSON-RPC action \`${action}\``,
+      schema: s,
+    });
+  }
+  // 2. HTTP routes (Dashboard + RPC GET shortcuts)
+  for (const [path, methods] of Object.entries(apiSpec.paths || {})) {
+    if (path === '/') continue;
+    for (const [m, op] of Object.entries(methods)) {
+      const tag = (op.tags && op.tags[0]) || 'dashboard';
+      apiItems.push({
+        kind: 'http',
+        method: m.toUpperCase(),
+        name: path,
+        category: 'http',
+        tag,
+        description: op.summary || op.description || '',
+        op,
+      });
+    }
+  }
+  // 3. WebSocket actions & topics
+  const ws = apiSpec['x-websocket'] || {};
+  for (const a of (ws.actions || [])) {
+    apiItems.push({
+      kind: 'ws',
+      wsKind: 'action',
+      method: 'WS',
+      name: `action: ${a.action}`,
+      category: 'ws',
+      description: a.description || '',
+      example: a.example || { action: a.action },
+      schema: schemas.WebsocketRequest,
+    });
+  }
+  for (const t of (ws.topics || [])) {
+    const msgSchema = typeof t.message_schema === 'string'
+      ? schemas[t.message_schema.split('/').pop()]
+      : t.message_schema;
+    const optSchema = typeof t.options_schema === 'string'
+      ? schemas[t.options_schema.split('/').pop()]
+      : null;
+    apiItems.push({
+      kind: 'ws',
+      wsKind: 'topic',
+      method: 'WS',
+      name: `topic: ${t.topic}`,
+      topic: t.topic,
+      category: 'ws',
+      description: t.description || '',
+      example: { action: 'subscribe', topic: t.topic, ack: true, id: `sub-${t.topic}` },
+      schema: msgSchema,
+      optionsSchema: optSchema,
+    });
+  }
+}
+
+function setApiFilter(cat, btn) {
+  apiFilter = cat;
+  document.querySelectorAll('#api-filters .api-filter-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  renderApiList();
+}
+
+function renderApiList() {
+  const q = (document.getElementById('api-search')?.value || '').trim().toLowerCase();
+  const listEl = document.getElementById('api-list');
+  const filtered = apiItems
+    .map((item, idx) => ({ item, idx }))
+    .filter(({ item }) => {
+      if (apiFilter !== 'all' && item.category !== apiFilter) return false;
+      if (!q) return true;
+      return item.name.toLowerCase().includes(q)
+        || (item.alias && item.alias.toLowerCase().includes(q))
+        || (item.description && item.description.toLowerCase().includes(q));
+    });
+  document.getElementById('api-count-badge').textContent = String(filtered.length);
+  if (filtered.length === 0) {
+    listEl.innerHTML = '<div style="color:var(--muted);font-size:12px">No matching endpoints.</div>';
+    return;
+  }
+  listEl.innerHTML = filtered.map(({ item, idx }) => {
+    const mCls = item.method === 'GET' ? 'get' : (item.method === 'WS' ? 'ws' : 'post');
+    const activeCls = idx === apiSelectedIdx ? ' active' : '';
+    const ctrlTag = item.requiresControl ? '<span class="api-tag ctrl">CTRL</span>' : '';
+    return `<button class="api-item${activeCls}" onclick="selectApiItem(${idx})">
+      <span style="display:flex;align-items:center;gap:6px;min-width:0">
+        <span class="api-tag ${mCls}">${escHtml(item.method)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escHtml(item.name)}</span>
+      </span>
+      ${ctrlTag}
+    </button>`;
+  }).join('');
+}
+
+function renderSchemaTable(schema, title) {
+  if (!schema || !schema.properties) return '';
+  const reqSet = new Set(schema.required || []);
+  const rows = Object.entries(schema.properties).map(([k, v]) => {
+    const typeStr = v.const ? `"${v.const}"` : (v.enum ? v.enum.join(' | ') : (v.format ? `${v.type} (${v.format})` : (v.type || 'any')));
+    const reqBadge = reqSet.has(k) ? '<span class="api-tag ctrl">req</span>' : '<span style="color:var(--muted)">opt</span>';
+    return `<tr><td style="font-family:var(--mono)">${escHtml(k)}</td><td style="font-family:var(--mono);color:var(--accent)">${escHtml(typeStr)}</td><td>${reqBadge}</td><td style="color:var(--muted)">${escHtml(v.description || '')}</td></tr>`;
+  }).join('');
+  return `<div style="margin-top:14px">
+    <div class="card-title">${escHtml(title)}</div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Field</th><th>Type</th><th>Req</th><th>Description</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>
+  </div>`;
+}
+
+function selectApiItem(idx) {
+  apiSelectedIdx = idx;
+  renderApiList();
+  const item = apiItems[idx];
+  const el = document.getElementById('api-detail');
+  if (!item) return;
+
+  const mCls = item.method === 'GET' ? 'get' : (item.method === 'WS' ? 'ws' : 'post');
+  const badges = [
+    `<span class="api-tag ${mCls}">${escHtml(item.method)}</span>`,
+    `<span class="badge">${escHtml(item.category)}</span>`,
+  ];
+  if (item.requiresControl) badges.push('<span class="api-tag ctrl">requires enable_control</span>');
+  if (item.controlNote) badges.push(`<span class="badge warn">${escHtml(item.controlNote)}</span>`);
+  if (item.alias) badges.push(`<span class="badge">alias: ${escHtml(item.alias)}</span>`);
+  if (item.deprecated) badges.push('<span class="badge warn">DEPRECATED</span>');
+
+  let bodyHtml = `<h2><span style="font-family:var(--mono)">${escHtml(item.name)}</span><span style="display:flex;gap:6px;flex-wrap:wrap">${badges.join('')}</span></h2>`;
+  if (item.description) {
+    bodyHtml += `<p style="color:var(--muted);font-size:13px;margin-bottom:10px">${escHtml(item.description)}</p>`;
+  }
+
+  if (item.kind === 'rpc') {
+    bodyHtml += renderSchemaTable(item.schema, 'Request Parameters');
+    const exJson = JSON.stringify(item.schema.example || { action: item.name }, null, 2);
+    bodyHtml += `
+      <div style="margin-top:16px">
+        <div class="card-title">Try It Out (JSON-RPC)</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+          <select id="api-rpc-target" style="max-width:280px">
+            <option value="/api/rpc">Dashboard Proxy (/api/rpc — read-only)</option>
+            <option value="http://${escHtml(location.hostname)}:7076/">Direct RPC (http://${escHtml(location.hostname)}:7076/)</option>
+          </select>
+          <button class="btn" onclick="execApiRpc()">▶ Send RPC</button>
+        </div>
+        <textarea id="api-req-body" class="api-textarea">${escHtml(exJson)}</textarea>
+        <div class="card-title" style="margin-top:10px">Response</div>
+        <pre id="api-resp-out" class="api-pre">Click "Send RPC" to execute.</pre>
+      </div>`;
+  } else if (item.kind === 'http') {
+    const defaultUrl = item.tag === 'rpc-get'
+      ? `http://${location.hostname}:7076${item.name}`
+      : item.name;
+    bodyHtml += `
+      <div style="margin-top:16px">
+        <div class="card-title">Try It Out (HTTP ${escHtml(item.method)})</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+          <input id="api-http-url" type="text" value="${escHtml(defaultUrl)}" style="flex:1;min-width:200px">
+          <button class="btn" onclick="execApiHttp('${escHtml(item.method)}')">▶ Send ${escHtml(item.method)}</button>
+        </div>
+        ${item.method === 'POST' ? `<textarea id="api-req-body" class="api-textarea">{"action":"version"}</textarea>` : ''}
+        <div class="card-title" style="margin-top:10px">Response</div>
+        <pre id="api-resp-out" class="api-pre">Click "Send ${escHtml(item.method)}" to execute.</pre>
+      </div>`;
+  } else if (item.kind === 'ws') {
+    if (item.optionsSchema) bodyHtml += renderSchemaTable(item.optionsSchema, 'Subscription Filter Options');
+    if (item.schema) bodyHtml += renderSchemaTable(item.schema, item.wsKind === 'topic' ? 'Server Message Payload' : 'Client Request Frame');
+    const wsPort = apiSpec['x-websocket']?.default_port || 7078;
+    const exJson = JSON.stringify(item.example, null, 2);
+    const connected = apiWsConn && apiWsConn.readyState === WebSocket.OPEN;
+    bodyHtml += `
+      <div style="margin-top:16px">
+        <div class="card-title">Live WebSocket Tester</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+          <input id="api-ws-url" type="text" value="ws://${escHtml(location.hostname)}:${wsPort}" style="flex:1;min-width:200px">
+          <button class="btn" onclick="apiWsConnect()">Connect</button>
+          <button class="btn btn-sec" onclick="apiWsDisconnect()">Disconnect</button>
+          <span class="badge ${connected ? 'ok' : ''}" id="api-ws-state">${connected ? 'CONNECTED' : 'DISCONNECTED'}</span>
+        </div>
+        <textarea id="api-ws-body" class="api-textarea">${escHtml(exJson)}</textarea>
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <button class="btn" onclick="apiWsSend()">▶ Send Frame</button>
+          <button class="btn btn-sec" onclick="document.getElementById('api-ws-log').textContent=''">Clear Log</button>
+        </div>
+        <div class="card-title" style="margin-top:10px">Incoming WebSocket Frames</div>
+        <pre id="api-ws-log" class="api-pre">Connect and send a subscribe/ping frame to inspect live messages.</pre>
+      </div>`;
+  }
+
+  el.innerHTML = bodyHtml;
+}
+
+async function execApiRpc() {
+  const out = document.getElementById('api-resp-out');
+  const url = document.getElementById('api-rpc-target').value;
+  const body = document.getElementById('api-req-body').value;
+  out.textContent = 'Sending...';
+  try {
+    const t0 = performance.now();
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+    const text = await res.text();
+    const ms = (performance.now() - t0).toFixed(1);
+    let formatted = text;
+    try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+    out.textContent = `// HTTP ${res.status} (${ms} ms)\n${formatted}`;
+  } catch (e) {
+    out.textContent = `Error: ${e.message}`;
+  }
+}
+
+async function execApiHttp(method) {
+  const out = document.getElementById('api-resp-out');
+  const url = document.getElementById('api-http-url').value;
+  const bodyEl = document.getElementById('api-req-body');
+  out.textContent = 'Sending...';
+  try {
+    const t0 = performance.now();
+    const opts = { method };
+    if (method === 'POST' && bodyEl) {
+      opts.headers = { 'Content-Type': 'application/json' };
+      opts.body = bodyEl.value;
+    }
+    const res = await fetch(url, opts);
+    const text = await res.text();
+    const ms = (performance.now() - t0).toFixed(1);
+    let formatted = text;
+    try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+    out.textContent = `// HTTP ${res.status} (${ms} ms)\n${formatted}`;
+  } catch (e) {
+    out.textContent = `Error: ${e.message}`;
+  }
+}
+
+function apiWsLogLine(line) {
+  const log = document.getElementById('api-ws-log');
+  if (!log) return;
+  const ts = new Date().toLocaleTimeString();
+  const prev = log.textContent.startsWith('Connect and send') ? '' : log.textContent + '\n';
+  log.textContent = (prev + `[${ts}] ${line}`).slice(-12000);
+  log.scrollTop = log.scrollHeight;
+}
+
+function apiWsSetBadge(text, ok) {
+  const b = document.getElementById('api-ws-state');
+  if (!b) return;
+  b.textContent = text;
+  b.className = ok ? 'badge ok' : 'badge';
+}
+
+function apiWsConnect() {
+  apiWsDisconnect();
+  const url = document.getElementById('api-ws-url').value;
+  apiWsSetBadge('CONNECTING...', false);
+  try {
+    apiWsConn = new WebSocket(url);
+    apiWsConn.onopen = () => { apiWsSetBadge('CONNECTED', true); apiWsLogLine(`Connected to ${url}`); };
+    apiWsConn.onclose = () => { apiWsSetBadge('DISCONNECTED', false); apiWsLogLine('Connection closed'); };
+    apiWsConn.onerror = () => { apiWsSetBadge('ERROR', false); apiWsLogLine('WebSocket error'); };
+    apiWsConn.onmessage = (ev) => { apiWsLogLine(`← ${ev.data}`); };
+  } catch (e) {
+    apiWsSetBadge('ERROR', false);
+    apiWsLogLine(`Error: ${e.message}`);
+  }
+}
+
+function apiWsDisconnect() {
+  if (apiWsConn) {
+    try { apiWsConn.close(); } catch {}
+    apiWsConn = null;
+  }
+  apiWsSetBadge('DISCONNECTED', false);
+}
+
+function apiWsSend() {
+  if (!apiWsConn || apiWsConn.readyState !== WebSocket.OPEN) {
+    apiWsLogLine('Not connected. Click Connect first.');
+    return;
+  }
+  const msg = document.getElementById('api-ws-body').value;
+  apiWsConn.send(msg);
+  apiWsLogLine(`→ ${msg.replace(/\s+/g, ' ').trim()}`);
 }
 
 // ==================== INITIALIZATION ====================

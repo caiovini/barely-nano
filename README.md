@@ -52,7 +52,8 @@ make run-qemu-block-test
 | **Nano P2P Peering** | `127.0.0.1:7075` | Live/dev P2P peering & bootstrap |
 | **JSON-RPC API** | `http://127.0.0.1:7076` | Nault / Natrium compatible (8-socket pool) |
 | **WebSocket Server** | `ws://127.0.0.1:7078` | Live confirmations, votes, telemetry |
-| **Web Dashboard** | `http://127.0.0.1:7080` | Real-time metrics, wallet, PoS, WASM stress test |
+| **Web Dashboard** | `http://127.0.0.1:7080` | Real-time metrics, wallet, PoS, WASM stress test, interactive API Docs |
+| **OpenAPI 3.1 Spec** | `http://127.0.0.1:7080/openapi.json` | Gzipped OpenAPI 3.1 + WebSocket spec (105 RPC actions, HTTP routes, 9 WS topics) |
 
 Press `Ctrl-A` then `X` to exit QEMU's `-nographic` serial console.
 
@@ -117,6 +118,7 @@ make clean                # Clean build artifacts
 - `main/` — RISC-V S-mode entry (`entry.S`), 8-hart dispatcher, HTTP dashboard, and node bootstrap (`bin.rs`)
 - `core/`, `ledger/`, `ledger_store/`, `messages/`, `network/`, `network_protocol/`, `node/`, `rpc_*`, `websocket_*`, `work/`, `stats/`, `nullables/` — `no_std` RsNano protocol crates
 - `tools/` — `nano-stress` (load generator + dashboard WASM), `lmdb-to-nvme`, `nvme-snapshot`, `ws_subscribe.py`
+- `docs/` — OpenAPI 3.1 & WebSocket specification ([`docs/openapi.json`](docs/openapi.json)), compressed at build time and served at `/openapi.json`
 
 ---
 
