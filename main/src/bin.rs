@@ -1737,6 +1737,7 @@ static DASHBOARD_HTML: &[u8] = include_bytes!("dashboard.html");
 static NANO_STRESS_WASM_GZ: &[u8] = include_bytes!(
     "../../tools/nano-stress/wasm/target/wasm32-unknown-unknown/release/nano_stress_wasm.wasm.gz"
 );
+static OPENAPI_JSON_GZ: &[u8] = include_bytes!("../../docs/openapi.json.gz");
 static DASH_ACTIVE_SINCE: [core::sync::atomic::AtomicU64; kernel_common::net::DASHBOARD_SOCKET_COUNT] = [
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
@@ -2482,6 +2483,13 @@ fn handle_dashboard_server(
                     );
                     let _ = socket.send_slice(hdr.as_bytes());
                     let _ = socket.send_slice(NANO_STRESS_WASM_GZ);
+                } else if first_line.starts_with("GET /openapi.json") {
+                    let hdr = alloc::format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+                        OPENAPI_JSON_GZ.len()
+                    );
+                    let _ = socket.send_slice(hdr.as_bytes());
+                    let _ = socket.send_slice(OPENAPI_JSON_GZ);
                 } else if first_line.starts_with("GET /api/recount_repair") {
                     // Re-arms the recount in structural + counter repair mode.
                     let accepted = if let Some(mut rc) = rsnano_ledger::LEDGER_RECOUNT.try_lock() {

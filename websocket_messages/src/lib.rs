@@ -331,4 +331,39 @@ mod tests {
         assert_eq!(msg_cancel.get("reason").and_then(|v| v.as_str()), Some("cancelled"));
         assert!(msg_cancel.get("result").is_none());
     }
+
+    #[test]
+    fn openapi_spec_covers_all_websocket_topics() {
+        let raw = include_str!("../../docs/openapi.json");
+        let spec: serde_json::Value =
+            serde_json::from_str(raw).expect("docs/openapi.json must be valid JSON");
+        let topics = spec["x-websocket"]["topics"]
+            .as_array()
+            .expect("x-websocket.topics missing from docs/openapi.json");
+
+        let documented: alloc::vec::Vec<&str> = topics
+            .iter()
+            .filter_map(|t| t["topic"].as_str())
+            .collect();
+
+        let all_topics = [
+            Topic::Ack,
+            Topic::Confirmation,
+            Topic::StartedElection,
+            Topic::StoppedElection,
+            Topic::Vote,
+            Topic::Work,
+            Topic::Bootstrap,
+            Topic::Telemetry,
+            Topic::NewUnconfirmedBlock,
+        ];
+
+        for topic in all_topics {
+            let name: &'static str = topic.into();
+            assert!(
+                documented.contains(&name),
+                "WebSocket topic `{name}` missing from docs/openapi.json x-websocket.topics"
+            );
+        }
+    }
 }
