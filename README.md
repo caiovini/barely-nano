@@ -179,6 +179,17 @@ In upstream Nano and RsNano, `enable_voting` and `enable_pruning` are mutually e
 
 ---
 
+## Design Note: Low-PoW & Recent-Blockhash Anti-Stockpiling *(Fork-Only, Unlikely to Be Implemented)*
+
+> **Note:** This is a protocol design note only. Because it modifies `StateBlock` wire/hash layout and `WorkThresholds`, it requires a hard fork (incompatible with live Nano / RsNano and existing wallets) and is **not planned for implementation** on live net.
+
+To eliminate wallet reliance on centralized 3rd-party GPU PoW services while still capping spam bursts on high-throughput bare-metal hardware:
+- **Asymmetric / Split PoW:** Lower normal send and receive PoW to mobile-CPU range (e.g., `0xfffff00000000000`–`0xfffffe0000000000`, `~20–50 ms` on a phone/browser), while assigning a higher PoW threshold specifically to brand-new `open` blocks (`previous == 0`, paid once per account lifetime) to deter mass dust-account creation.
+- **Recent Cemented Hash Binding:** Include a `recent_hash: BlockHash` (`+32 B`) in `StateBlock` (covered by the block hash/signature and bound into PoW as `Blake2b(work || root || recent_hash)`). On live `Publish` ingress, nodes accept `recent_hash` if it was cemented within the last **`60–90 seconds`** (long enough for hardware wallets and minor PR clock skew, short enough to cap offline PoW stockpiling) **or** is among the last `K` (e.g., `64`) cemented blocks overall (preventing deadlock when the network is idle). Historical bootstrap bypasses the TTL and verifies only `is_valid_pow` + `block_exists_or_pruned(&recent_hash)`.
+- **High-BPS Memory Bound:** Requiring `recent_hash[0] == 0` (1 in 256 cemented blocks, with the idle fallback) keeps the 60-second `RecentCementedHashes` set under **`500 KB` of RAM even at `50,000 BPS`**, while still yielding `~200` fresh valid checkpoint hashes per second.
+
+---
+
 ## Workspace Structure
 
 - `common/` — `no_std` platform HAL (`soc`, `uart`, `clint`, `sbi`, `trap`, `watchdog`), VirtIO MMIO v2 drivers (`virtio/{mod,blk,net}`), `BuddySlabAllocator`, `smoltcp` networking (`net/`), and 16-shard B-Tree + Buffer Pool + WAL storage engine (`storage/`)
