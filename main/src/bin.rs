@@ -1348,16 +1348,8 @@ fn run_crypto_worker_1_loop(
             }
         }
 
-        // 3. Batched background signature pre-verification (up to 64 blocks = 16x4 per iteration)
-        if !node_arc.signature_checker.is_empty_relaxed() {
-            let n = node_arc.signature_checker.help_verify_multi(16);
-            if n > 0 {
-                worked = true;
-                verified_count = verified_count.wrapping_add(n);
-            }
-        }
-
-        // 4. Pre-verify prioritized votes in 4-way RVV lockstep for Hart 0's VoteProcessor
+        // 3. Pre-verify prioritized votes in 4-way RVV lockstep ahead of background block
+        //    batches so combined block+vote wave bursts cannot starve Hart 0's VoteProcessor
         if node_arc.vote_processor.has_unverified_work() {
             for _ in 0..4 {
                 let n = node_arc.vote_processor.help_verify();
@@ -1367,6 +1359,15 @@ fn run_crypto_worker_1_loop(
                 } else {
                     break;
                 }
+            }
+        }
+
+        // 4. Batched background signature pre-verification (up to 64 blocks = 16x4 per iteration)
+        if !node_arc.signature_checker.is_empty_relaxed() {
+            let n = node_arc.signature_checker.help_verify_multi(16);
+            if n > 0 {
+                worked = true;
+                verified_count = verified_count.wrapping_add(n);
             }
         }
 
@@ -1458,16 +1459,8 @@ fn run_crypto_worker_2_loop(
             }
         }
 
-        // 3. Batched background signature pre-verification (up to 64 blocks = 16x4 per iteration)
-        if !node_arc.signature_checker.is_empty_relaxed() {
-            let n = node_arc.signature_checker.help_verify_multi(16);
-            if n > 0 {
-                worked = true;
-                verified_count = verified_count.wrapping_add(n);
-            }
-        }
-
-        // 4. Pre-verify prioritized votes in 4-way RVV lockstep for Hart 0's VoteProcessor
+        // 3. Pre-verify prioritized votes in 4-way RVV lockstep ahead of background block
+        //    batches so combined block+vote wave bursts cannot starve Hart 0's VoteProcessor
         if node_arc.vote_processor.has_unverified_work() {
             for _ in 0..4 {
                 let n = node_arc.vote_processor.help_verify();
@@ -1477,6 +1470,15 @@ fn run_crypto_worker_2_loop(
                 } else {
                     break;
                 }
+            }
+        }
+
+        // 4. Batched background signature pre-verification (up to 64 blocks = 16x4 per iteration)
+        if !node_arc.signature_checker.is_empty_relaxed() {
+            let n = node_arc.signature_checker.help_verify_multi(16);
+            if n > 0 {
+                worked = true;
+                verified_count = verified_count.wrapping_add(n);
             }
         }
 
