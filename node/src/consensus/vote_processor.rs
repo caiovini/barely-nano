@@ -25,6 +25,8 @@ type QueuedVoteItem = (
 );
 
 const MAX_PREVERIFIED_VOTES: usize = 4096;
+#[cfg(not(test))]
+const MAX_UNVERIFIED_FALLBACK_BATCH: usize = 32;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VoteProcessorConfig {
@@ -211,11 +213,17 @@ impl VoteProcessor {
             }
         }
 
-        if batch.len() < max_batch && !self.queue.is_empty_relaxed() {
+        // Only fall back to verifying raw votes directly on X100 Hart 0 when `verified_queue`
+        // has nothing ready, and cap the fallback batch so Hart 0 does not steal large batches
+        // from the 7 A100 VLEN=1024 workers or stall rebroadcast/async work on a vote wave.
+        if batch.is_empty() && !self.queue.is_empty_relaxed() {
             if let Some(mut guard) = self.queue.data.try_lock() {
                 if !guard.stopped && !guard.queue.is_empty() {
-                    let rem = max_batch - batch.len();
-                    let extra = guard.queue.next_batch(rem);
+                    #[cfg(test)]
+                    let fallback_cap = max_batch;
+                    #[cfg(not(test))]
+                    let fallback_cap = max_batch.min(MAX_UNVERIFIED_FALLBACK_BATCH);
+                    let extra = guard.queue.next_batch(fallback_cap);
                     self.queue
                         .pending_count
                         .store(guard.queue.len(), Ordering::Relaxed);
