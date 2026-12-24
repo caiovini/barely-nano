@@ -112,6 +112,34 @@ make clean                # Clean build artifacts
 
 ---
 
+## Vote Propagation Bandwidth Reduction Proposals (`develop`)
+
+While bare-metal hardware such as the SpacemiT K3 can already verify and commit `40k–155k BPS` locally, **P2P vote propagation (`ConfirmAck`)** becomes the primary network bottleneck for small-bandwidth node operators under mass adoption:
+- A `Publish(StateBlock)` frame is `224 B` (of which `~74%` is incompressible hashes, keys, and signatures; keeping fixed-size 216 B wire blocks preserves 16-way SIMD ingress while `SHARDSH5` compacts blocks locally on disk).
+- By contrast, with `~80–100` active Principal Representatives (PRs) each emitting 2 Confirm V2 votes (non-final + final) batched at up to 255 hashes (`~32.4 B/hash`), unique vote traffic is **`~5.2–6.5 KB` per block** (`~25×–30×` larger than block traffic, before duplicate gossip or rebroadcast egress).
+
+Two vote-only proposals are included on `develop` without touching block formats or ledger storage:
+
+### 1. Short-Hash Ed25519 `ConfirmAck` Relaying + Fallback *(Implemented, Opt-In)*
+- **Negotiation & Compatibility:** Peers advertise `NodeIdHandshake::SHORT_VOTE_FLAG` (header extension bit 3, `0x0008`), which legacy C++ Nano and RSNano peers ignore. Standard 32-byte-hash `ConfirmAck` is always used for non-negotiated peers.
+- **Wire Format (`ConfirmAck::SHORT_HASH_FLAG`, `0x0002`):** Replaces each 32-byte block hash with its 8-byte prefix while preserving the **exact original Ed25519 signature** (`8,272 B → 2,152 B` at 255 hashes, **`−74.0%`** per vote).
+- **Resolution & Automatic Fallback:** Incoming `Publish` batches and full `ConfirmAck`s populate a fixed `512 KiB` 2-way `ShortHashCache` (`node/src/transport/short_vote_cache.rs`) for `O(1)` prefix resolution prior to standard Ed25519 verification. On any prefix miss, the receiver clears the duplicate digest and sends a `104 B` `SHORT_HASH_FALLBACK_FLAG` (`0x0008`) request; the sender immediately resends the cached full 32-byte-hash `ConfirmAck`.
+
+### 2. BLS12-381 Vote Signature Aggregation *(Standalone Proof of Concept)*
+- **Implementation:** A zero-dependency `no_std` BLS12-381 implementation with RV64IM `mul`/`mulhu` CIOS Montgomery multiplication and RVV 1.0 `vle64.v`/`vxor.vv`/`vand.vx`/`vse64.v` constant-time selection lives in [`nullables/sha/src/bls12_381.rs`](nullables/sha/src/bls12_381.rs) (Minimal-Pubkey-Size: `48 B` `G1` pubkeys, `96 B` `G2` signatures, multi-Miller loop, aggregate verification). It is **not wired into node consensus** and requires ecosystem-wide PR key adoption.
+- **Mechanism:** Collapses `~80–100` separate PR votes for a block batch into a single aggregated `96 B` `G2` signature + `~16 B` PR bitmask + hash list (**`10×–50×`** vote bandwidth reduction, or up to **`~80×`** when combined with 8-byte short hash IDs).
+
+### Estimated Raw Vote Ingress Bandwidth (`80–100` Active PRs, 2 Votes/Block, No Duplicate Gossip)
+
+| Sustained Rate | Current Confirm V2 (`~5.2–6.5 KB/blk`) | Proposal 1: Short-Hash Ed25519 (`−74%`, `~1.35–1.7 KB/blk`) | Proposal 2: BLS12-381 Aggregated (`~1×` PR batch, `~65–130 B/blk`) | Proposal 2 + Short Hashes (`~17–34 B/blk`) |
+| :---: | :---: | :---: | :---: | :---: |
+| **`100 BPS`** | `4.2 – 5.2 Mbps` | **`1.1 – 1.4 Mbps`** | **`0.05 – 0.10 Mbps`** | **`0.01 – 0.03 Mbps`** |
+| **`1,000 BPS`** | `42 – 52 Mbps` | **`11 – 14 Mbps`** | **`0.5 – 1.0 Mbps`** | **`0.14 – 0.27 Mbps`** |
+| **`5,000 BPS`** | `210 – 260 Mbps` | **`54 – 68 Mbps`** | **`2.6 – 5.2 Mbps`** | **`0.7 – 1.4 Mbps`** |
+| **`10,000 BPS`** | `420 – 520 Mbps` | **`108 – 136 Mbps`** | **`5.2 – 10.4 Mbps`** | **`1.4 – 2.7 Mbps`** |
+
+---
+
 ## Workspace Structure
 
 - `common/` — `no_std` platform HAL (`soc`, `uart`, `clint`, `sbi`, `trap`, `watchdog`), VirtIO MMIO v2 drivers (`virtio/{mod,blk,net}`), `BuddySlabAllocator`, `smoltcp` networking (`net/`), and 16-shard B-Tree + Buffer Pool + WAL storage engine (`storage/`)

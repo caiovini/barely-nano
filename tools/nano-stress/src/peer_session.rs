@@ -58,6 +58,7 @@ impl PeerSession {
             query: Some(NodeIdHandshakeQuery { cookie }),
             response: None,
             is_v2: true,
+            short_vote_hashes: false,
         };
         let buf = serializer.serialize(&Message::NodeIdHandshake(query));
         stream
@@ -110,6 +111,7 @@ impl PeerSession {
                     genesis_hash,
                 )),
                 is_v2: true,
+                short_vote_hashes: false,
             };
             let buf = serializer.serialize(&Message::NodeIdHandshake(reply));
             stream

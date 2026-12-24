@@ -4,12 +4,13 @@ use rsnano_network_protocol::LatestKeepalives;
 use rsnano_core::utils::FairRwLock as RwLock;
 use spin::Mutex;
 
-use rsnano_core::VoteSource;
-use rsnano_messages::{Message, NetworkFilter};
-use rsnano_network::{Channel, Network};
+use rsnano_core::{ProtocolInfo, VoteSource};
+use rsnano_messages::{ConfirmAck, Message, NetworkFilter};
+use rsnano_network::{Channel, Network, TrafficType};
 use rsnano_stats::{DetailType, Direction, StatType, Stats};
 use rsnano_work::WorkThresholds;
 
+use super::{MessageSender, ShortVoteRelayState};
 use crate::{
     block_processing::{BlockContext, BlockProcessorQueue, BlockSource},
     bootstrap::{BootstrapServer, Bootstrapper},
@@ -32,6 +33,8 @@ pub struct RealtimeMessageHandler {
     bootstrapper: Arc<Bootstrapper>,
     work_thresholds: WorkThresholds,
     latest_keepalives: Arc<Mutex<LatestKeepalives>>,
+    short_vote_relay: Arc<ShortVoteRelayState>,
+    fallback_sender: Mutex<MessageSender>,
 }
 
 impl RealtimeMessageHandler {
@@ -48,7 +51,10 @@ impl RealtimeMessageHandler {
         bootstrapper: Arc<Bootstrapper>,
         work_thresholds: WorkThresholds,
         latest_keepalives: Arc<Mutex<LatestKeepalives>>,
+        short_vote_relay: Arc<ShortVoteRelayState>,
+        protocol_info: ProtocolInfo,
     ) -> Self {
+        let fallback_sender = MessageSender::new(stats.clone(), protocol_info);
         Self {
             stats,
             network,
@@ -62,6 +68,8 @@ impl RealtimeMessageHandler {
             bootstrapper,
             work_thresholds,
             latest_keepalives,
+            short_vote_relay,
+            fallback_sender: Mutex::new(fallback_sender),
         }
     }
 
@@ -115,6 +123,7 @@ impl RealtimeMessageHandler {
         }
 
         let mut to_push = alloc::vec::Vec::with_capacity(n);
+        let mut accepted_hashes = alloc::vec::Vec::with_capacity(n);
         let mut rejected_digests = alloc::vec::Vec::new();
         let mut insufficient_work = 0u64;
 
@@ -129,11 +138,15 @@ impl RealtimeMessageHandler {
             } else {
                 BlockSource::Live
             };
-            let _ = publish.block.hash();
+            accepted_hashes.push(publish.block.hash());
             to_push.push((
                 BlockContext::new(publish.block, source, channel_id),
                 publish.digest,
             ));
+        }
+
+        if !accepted_hashes.is_empty() {
+            self.short_vote_relay.hashes.insert_slice(&accepted_hashes);
         }
 
         if insufficient_work > 0 {
@@ -207,6 +220,7 @@ impl RealtimeMessageHandler {
                         // fill up the bootstrap queue
                         ok = false;
                     } else {
+                        self.short_vote_relay.hashes.insert(publish.block.hash());
                         ok = self.block_processor_queue.push(BlockContext::new(
                             publish.block,
                             source,
@@ -233,6 +247,25 @@ impl RealtimeMessageHandler {
                 }
             }
             Message::ConfirmAck(ack) => {
+                // Handle peer request for full 32-byte-hash Ed25519 ConfirmAck fallback
+                if ack.is_short_hash_fallback_request() {
+                    if let Some(full_ack) = self
+                        .short_vote_relay
+                        .recent_votes
+                        .lookup(&ack.vote().voter, &ack.vote().signature)
+                    {
+                        let full_msg = Message::ConfirmAck(full_ack);
+                        if self.fallback_sender.lock().try_send(
+                            channel,
+                            &full_msg,
+                            TrafficType::Vote,
+                        ) {
+                            self.short_vote_relay.record_fallback_sent();
+                        }
+                    }
+                    return;
+                }
+
                 // Ignore zero account votes
                 if ack.vote().voter.is_zero() {
                     self.stats.inc_dir(
@@ -244,13 +277,45 @@ impl RealtimeMessageHandler {
 
                 let is_rebroadcasted = ack.is_rebroadcasted();
 
+                let vote = if let Some(prefixes) = ack.short_hashes() {
+                    match self.short_vote_relay.hashes.resolve_all(prefixes) {
+                        Some(full_hashes) => {
+                            self.short_vote_relay.record_recv_short_hit();
+                            ack.resolve_short_hashes(full_hashes)
+                        }
+                        None => {
+                            // One or more 8-byte prefixes are unknown locally: clear duplicate
+                            // filter and request the full 32-byte-hash Ed25519 ConfirmAck.
+                            self.short_vote_relay.record_recv_short_miss();
+                            self.network_filter.clear(ack.digest);
+                            let fallback_req = Message::ConfirmAck(
+                                ConfirmAck::new_short_hash_fallback_request(
+                                    ack.vote(),
+                                    is_rebroadcasted,
+                                ),
+                            );
+                            let _ = self.fallback_sender.lock().try_send(
+                                channel,
+                                &fallback_req,
+                                TrafficType::Vote,
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    self.short_vote_relay
+                        .hashes
+                        .insert_slice(&ack.vote().hashes);
+                    ack.vote().clone()
+                };
+
                 let source = match is_rebroadcasted {
                     true => VoteSource::Rebroadcast,
                     false => VoteSource::Live,
                 };
 
                 let added = self.vote_processor_queue.enqueue(
-                    Arc::new(ack.vote().clone()),
+                    Arc::new(vote),
                     Some(channel.clone()),
                     source,
                     None,

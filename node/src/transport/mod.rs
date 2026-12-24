@@ -9,6 +9,7 @@ mod network_threads;
 mod peer_cache_connector;
 mod peer_cache_updater;
 mod realtime_message_handler;
+mod short_vote_cache;
 mod vec_buffer_reader;
 
 pub use block_deserializer::read_block;
@@ -21,4 +22,5 @@ pub(crate) use network_threads::*;
 pub use peer_cache_connector::*;
 pub use peer_cache_updater::*;
 pub use realtime_message_handler::RealtimeMessageHandler;
+pub use short_vote_cache::*;
 pub use vec_buffer_reader::VecBufferReader;

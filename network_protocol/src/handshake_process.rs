@@ -67,6 +67,7 @@ impl HandshakeProcess {
                 query: Some(rsnano_messages::NodeIdHandshakeQuery { cookie }),
                 response: None,
                 is_v2: true,
+                short_vote_hashes: true,
             });
             let mut serializer = rsnano_messages::MessageSerializer::new_with_buffer_size(
                 self.protocol.clone(),
@@ -86,9 +87,14 @@ impl HandshakeProcess {
             query: None,
             response: None,
             is_v2: true,
+            short_vote_hashes: true,
         };
         let mut send_response = false;
         let mut status = HandshakeStatus::Handshake;
+
+        if message.short_vote_hashes {
+            self.channel.set_short_vote_hashes(true);
+        }
 
         // Handle incoming query
         if let Some(query) = &message.query {

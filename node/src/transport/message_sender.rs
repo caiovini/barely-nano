@@ -1,3 +1,4 @@
+use super::ShortVoteRelayState;
 use alloc::sync::Arc;
 
 use tracing::trace;
@@ -16,6 +17,7 @@ pub struct MessageSender {
     message_serializer: MessageSerializer,
     published_callback: Option<MessageCallback>,
     send_listener: Arc<OutputListenerMt<SendEvent>>,
+    short_vote_relay: Option<Arc<ShortVoteRelayState>>,
 }
 
 impl MessageSender {
@@ -39,7 +41,12 @@ impl MessageSender {
             message_serializer,
             published_callback: None,
             send_listener: Arc::new(OutputListenerMt::new()),
+            short_vote_relay: None,
         }
+    }
+
+    pub fn set_short_vote_relay(&mut self, relay: Arc<ShortVoteRelayState>) {
+        self.short_vote_relay = Some(relay);
     }
 
     pub fn set_published_callback(&mut self, callback: MessageCallback) {
@@ -71,16 +78,44 @@ impl MessageSender {
             }
         }
 
+        let short_msg = if channel.supports_short_vote_hashes() {
+            if let (Message::ConfirmAck(ack), Some(relay)) = (message, &self.short_vote_relay) {
+                if !ack.is_short_hash()
+                    && !ack.is_short_hash_fallback_request()
+                    && !ack.vote().hashes.is_empty()
+                {
+                    relay.recent_votes.record(ack);
+                    relay.hashes.insert_slice(&ack.vote().hashes);
+                    Some(Message::ConfirmAck(ack.to_short_hash()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let wire_message = short_msg.as_ref().unwrap_or(message);
+
         if self.send_listener.is_tracked() {
             self.send_listener.emit(SendEvent {
                 channel_id: channel.channel_id(),
-                message: message.clone(),
+                message: wire_message.clone(),
                 traffic_type,
             });
         }
-        let buffer = self.message_serializer.serialize(message);
-        let sent =
-            { try_send_serialized_message(&channel, &self.stats, buffer, message, traffic_type) };
+        let buffer = self.message_serializer.serialize(wire_message);
+        let sent = {
+            try_send_serialized_message(channel, &self.stats, buffer, wire_message, traffic_type)
+        };
+
+        if sent && short_msg.is_some() {
+            if let Some(relay) = &self.short_vote_relay {
+                relay.record_sent_short();
+            }
+        }
 
         if let Some(callback) = &self.published_callback {
             callback(channel.channel_id(), message);
@@ -148,5 +183,44 @@ mod tests {
                 traffic_type
             }]
         )
+    }
+
+    #[test]
+    fn short_hash_relay_only_for_negotiated_peers() {
+        use rsnano_core::{BlockHash, PrivateKey, Vote};
+        use rsnano_messages::ConfirmAck;
+
+        let relay = Arc::new(ShortVoteRelayState::new());
+        let mut sender = MessageSender::new_null();
+        sender.set_short_vote_relay(relay.clone());
+
+        let vote = Vote::new(
+            &PrivateKey::from(99),
+            rsnano_core::utils::UnixMillisTimestamp::new(50),
+            1,
+            alloc::vec![BlockHash::from(1001), BlockHash::from(2002)],
+        );
+        let full_ack = ConfirmAck::new_with_rebroadcasted_vote(vote.clone());
+        let full_msg = Message::ConfirmAck(full_ack.clone());
+
+        // Legacy peer (default: supports_short_vote_hashes == false) gets full ConfirmAck
+        let legacy_channel = Channel::new_test_instance_with_id(1);
+        let tracker = sender.track();
+        sender.try_send(&legacy_channel, &full_msg, TrafficType::VoteRebroadcast);
+        let events = tracker.output();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].message, full_msg);
+
+        // Negotiated peer gets compact short-hash ConfirmAck and full vote is cached for fallback
+        let short_channel = Channel::new_test_instance_with_id(2);
+        short_channel.set_short_vote_hashes(true);
+        sender.try_send(&short_channel, &full_msg, TrafficType::VoteRebroadcast);
+        let events = tracker.output();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].message, Message::ConfirmAck(full_ack.to_short_hash()));
+        assert_eq!(
+            relay.recent_votes.lookup(&vote.voter, &vote.signature),
+            Some(full_ack)
+        );
     }
 }

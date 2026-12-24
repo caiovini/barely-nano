@@ -397,8 +397,11 @@ impl Node {
             steady_clock.clone(),
         );
 
+        let short_vote_relay = Arc::new(crate::transport::ShortVoteRelayState::new());
+
         let mut message_sender =
             MessageSender::new(stats.clone(), network_params.network.protocol_info());
+        message_sender.set_short_vote_relay(short_vote_relay.clone());
 
         if let Some(callback) = &args.callbacks.on_publish {
             message_sender.set_published_callback(callback.clone());
@@ -878,6 +881,8 @@ impl Node {
             bootstrapper.clone(),
             network_params.work.clone(),
             latest_keepalives.clone(),
+            short_vote_relay.clone(),
+            network_params.network.protocol_info(),
         ));
 
         let network_threads = Arc::new(Mutex::new(NetworkThreads::new(

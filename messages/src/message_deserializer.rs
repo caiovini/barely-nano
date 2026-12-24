@@ -295,7 +295,14 @@ impl MessageDeserializer {
         header: MessageHeader,
         payload_slice: &[u8],
     ) -> Result<DeserializedMessage, ParseMessageError> {
-        let digest = self.filter_duplicate_messages(header.message_type, payload_slice)?;
+        let skip_filter = header.message_type == MessageType::ConfirmAck
+            && header.extensions[crate::ConfirmAck::SHORT_HASH_FLAG]
+            && header.extensions[crate::ConfirmAck::SHORT_HASH_FALLBACK_FLAG];
+        let digest = if skip_filter {
+            0
+        } else {
+            self.filter_duplicate_messages(header.message_type, payload_slice)?
+        };
 
         let Some(message) = Message::deserialize(payload_slice, &header, digest) else {
             return Err(ParseMessageError::InvalidMessage(header.message_type));

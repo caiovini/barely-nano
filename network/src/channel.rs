@@ -29,6 +29,7 @@ pub struct Channel {
     peer_addr: SocketAddrV6,
     data: Mutex<PeerInfo>,
     protocol_version: AtomicU8,
+    short_vote_hashes: AtomicBool,
     direction: ChannelDirection,
 
     /// the timestamp (in seconds since epoch) of the last time there was successful activity on the socket
@@ -72,6 +73,7 @@ impl Channel {
             local_addr,
             peer_addr,
             protocol_version: AtomicU8::new(protocol_version),
+            short_vote_hashes: AtomicBool::new(false),
             direction,
             last_activity: AtomicI64::new(now.millis()),
             last_bootstrap_attempt: AtomicI64::new(0),
@@ -162,6 +164,16 @@ impl Channel {
 
     pub fn set_protocol_version(&self, version: u8) {
         self.protocol_version.store(version, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if the remote peer negotiated short-hash Ed25519 `ConfirmAck` relaying
+    /// during `NodeIdHandshake`. Legacy C++ Nano and RSNano peers always return `false`.
+    pub fn supports_short_vote_hashes(&self) -> bool {
+        self.short_vote_hashes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_short_vote_hashes(&self, enabled: bool) {
+        self.short_vote_hashes.store(enabled, Ordering::Relaxed);
     }
 
     pub fn last_activity(&self) -> Timestamp {

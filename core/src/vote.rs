@@ -172,18 +172,44 @@ impl Vote {
     }
 
     pub fn deserialize(&mut self, stream: &mut impl Stream) -> Result<()> {
+        self.deserialize_header(stream)?;
+        self.hashes = Vec::new();
+        while stream.in_avail()? > 0 && self.hashes.len() < Self::MAX_HASHES {
+            self.hashes.push(BlockHash::deserialize(stream)?);
+        }
+        Ok(())
+    }
+
+    pub fn deserialize_header(&mut self, stream: &mut impl Stream) -> Result<()> {
         self.voter = PublicKey::deserialize(stream)?;
         self.signature = Signature::deserialize(stream)?;
         let mut buffer = [0; 8];
         stream.read_bytes(&mut buffer, 8)?;
         self.timestamp = VoteTimestamp::from_le_bytes(buffer);
-        self.hashes = Vec::new();
-        while stream.in_avail()? > 0 && self.hashes.len() < Self::MAX_HASHES {
-            self.hashes.push(BlockHash::deserialize(stream)?);
-        }
+        self.hashes.clear();
         self.sig_state
             .store(VOTE_SIG_UNCHECKED, core::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn serialize_header(&self, writer: &mut dyn BufferWriter) {
+        self.voter.serialize(writer);
+        self.signature.serialize(writer);
+        writer.write_bytes_safe(&self.timestamp.to_le_bytes());
+    }
+
+    pub fn with_hashes(&self, hashes: Vec<BlockHash>) -> Self {
+        Self {
+            timestamp: self.timestamp,
+            voter: self.voter,
+            signature: self.signature.clone(),
+            hashes,
+            sig_state: core::sync::atomic::AtomicU8::new(VOTE_SIG_UNCHECKED),
+        }
+    }
+
+    pub const fn header_serialized_size() -> usize {
+        32 + 64 + 8
     }
 
     #[inline]

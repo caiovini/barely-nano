@@ -172,12 +172,16 @@ pub struct NodeIdHandshake {
     pub query: Option<NodeIdHandshakeQuery>,
     pub response: Option<NodeIdHandshakeResponse>,
     pub is_v2: bool,
+    pub short_vote_hashes: bool,
 }
 
 impl NodeIdHandshake {
     pub const QUERY_FLAG: usize = 0;
     pub const RESPONSE_FLAG: usize = 1;
     pub const V2_FLAG: usize = 2;
+    /// Opt-in capability flag indicating support for short-hash Ed25519 `ConfirmAck` relaying
+    /// and automatic full-vote fallback. Ignored by legacy C++ Nano and RSNano peers.
+    pub const SHORT_VOTE_FLAG: usize = 3;
 
     pub fn is_query(extensions: BitArray<u16>) -> bool {
         extensions[NodeIdHandshake::QUERY_FLAG]
@@ -189,6 +193,10 @@ impl NodeIdHandshake {
 
     pub fn has_v2_flag(extensions: BitArray<u16>) -> bool {
         extensions[NodeIdHandshake::V2_FLAG]
+    }
+
+    pub fn has_short_vote_flag(extensions: BitArray<u16>) -> bool {
+        extensions[NodeIdHandshake::SHORT_VOTE_FLAG]
     }
 
     pub fn serialized_size(extensions: BitArray<u16>) -> usize {
@@ -219,6 +227,7 @@ impl NodeIdHandshake {
             query,
             response,
             is_v2: Self::has_v2_flag(extensions),
+            short_vote_hashes: Self::has_short_vote_flag(extensions),
         })
     }
 
@@ -228,6 +237,7 @@ impl NodeIdHandshake {
             query: Some(query),
             response: None,
             is_v2: true,
+            short_vote_hashes: false,
         }
     }
 
@@ -241,6 +251,7 @@ impl NodeIdHandshake {
             query: None,
             response: Some(response),
             is_v2: false,
+            short_vote_hashes: false,
         }
     }
 
@@ -257,6 +268,7 @@ impl NodeIdHandshake {
             query: None,
             response: Some(response),
             is_v2: true,
+            short_vote_hashes: false,
         }
     }
 }
@@ -278,6 +290,7 @@ impl MessageVariant for NodeIdHandshake {
         extensions.set(NodeIdHandshake::QUERY_FLAG, self.query.is_some());
         extensions.set(NodeIdHandshake::RESPONSE_FLAG, self.response.is_some());
         extensions.set(Self::V2_FLAG, self.is_v2);
+        extensions.set(Self::SHORT_VOTE_FLAG, self.short_vote_hashes);
         extensions
     }
 }
