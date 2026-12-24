@@ -140,6 +140,35 @@ Two vote-only proposals are included on `develop` without touching block formats
 
 ---
 
+## Tiered Storage & Pruned Voting Architecture Proposal
+
+To keep embedded RISC-V nodes (Orange Pi RV2, SpacemiT K3 Pico-ITX) lightweight and minimize NVMe write amplification—without introducing weak subjectivity or breaking Nano/RsNano wire compatibility—nodes can be separated into three roles:
+
+### 1. Regular Nodes (Pruned)
+- Keep only account frontiers (`depth == 0`), `TABLE_PENDING`, `TABLE_PRUNED`, `pruning_exempt_accounts`, and a recent retention window (`max_pruning_age` / `max_pruning_depth`) on NVMe.
+- Ideal for wallets, merchants, and application backends that need low RAM, low SSD footprint, and fast catch-up after short downtime (or fast-sync from a pruned NVMe snapshot).
+
+### 2. PR Nodes (Pruned + Option A Voting)
+- Maintain the **same small NVMe footprint** as regular pruned nodes, plus **Option A final-vote replies** for pruned hashes so they still help syncing nodes cement historical blocks without storing historical block bodies.
+
+#### How Option A Voting Works
+In upstream Nano and RsNano, `enable_voting` and `enable_pruning` are mutually exclusive because pruning deletes historical block bodies from `TABLE_BLOCKS` (leaving only 32-byte hashes in `TABLE_PRUNED`). When a syncing peer sends `confirm_req(hash, root)` for an older block, `RequestAggregatorImpl` looks up `SavedBlock` in `TABLE_BLOCKS`, gets `None`, and drops the request—which would prevent new nodes from reaching 67% quorum on historical blocks if too much voting weight ran pruned.
+
+**Option A** removes this limitation safely:
+- **Direct final votes for pruned hashes:** Pruning only walks below `confirmation_height.frontier`, so every hash in `TABLE_PRUNED` is **guaranteed cemented and irreversible** (and all of its dependents are already cemented). When `confirm_req(hash, root)` misses `TABLE_BLOCKS` but matches `store.pruned.exists(hash)`, `RequestAggregator` and `VoteGenerator` emit a **final vote** (`Vote::TIMESTAMP_MAX`, `Vote::DURATION_MAX`) directly from `(root, hash)` without requiring a `SavedBlock`.
+- **Historical fork resolution:** Because `store.block.del` preserves `TABLE_SUCCESSORS` and `AccountInfo.open_block`, a `confirm_req(fork_hash, root)` for a non-canonical historical fork can still resolve `root -> canonical_hash` and emit a final vote for the canonical hash if it exists in `TABLE_PRUNED`.
+- **No `TABLE_FINAL_VOTES` write amplification:** Since pruned hashes are already cemented, final-vote replies for pruned hashes do not need to write to `TABLE_FINAL_VOTES` on NVMe.
+- **Untrusted `root` safety:** Because the pruned block body is absent, `block.root() == req_root` cannot be verified from `TABLE_BLOCKS`; `LocalVoteHistory` and `VoteSpacing` deduplication for pruned final votes must key on `hash` rather than trusting the peer-supplied `root`.
+- **Live unconfirmed voting:** Already compatible—`AecVoter` and `VoteVerifier` check `dependents_confirmed`, which treats `TABLE_PRUNED` entries as confirmed via `block_exists_or_pruned`. Frontiers (`depth == 0`) and unconfirmed blocks are never pruned, and a retention window (`max_pruning_age` / `max_pruning_depth >= 1`) keeps recently confirmed blocks directly in `TABLE_BLOCKS`.
+
+### 3. Archival Nodes (NVMe Hot + NAS Cold)
+- Keep active state (`TABLE_ACCOUNTS`, `TABLE_CONFIRMATION_HEIGHT`, `TABLE_PENDING`, recent `TABLE_BLOCKS`) on **NVMe** for fast live validation.
+- Instead of discarding blocks when pruning runs, **flush cemented historical blocks to a NAS** in immutable, append-only segment files (e.g., `64 MB–1 GB` chunks) and then remove the offloaded bodies from NVMe (write + sync to NAS first, update cold index/`TABLE_PRUNED`, then delete from NVMe for power-loss safety).
+- **Pure block-serving observer:** Listens to live `ConfirmAck` votes only to advance local `confirmation_height` (ensuring only cemented blocks are archived), with voting and vote rebroadcasting disabled so NIC and CPU are dedicated to serving `asc_pull_req` bootstrap streams and historical RPCs.
+- **Bare-metal NAS connectivity:** Connects over Gigabit/10GbE LAN via a lightweight `no_std` HTTP/1.1 client (`PUT` for sequential segment flushes, `GET` with `Range` headers for cold reads) against any standard NAS WebDAV/S3 endpoint—no Linux NFS/SMB mount or custom server daemon required. Completed immutable segments on the NAS can optionally be swept sequentially to **LTO-9 tape** for low-cost, decades-long genesis-to-tip auditability.
+
+---
+
 ## Workspace Structure
 
 - `common/` — `no_std` platform HAL (`soc`, `uart`, `clint`, `sbi`, `trap`, `watchdog`), VirtIO MMIO v2 drivers (`virtio/{mod,blk,net}`), `BuddySlabAllocator`, `smoltcp` networking (`net/`), and 16-shard B-Tree + Buffer Pool + WAL storage engine (`storage/`)
