@@ -190,6 +190,20 @@ To eliminate wallet reliance on centralized 3rd-party GPU PoW services while sti
 
 ---
 
+## Design Note: Post-Quantum Signatures (FN-DSA / Falcon-512) *(Fork-Only / Future Epoch)*
+
+> **Note:** Migrating signatures to Post-Quantum Cryptography requires a hard fork or dual-scheme Epoch (so existing Ed25519 accounts can migrate funds to PQ addresses). **Blake2b hashing, PoW, ORV consensus, `TABLE_PRUNED`, and Balance+LRU scheduling are already quantum-resistant** and require no changes.
+
+- **Why Falcon-512 (FN-DSA):** With an `897 B` public key and `666 B` signature, `StateBlock` grows from `216 B → ~818 B` (**`~3.8×`**), compared to `~2,572 B` (`~12×`) for ML-DSA-44. Batched `ConfirmAck` (255 hashes) grows only **`+7%`** (`8,272 B → ~8,874 B`) and still pairs with short-hash `ConfirmAck` relaying (note that BLS12-381 aggregation is elliptic-curve based and not quantum-resistant).
+- **32-Byte Addresses & Pubkey Storage Mitigations:** Because Falcon-512 public keys are uniformly random mod `12289` (`512 × log₂(12289) ≈ 870 B` entropy floor, `<3%` compressible) and signatures are already Golomb-Rice compressed, space and NVMe efficiency come from layout rather than compression:
+  - Keep existing 32-byte `nano_...` addresses via `AccountId = Blake2b-256(pq_pubkey)`, revealing the `897 B` public key **once** in the account's `open` block (never repeated per block).
+  - Store public keys in a dedicated **`TABLE_PUBKEYS`** rather than inside `TABLE_ACCOUNTS`, keeping `TABLE_ACCOUNTS` lean (`~128 B`/account, **~8× denser per 4 KB B-tree page**) for fast frontier, balance, and cementing lookups.
+  - Maintain an in-RAM LRU hot-pubkey cache of pre-NTT'd polynomials (`512 × u16 = 1,024 B` per active account) so Harts 2–4 only touch `TABLE_PUBKEYS` on cache misses and skip one forward NTT per verification; dormant accounts stay cold out of RAM.
+- **RISC-V RVV 1.0 + Zbb Verification:** Falcon-512 verification is pure integer (`512` coefficients mod `q = 12289`, `1 KB` total). At `VLEN=256` (`+v,+zvl256b`), each vector register holds 16 `u16` lanes, allowing the entire 512-point NTT + pointwise multiply + inverse NTT to run register-resident with zero L1 spills (`~15–25 µs`/verify—matching or beating Ed25519). `+zbb` (`rori`/`andn`, `clz`/`ctz`) accelerates SHAKE256 hash-to-point and Golomb-Rice unpacking.
+- **BPS & Storage Impact:** Raw CPU verification BPS stays at or above Ed25519, while end-to-end committed BPS drops roughly **`~2×–3×`** due to `3.8×` larger B-tree/WAL writes and the per-account pubkey lookup. `barely-nano`'s sharded in-place Buffer Pool + sequential WAL absorbs this far better than LMDB's Copy-on-Write B+Tree (which suffers ~4× more leaf splits and CoW ancestor rewrites on 4 KB pages), and the 3-tier pruning + NAS cold archival design keeps PR NVMe usage bounded.
+
+---
+
 ## Workspace Structure
 
 - `common/` — `no_std` platform HAL (`soc`, `uart`, `clint`, `sbi`, `trap`, `watchdog`), VirtIO MMIO v2 drivers (`virtio/{mod,blk,net}`), `BuddySlabAllocator`, `smoltcp` networking (`net/`), and 16-shard B-Tree + Buffer Pool + WAL storage engine (`storage/`)
