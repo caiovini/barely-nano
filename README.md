@@ -127,7 +127,7 @@ Two vote-only proposals are included on `develop` without touching block formats
 
 ### 2. BLS12-381 Vote Signature Aggregation *(Standalone Proof of Concept)*
 - **Implementation:** A zero-dependency `no_std` BLS12-381 implementation with RV64IM `mul`/`mulhu` CIOS Montgomery multiplication and RVV 1.0 `vle64.v`/`vxor.vv`/`vand.vx`/`vse64.v` constant-time selection lives in [`nullables/sha/src/bls12_381.rs`](nullables/sha/src/bls12_381.rs) (Minimal-Pubkey-Size: `48 B` `G1` pubkeys, `96 B` `G2` signatures, multi-Miller loop, aggregate verification). It is **not wired into node consensus** and requires ecosystem-wide PR key adoption.
-- **Mechanism:** Collapses `~80–100` separate PR votes for a block batch into a single aggregated `96 B` `G2` signature + `~16 B` PR bitmask + hash list (**`10×–50×`** vote bandwidth reduction, or up to **`~80×`** when combined with 8-byte short hash IDs).
+- **Mechanism:** Collapses `~80–100` separate PR votes for a block batch into a single aggregated `96 B` `G2` signature + `~16 B` PR bitmask + hash list (**`10×–50×`** vote bandwidth reduction, or up to **`~80×`** when combined with 8-byte short hash IDs). *(Note: BLS12-381 is elliptic-curve based and not post-quantum; see the [Post-Quantum Vote Bandwidth Reduction](#post-quantum-vote-bandwidth-reduction-without-bls12-381) note below for PQ-safe alternatives.)*
 
 ### Estimated Raw Vote Ingress Bandwidth (`80–100` Active PRs, 2 Votes/Block, No Duplicate Gossip)
 
@@ -201,6 +201,31 @@ To eliminate wallet reliance on centralized 3rd-party GPU PoW services while sti
   - Maintain an in-RAM LRU hot-pubkey cache of pre-NTT'd polynomials (`512 × u16 = 1,024 B` per active account) so Harts 2–4 only touch `TABLE_PUBKEYS` on cache misses and skip one forward NTT per verification; dormant accounts stay cold out of RAM.
 - **RISC-V RVV 1.0 + Zbb Verification:** Falcon-512 verification is pure integer (`512` coefficients mod `q = 12289`, `1 KB` total). At `VLEN=256` (`+v,+zvl256b`), each vector register holds 16 `u16` lanes, allowing the entire 512-point NTT + pointwise multiply + inverse NTT to run register-resident with zero L1 spills (`~15–25 µs`/verify—matching or beating Ed25519). `+zbb` (`rori`/`andn`, `clz`/`ctz`) accelerates SHAKE256 hash-to-point and Golomb-Rice unpacking.
 - **BPS & Storage Impact:** Raw CPU verification BPS stays at or above Ed25519, while end-to-end committed BPS drops roughly **`~2×–3×`** due to `3.8×` larger B-tree/WAL writes and the per-account pubkey lookup. `barely-nano`'s sharded in-place Buffer Pool + sequential WAL absorbs this far better than LMDB's Copy-on-Write B+Tree (which suffers ~4× more leaf splits and CoW ancestor rewrites on 4 KB pages), and the 3-tier pruning + NAS cold archival design keeps PR NVMe usage bounded.
+
+### Post-Quantum Vote Bandwidth Reduction (Without BLS12-381)
+
+Because BLS12-381 relies on pairing-friendly elliptic curves (broken by Shor's algorithm) and lattice signatures like Falcon-512 cannot be naively summed without blowing up vector norms, BLS12-381 aggregation and Falcon-512 are mutually exclusive. However, **redundant hash lists—not signatures—make up `~92–98%` of Confirm V2 vote traffic**, so Falcon-512 can still approach BLS-class vote bandwidth via transport and batching improvements without sacrificing PQ security:
+
+- **Larger Vote Batches (`Confirm V3`, `1,024–2,048` Hashes):** Raising the Confirm V2 cap (`255` hashes) amortizes Falcon-512's `666 B` signature from `2.61 B/hash` down to **`0.65 B/hash`** (`1,024` hashes) or **`0.33 B/hash`** (`2,048` hashes). Time-capped flushing (e.g., `50–150 ms`) preserves sub-second finality at low BPS while filling full batches automatically at high BPS (`1,000–10,000+ BPS`), where bandwidth actually matters.
+- **Per-Peer Link-Local Short IDs (`2 B`) or Sliding-Window Bitmasks (`~0.15–0.25 B/hash`):** Extending Proposal 1 (`ShortHashCache`) per TCP connection lets peers reference already-seen `Publish` hashes via rolling 16-bit link IDs or a bitmask over a recent block window, while PRs still sign the canonical 32-byte hashes.
+- **Why PQ Cryptographic Aggregation Doesn't Beat This at `80–100` PRs:** Lattice aggregation (e.g., LaBRADOR over Falcon-512, `~40–60 KB` proof) and hash-based zk-STARK aggregation (e.g., Plonky3/WHIR, `~40–100 KB` proof) are roughly the same size as `80` raw Falcon-512 signatures (`53.3 KB`), while adding `100–500 ms` proving latency and heavy RAM/CPU overhead. They only win at `1,000+` validators or for multi-second light-client checkpoint proofs.
+
+#### Estimated PQ Vote Ingress Bandwidth (`80–100` Active PRs, 2 Votes/Block, No Duplicate Gossip)
+
+| Scheme | PQ-Safe? | Per-Block Traffic | `1,000 BPS` | `10,000 BPS` |
+| --- | :---: | :---: | :---: | :---: |
+| Falcon-512 + Short-Hash `8 B` (`255` hashes) | **Yes** | `1.7 – 2.2 KB/blk` | `14 – 17 Mbps` | `140 – 170 Mbps` |
+| Falcon-512 + `2 B` Link-ID (`1,024` hashes) | **Yes** | `430 – 540 B/blk` | **`3.5 – 4.3 Mbps`** | **`35 – 43 Mbps`** |
+| Falcon-512 + Bitmask (`1,024` hashes) | **Yes** | `144 – 180 B/blk` | **`1.2 – 1.4 Mbps`** | **`12 – 14 Mbps`** |
+| Falcon-512 + Bitmask (`2,048` hashes) | **Yes** | `88 – 110 B/blk` | **`0.7 – 0.9 Mbps`** | **`7 – 9 Mbps`** |
+| *Reference: BLS12-381 Aggregated (`32 B` hashes)* | *No* | *`65 – 130 B/blk`* | *`0.5 – 1.0 Mbps`* | *`5.2 – 10.4 Mbps`* |
+
+#### Key Trade-offs
+- **`Confirm V3` Format & Fallback Size:** Expanding batch counts past `255` (`u16`) requires an ecosystem-wide vote version. Any unresolved hash stalls verification for the whole batch until fallback completes, and a full `2,048`-hash fallback frame is `~66 KB` (requiring larger static/pool buffers than Confirm V2's `8.3 KB`).
+- **Per-Peer State & No Zero-Copy Relay:** Unlike the shared `512 KiB` `ShortHashCache`, link-local IDs/bitmasks require per-connection hash rings (e.g., `4,096` entries × `32 B` = `128 KB/peer`, or `~16 MB` at 128 peers) and decode/re-encode on relay. Under heavy spam or packet loss, link misses trigger `+1 RTT` fallbacks.
+- **Canonical Hash Ordering for Bitmasks:** Because votes sign an ordered hash list, bitmasks require votes to mandate **lexicographically sorted hashes** (whereas `2 B` link-local IDs preserve arbitrary signed order).
+- **No Compact Quorum Proofs:** Unlike BLS12-381 (`~112 B` quorum proof), proving `>67%` quorum to light clients or syncing nodes still requires forwarding `~50–80` individual Falcon signatures (`~33–53 KB`/batch), and small/single-block votes remain larger (`~53–66 KB` across all PRs).
+- **Consensus-Level Cuts (Avoided):** Structured vote gossip (e.g., Plumtree) can further cut duplicate mesh traffic (`2×–5×`) at the cost of slight tail latency and tree-repair complexity, whereas optimistic single-phase final voting (`−50%`) alters 2-phase ORV partition safety and is best avoided.
 
 ---
 
